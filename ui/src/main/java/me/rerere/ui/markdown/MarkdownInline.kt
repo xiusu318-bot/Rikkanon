@@ -6,6 +6,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
@@ -22,6 +23,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.util.fastForEach
 
+@Stable
 internal class MarkdownContext(
     val theme: MarkdownTheme,
     val components: MarkdownComponents,
@@ -52,11 +54,20 @@ internal fun InlineText(content: List<MarkdownInline>, modifier: Modifier = Modi
     )
 }
 
-private class RenderedInlineText(
+internal class RenderedInlineText(
     val text: AnnotatedString,
     val inlineContent: Map<String, InlineTextContent>,
     val hasMathWidget: Boolean,
 )
+
+internal fun buildRenderedInlineText(
+    content: List<MarkdownInline>,
+    context: MarkdownContext,
+    style: androidx.compose.ui.text.TextStyle,
+    density: androidx.compose.ui.unit.Density,
+    contentColor: androidx.compose.ui.graphics.Color,
+): RenderedInlineText =
+    InlineTextBuilder(context, MarkdownInlineScope(style, density, contentColor)).build(content)
 
 private val MATH_SOURCE_STYLE = SpanStyle(fontFamily = FontFamily.Monospace)
 

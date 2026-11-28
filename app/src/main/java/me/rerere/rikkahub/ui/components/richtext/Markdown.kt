@@ -70,10 +70,12 @@ import me.rerere.ui.markdown.Markdown
 import me.rerere.ui.markdown.MarkdownBlock
 import me.rerere.ui.markdown.MarkdownComponents
 import me.rerere.ui.markdown.MarkdownDefaults
+import me.rerere.ui.markdown.MarkdownDocument
 import me.rerere.ui.markdown.MarkdownInline
 import me.rerere.ui.markdown.MarkdownInlineScope
 import me.rerere.ui.markdown.MarkdownInlineWidget
 import me.rerere.ui.markdown.plainText
+import me.rerere.ui.markdown.rememberMarkdownDocument
 import org.koin.compose.koinInject
 import kotlin.time.Clock
 
@@ -133,6 +135,21 @@ private fun MarkdownPreview() {
 @Composable
 fun MarkdownBlock(
     content: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = LocalTextStyle.current,
+    onClickCitation: (String) -> Unit = {}
+) {
+    MarkdownBlock(
+        document = rememberMarkdownDocument(content),
+        modifier = modifier,
+        style = style,
+        onClickCitation = onClickCitation,
+    )
+}
+
+@Composable
+fun MarkdownBlock(
+    document: MarkdownDocument,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {}
@@ -242,7 +259,7 @@ fun MarkdownBlock(
     }
 
     Markdown(
-        content = content,
+        document = document,
         modifier = modifier.padding(horizontal = 4.dp),
         style = baseStyle,
         theme = theme,

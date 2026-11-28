@@ -107,6 +107,7 @@ object ToolUIRegistry {
         ConversationSearchToolUI,
         ConversationSendToolUI,
         ConversationReadToolUI,
+        ConversationReadJsonToolUI,
         ConversationStopToolUI,
         ConversationApproveToolUI,
         EditFileToolUI,

@@ -8,7 +8,8 @@ import me.rerere.ai.ui.UIMessagePart
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-private val THINKING_REGEX = Regex("\\A\\s*<think>([\\s\\S]*?)(</think>|$)")
+private const val OPEN_THINK_TAG = "<think>"
+private const val CLOSE_THINK_TAG = "</think>"
 
 // 部分供应商不会返回reasoning parts, 所以需要这个transformer
 object ThinkTagTransformer : OutputMessageTransformer {
@@ -61,14 +62,32 @@ internal fun List<UIMessage>.transformThinkTags(
     }
     val textPart = message.parts.getOrNull(textPartIndex) as? UIMessagePart.Text
         ?: return@map message
-    val match = THINKING_REGEX.find(textPart.text) ?: return@map message
-    val hasClosingTag = match.groups[2]?.value == "</think>"
+    val raw = textPart.text
+    var nonWs = 0
+    while (nonWs < raw.length && raw[nonWs].isWhitespace()) nonWs++
+    if (!raw.startsWith(OPEN_THINK_TAG, nonWs)) {
+        return@map message
+    }
+
+    val contentStart = nonWs + OPEN_THINK_TAG.length
+    val closeIdx = raw.indexOf(CLOSE_THINK_TAG, contentStart)
+    val hasClosingTag = closeIdx >= 0
+    val reasoningBody = if (hasClosingTag) {
+        raw.substring(contentStart, closeIdx).trim()
+    } else {
+        raw.substring(contentStart).trim()
+    }
+    val remainingText = if (hasClosingTag) {
+        raw.substring(closeIdx + CLOSE_THINK_TAG.length)
+    } else {
+        ""
+    }
     val reasoning = UIMessagePart.Reasoning(
-        reasoning = match.groupValues[1].trim(),
+        reasoning = reasoningBody,
         createdAt = message.createdAt.toInstant(timeZone = TimeZone.currentSystemDefault()),
         finishedAt = if (generationFinished || hasClosingTag) now else null,
     )
-    val strippedText = textPart.copy(text = textPart.text.removeRange(match.range))
+    val strippedText = textPart.copy(text = remainingText)
 
     message.copy(
         parts = buildList {

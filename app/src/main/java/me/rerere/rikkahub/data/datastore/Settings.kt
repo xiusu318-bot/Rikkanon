@@ -251,10 +251,22 @@ data class BackupReminderConfig(
 )
 
 /**
+ * 密钥代名词替换范围：
+ * - [EXEC_ONLY]：仅执行时替换（默认）。写文件/改文件保留代名词原样，执行命令时瞬时替换并在结束后自动将变动文件洗回代名词。
+ * - [GLOBAL]：全局替换。包括写文件/改文件在内的允许展开的工具入参均直接替换为真实密钥。
+ */
+@Serializable
+enum class SecretKeyReplaceMode {
+    EXEC_ONLY,
+    GLOBAL,
+}
+
+/**
  * 密钥代名词条目：
  * - [keyName]：暴露给 LLM 的代名词（如 `MY_SSH_PASS`、`GITHUB_TOKEN`）
- * - [secretValue]：仅保存在宿主本地设置中的真实密钥明文，在工具真正执行时由底层动态替换
+ * - [secretValue]：仅保存在宿主本地设置中的真实密钥明文
  * - [description]：可选用途备注（在启用 `ask_key` 工具时可告知 LLM 该代名词的用途）
+ * - [replaceMode]：替换模式，默认为 [SecretKeyReplaceMode.EXEC_ONLY]（仅执行时替换）
  */
 @Serializable
 data class SecretKeyEntry(
@@ -263,17 +275,29 @@ data class SecretKeyEntry(
     val secretValue: String = "",
     val description: String = "",
     val enabled: Boolean = true,
+    val replaceMode: SecretKeyReplaceMode = SecretKeyReplaceMode.EXEC_ONLY,
 )
 
 /**
  * 将字符串中的密钥代名词 [SecretKeyEntry.keyName] 替换为真实密钥值 [SecretKeyEntry.secretValue]。
  * 按代名词长度降序替换，避免短代名词误截断包含它的长代名词。
+ *
+ * @param includeExecOnly 为 false 时仅替换 [SecretKeyReplaceMode.GLOBAL] 条目（用于静态写文件/改文件工具）。
  */
-fun Settings.applySecretKeyAliasesToString(input: String, enabled: Boolean = true): String {
+fun Settings.applySecretKeyAliasesToString(
+    input: String,
+    enabled: Boolean = true,
+    includeExecOnly: Boolean = true,
+): String {
     if (!enabled || input.isEmpty() || secretKeys.isEmpty()) return input
     var result = input
     secretKeys
-        .filter { it.enabled && it.keyName.isNotBlank() && it.secretValue.isNotEmpty() }
+        .filter { entry ->
+            entry.enabled &&
+                entry.keyName.isNotBlank() &&
+                entry.secretValue.isNotEmpty() &&
+                (includeExecOnly || entry.replaceMode == SecretKeyReplaceMode.GLOBAL)
+        }
         .sortedByDescending { it.keyName.length }
         .forEach { entry ->
             result = result.replace(entry.keyName, entry.secretValue)
@@ -285,18 +309,22 @@ fun Settings.applySecretKeyAliasesToString(input: String, enabled: Boolean = tru
  * 递归遍历工具入参 [JsonElement]，仅对字符串节点做密钥代名词替换，
  * 确保真实密钥中包含引号、反斜杠或换行符时不会破坏外层 JSON 结构。
  */
-fun JsonElement.replaceSecretKeyAliases(settings: Settings, enabled: Boolean): JsonElement {
+fun JsonElement.replaceSecretKeyAliases(
+    settings: Settings,
+    enabled: Boolean,
+    includeExecOnly: Boolean = true,
+): JsonElement {
     if (!enabled || settings.secretKeys.isEmpty()) return this
     return when (this) {
         is JsonPrimitive -> {
             if (isString) {
-                JsonPrimitive(settings.applySecretKeyAliasesToString(content, true))
+                JsonPrimitive(settings.applySecretKeyAliasesToString(content, true, includeExecOnly))
             } else {
                 this
             }
         }
-        is JsonObject -> JsonObject(mapValues { (_, v) -> v.replaceSecretKeyAliases(settings, true) })
-        is JsonArray -> JsonArray(map { it.replaceSecretKeyAliases(settings, true) })
+        is JsonObject -> JsonObject(mapValues { (_, v) -> v.replaceSecretKeyAliases(settings, true, includeExecOnly) })
+        is JsonArray -> JsonArray(map { it.replaceSecretKeyAliases(settings, true, includeExecOnly) })
     }
 }
 

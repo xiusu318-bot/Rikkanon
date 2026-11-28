@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.utils
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MarkdownUtilsTest {
@@ -58,5 +59,19 @@ class MarkdownUtilsTest {
     @Test
     fun `skip code`() {
         assertEquals("运行 即可\n结束", "运行 `ls` 即可\n\n```kotlin\nval a = 1\n```\n\n结束".stripMarkdown())
+    }
+
+    @Test
+    fun `extract thinking title scans backwards without false positives`() {
+        val reasoning = """
+            **First Step**
+            Analyzing the problem...
+            Some **inline** and **second** bold on same line
+              **Final Thinking Step**  
+            Wrapping up details...
+        """.trimIndent()
+        assertEquals("Final Thinking Step", reasoning.extractThinkingTitle())
+        assertNull("no title here\n**a** and **b**".extractThinkingTitle())
+        assertNull("****".extractThinkingTitle())
     }
 }

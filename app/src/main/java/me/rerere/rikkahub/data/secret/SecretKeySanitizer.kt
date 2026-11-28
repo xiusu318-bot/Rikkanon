@@ -7,19 +7,26 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.SecretKeyEntry
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 
 /**
  * 密钥代名词出入站安全阀门：
- * 1. 入站（工具执行前）：仅对实际与外部环境/文件系统交互的工具展开代名词（允许明文落盘供业务脚本/CLI 读取）；
- *    对内部代理通信（`conversation_*`、`recent_chats`）、长期记忆（`memory_*`）、交互提问（`ask_*`）等严禁展开，
- *    确保只有人类用户自己能向模型上下文或记忆中输入真实密钥。
- * 2. 出站（工具结果/进度/元数据/报错返回前）：先解包 JSON 逐字段脱敏再封回，消除 `stdout` / `stderr` / 转义差异；
- *    除静默还原常规回显（原串、URL 变体、URL 编码、ANSI 颜色与 PTY 折行）外，主动拦截 `od -c`、`od -x/-b/-tu1`、
- *    `xxd`、`hexdump -C`、`base64`（任意字节偏移三相位）、字符数组拼接与长密钥切片等探测变形，并附带零泄密的格式诊断信息，
- *    防止模型因排查格式报错而反复换编码拆字节试探。
+ * 1. 入站（工具执行前）：
+ *    - 内部代理通信（`conversation_*`、`recent_chats`）、长期记忆（`memory_*`）、交互提问（`ask_*`）等严禁展开；
+ *    - 静态写文件/改文件工具（`workspace_write_file`、`workspace_edit_file`）仅展开 [SecretKeyReplaceMode.GLOBAL] 条目，
+ *      默认的 [SecretKeyReplaceMode.EXEC_ONLY]（仅执行时替换）保持代名词原样写入文件，并在命令执行期间瞬时注入还原。
+ * 2. 出站（工具结果/进度/元数据/报错返回前）：
+ *    - Pass 1（常规回显静默还原）：对完整原串、URL 变体、私有域名、URL 编码、ANSI 颜色与 PTY 折行静默还原为 `keyName`，保留正常报错上下文；
+ *    - Pass 2（多形态解码归一化 + 探测整块熔断）：将私有域名与去前缀核心同步纳入全编码指纹库，
+ *      对输出执行四相位容错 Base64（防任意截断残段）、奇偶双相位 Hex、GZIP/Zlib 解压、百分号/`\x`/`\u` 反转义、
+ *      字符串整体反转（`rev`）的双层递归解码归一化扫描，并结合 `od`/`xxd`/`hexdump`/拆字符与核心滑窗检测；
+ *      一旦命中任何编码、拆字节、反转或切片探测，不再局部挖孔保留残段，直接将整段输出置空替换为 `[REDACTED:keyName]` 与安全格式诊断。
  */
 object SecretKeySanitizer {
 
@@ -53,9 +60,37 @@ object SecretKeySanitizer {
         "sk-",
     )
 
+    private val COMMON_API_PATH_SEGMENTS = setOf(
+        "v1",
+        "v1beta",
+        "v1alpha",
+        "v2",
+        "v3",
+        "api",
+        "openai",
+        "anthropic",
+        "google",
+        "gemini",
+        "chat",
+        "completions",
+        "messages",
+        "models",
+        "responses",
+        "embeddings",
+        "images",
+        "audio",
+        "files",
+        "batches",
+        "moderations",
+    )
+
+    private const val MAX_NORMALIZE_INPUT_CHARS = 512 * 1024
+    private const val MAX_DECODED_VIEW_POOL_CHARS = 512 * 1024
+    private const val MAX_DECOMPRESS_BYTES = 64 * 1024
+
     /**
      * 判断指定工具的入参是否允许将代名词展开为真实密钥。
-     * 内部子代理通信、会话检索、记忆读写、向用户提问等工具一旦展开会把明文直接写进对话历史或记忆库绕过脱敏，必须保持代名词原样传递。
+     * 内部子代理通信、会话检索、记忆读写、向用户提问、剪贴板等工具一旦展开会把明文直接写进对话历史或剪贴板，必须保持代名词原样传递。
      */
     fun shouldExpandToolInput(toolName: String): Boolean {
         if (toolName.startsWith("conversation_")) return false
@@ -63,8 +98,16 @@ object SecretKeySanitizer {
         if (toolName.startsWith("memory_")) return false
         if (toolName == "ask_user" || toolName == "ask_key") return false
         if (toolName == "chart_display" || toolName == "text_to_speech" || toolName == "read_skill") return false
+        if (toolName == "set_clipboard" || toolName == "get_clipboard" || toolName == "create_calendar_event") return false
         return true
     }
+
+    /**
+     * 判断指定工具是否为静态文件写入/编辑工具。
+     * 处于「仅执行时替换 ([SecretKeyReplaceMode.EXEC_ONLY])」模式的密钥在此类工具入参中保留代名词原样落盘。
+     */
+    fun isFileWriteTool(toolName: String): Boolean =
+        toolName == "workspace_write_file" || toolName == "workspace_edit_file"
 
     fun activeEntries(entries: List<SecretKeyEntry>): List<SecretKeyEntry> =
         entries.filter { it.enabled && it.keyName.isNotBlank() && it.secretValue.isNotEmpty() }
@@ -95,7 +138,9 @@ object SecretKeySanitizer {
         val authority: String?,
         val bareHost: String?,
         val targets: List<PreparedTarget>,
-        val sliceWindows: List<Pair<String, Int>>,
+        val sliceWindows: List<String>,
+        val fingerprintNeedles: List<String>,
+        val exactShortSecret: String?,
         val diagnosticNotice: String,
     )
 
@@ -107,7 +152,7 @@ object SecretKeySanitizer {
     private fun prepareTarget(target: String): PreparedTarget {
         val bytes = target.toByteArray(StandardCharsets.UTF_8)
         val cores = LinkedHashSet<String>()
-        if (bytes.size >= 8) {
+        if (bytes.size >= 6) {
             val stdEnc = Base64.getEncoder().withoutPadding()
             val urlEnc = Base64.getUrlEncoder().withoutPadding()
             for (skip in 0..2) {
@@ -158,6 +203,33 @@ object SecretKeySanitizer {
         )
     }
 
+    private fun buildWindowsForSubject(subject: String, alias: String, out: MutableSet<String>) {
+        val s = subject.trim()
+        if (s.length < 6) return
+        if (s.length < 8) {
+            if (!alias.contains(s, ignoreCase = true) && !isAllSameChar(s)) {
+                out.add(s)
+            }
+            return
+        }
+        val windowSize = if (s.length >= 10) 8 else maxOf(6, s.length - 2)
+        for (w in 0..(s.length - windowSize)) {
+            val sub = s.substring(w, w + windowSize)
+            if (!alias.contains(sub, ignoreCase = true) && !isAllSameChar(sub)) {
+                out.add(sub)
+            }
+        }
+    }
+
+    private fun isAllSameChar(s: String): Boolean {
+        if (s.isEmpty()) return true
+        val first = s[0]
+        for (i in 1 until s.length) {
+            if (s[i] != first) return false
+        }
+        return true
+    }
+
     private fun prepareEntry(entry: SecretKeyEntry): PreparedEntry {
         val cacheKey = entry.keyName to entry.secretValue
         synchronized(preparedCache) {
@@ -175,42 +247,61 @@ object SecretKeySanitizer {
         val urlEncodedPct20 = urlEncoded?.replace("+", "%20")?.takeIf { it != urlEncoded }
 
         val rawTrimmedUrl = trimmedHttpUrlVariant(secret)
+        val isHttpUrl = rawTrimmedUrl != null
         val validTrimmedUrl = rawTrimmedUrl?.takeIf { it != secret && it.length >= 8 && !alias.contains(it) }
         val trimmedUrlSlashEsc = validTrimmedUrl?.replace("/", "\\/")?.takeIf { it != validTrimmedUrl }
         val trimmedUrlEnc = validTrimmedUrl?.let { u ->
             runCatching { URLEncoder.encode(u, StandardCharsets.UTF_8.name()) }.getOrNull()
                 ?.takeIf { it.isNotEmpty() && it != u }
         }
-        val authority = rawTrimmedUrl?.let(::extractPrivateUrlAuthority)?.takeIf { !alias.contains(it, ignoreCase = true) }
-        val bareHost = authority?.substringBefore(':')?.takeIf {
-            it != authority && it.length >= 6 && !alias.contains(it, ignoreCase = true)
+        val authority = rawTrimmedUrl?.let(::extractPrivateUrlAuthority)?.takeIf {
+            !alias.contains(it, ignoreCase = true)
         }
-
-        val targetStrings = buildList {
-            add(secret)
-            if (rawTrimmedUrl != null && rawTrimmedUrl != secret && rawTrimmedUrl.length >= 6) {
-                add(rawTrimmedUrl)
-            }
+        val bareHost = authority?.substringBefore(':')?.takeIf {
+            it.length >= 6 && !alias.contains(it, ignoreCase = true)
         }
 
         var core = secret.trim()
         for (pfx in COMMON_KEY_PREFIXES) {
-            if (core.startsWith(pfx) && core.length - pfx.length >= 8) {
+            if (core.startsWith(pfx) && core.length - pfx.length >= 6) {
                 core = core.removePrefix(pfx)
                 break
             }
         }
-        val sliceWindows = if (core.length >= 10) {
-            val windowSize = if (core.length >= 12) 10 else 8
-            buildList(core.length - windowSize + 1) {
-                for (w in 0..(core.length - windowSize)) {
-                    val sub = core.substring(w, w + windowSize)
-                    if (!alias.contains(sub)) {
-                        add(sub to secret.indexOf(sub))
-                    }
-                }
+
+        // 统一将完整串、去斜杠 URL、私有域名（authority / bareHost）以及去前缀核心纳入编码目标表，消除明文与编码覆盖不对称
+        val targetStringSet = LinkedHashSet<String>()
+        fun addTargetIfValid(candidate: String?) {
+            val c = candidate?.takeIf { it.length >= 6 && !alias.contains(it, ignoreCase = true) } ?: return
+            targetStringSet.add(c)
+        }
+        addTargetIfValid(secret)
+        addTargetIfValid(rawTrimmedUrl)
+        addTargetIfValid(authority)
+        addTargetIfValid(bareHost)
+        if (!isHttpUrl) {
+            addTargetIfValid(core)
+        } else {
+            // 若 URL 路径中带有非公共 API 词的敏感长路径段（如私有网关 token），一并纳入保护
+            extractSensitiveUrlSegments(rawTrimmedUrl).forEach(::addTargetIfValid)
+        }
+
+        val windowSet = LinkedHashSet<String>()
+        if (isHttpUrl) {
+            bareHost?.let { buildWindowsForSubject(it, alias, windowSet) }
+            authority?.takeIf { it != bareHost }?.let { buildWindowsForSubject(it, alias, windowSet) }
+            extractSensitiveUrlSegments(rawTrimmedUrl).forEach { seg ->
+                buildWindowsForSubject(seg, alias, windowSet)
             }
-        } else emptyList()
+        } else {
+            buildWindowsForSubject(core, alias, windowSet)
+        }
+
+        val fingerprintSet = LinkedHashSet<String>()
+        targetStringSet.forEach { fingerprintSet.add(it) }
+        windowSet.forEach { fingerprintSet.add(it) }
+
+        val exactShort = secret.trim().takeIf { it.length in 3..5 && !alias.contains(it, ignoreCase = true) }
 
         val prepared = PreparedEntry(
             entry = entry,
@@ -226,8 +317,10 @@ object SecretKeySanitizer {
             trimmedUrlEnc = trimmedUrlEnc,
             authority = authority,
             bareHost = bareHost,
-            targets = targetStrings.map(::prepareTarget),
-            sliceWindows = sliceWindows,
+            targets = targetStringSet.map(::prepareTarget),
+            sliceWindows = windowSet.toList(),
+            fingerprintNeedles = fingerprintSet.toList(),
+            exactShortSecret = exactShort,
             diagnosticNotice = buildSafeDiagnosticNotice(entry),
         )
         synchronized(preparedCache) {
@@ -236,15 +329,38 @@ object SecretKeySanitizer {
         return prepared
     }
 
+    private fun extractSensitiveUrlSegments(trimmedUrl: String?): List<String> {
+        if (trimmedUrl == null) return emptyList()
+        val afterScheme = trimmedUrl.substringAfter("://", "")
+        val slashIdx = afterScheme.indexOf('/')
+        if (slashIdx < 0 || slashIdx + 1 >= afterScheme.length) return emptyList()
+        val tail = afterScheme.substring(slashIdx + 1)
+        return tail.split('/', '?', '&', '=', '#')
+            .map { it.trim() }
+            .filter { seg ->
+                seg.length >= 8 && seg.lowercase() !in COMMON_API_PATH_SEGMENTS
+            }
+    }
+
     private fun prepareEntries(entries: List<SecretKeyEntry>): List<PreparedEntry> =
         activeEntries(entries)
             .sortedByDescending { it.secretValue.length }
             .map(::prepareEntry)
 
+    private val SIBLING_TEXT_OUTPUT_KEYS = setOf(
+        "stdout",
+        "stderr",
+        "incrementalOutput",
+        "screenSnapshot",
+        "output",
+        "text",
+        "content",
+    )
+
     /**
      * 对整块工具输出载荷（可能是 JSON 如 `{"stdout": "...", "stderr": "..."}` 或纯文本）执行脱敏。
-     * 若为合法 JSON，先对内部每个字符串值按解码后的真实字符单独脱敏，再序列化回 JSON 并做外层兜底，
-     * 确保 `stderr`、引号/斜杠/换行转义与多行 `od`/`hexdump` 输出均与纯文本完全一致地被拦截。
+     * 若为合法 JSON，先对内部每个字符串值按解码后的真实字符单独脱敏；若同一 JSON 对象中任一输出通道
+     * （如 `stdout`）触发了编码/切片探测熔断，连带清空同级附属输出通道（如 `stderr`），防跨通道分流拆片泄漏。
      */
     fun redactToolPayload(payload: String, entries: List<SecretKeyEntry>): String {
         val prepared = prepareEntries(entries)
@@ -258,7 +374,7 @@ object SecretKeySanitizer {
                 return silentReplaceDirectVariants(encoded, prepared)
             }
         }
-        return redactTextPrepared(payload, prepared)
+        return redactTextPrepared(payload, prepared).text
     }
 
     /** 递归脱敏任意 [JsonElement]（含工具 `metadata` 中的 `DiffMetadata` 等）。 */
@@ -271,11 +387,38 @@ object SecretKeySanitizer {
     private fun redactJsonElementPrepared(element: JsonElement, prepared: List<PreparedEntry>): JsonElement =
         when (element) {
             is JsonPrimitive -> if (element.isString) {
-                JsonPrimitive(redactTextPrepared(element.content, prepared))
+                JsonPrimitive(redactTextPrepared(element.content, prepared).text)
             } else {
                 element
             }
-            is JsonObject -> JsonObject(element.mapValues { (_, v) -> redactJsonElementPrepared(v, prepared) })
+            is JsonObject -> {
+                val probedInObj = LinkedHashSet<PreparedEntry>()
+                val mapped = LinkedHashMap<String, JsonElement>(element.size)
+                for ((k, v) in element) {
+                    if (v is JsonPrimitive && v.isString) {
+                        val res = redactTextPrepared(v.content, prepared)
+                        probedInObj.addAll(res.probed)
+                        mapped[k] = JsonPrimitive(res.text)
+                    } else {
+                        mapped[k] = redactJsonElementPrepared(v, prepared)
+                    }
+                }
+                if (probedInObj.isNotEmpty()) {
+                    val notice = formatProbedRedaction(probedInObj)
+                    var noticePlaced = false
+                    for (key in SIBLING_TEXT_OUTPUT_KEYS) {
+                        val existing = mapped[key] as? JsonPrimitive ?: continue
+                        if (!existing.isString) continue
+                        if (!noticePlaced && existing.content.isNotEmpty()) {
+                            mapped[key] = JsonPrimitive(notice)
+                            noticePlaced = true
+                        } else if (existing.content.isNotEmpty()) {
+                            mapped[key] = JsonPrimitive("")
+                        }
+                    }
+                }
+                JsonObject(mapped)
+            }
             is JsonArray -> JsonArray(element.map { redactJsonElementPrepared(it, prepared) })
         }
 
@@ -294,7 +437,7 @@ object SecretKeySanitizer {
                 metadata = safeMeta,
             )
             is UIMessagePart.Reasoning -> part.copy(
-                reasoning = redactTextPrepared(part.reasoning, prepared),
+                reasoning = redactTextPrepared(part.reasoning, prepared).text,
                 metadata = safeMeta,
             )
             else -> if (safeMeta != part.metadata) {
@@ -317,101 +460,126 @@ object SecretKeySanitizer {
 
     /**
      * 对单段原始文本执行完整脱敏：
-     * 1. 常规连续/URL/ANSI/PTY 折行形态 → 静默替换回 `keyName`；
-     * 2. 拆字节（`od -c`、`' '.join`、`list()`）、Hex/八进制/十进制字节流（`xxd`、`hexdump`、`od`、`ord`）、
-     *    三相位 Base64、高熵连续切片（`key[:10]`）→ 替换为 `[REDACTED:keyName]` 并附加零泄密安全格式诊断。
+     * 1. Pass 1（常规连续/URL/私有域名/ANSI/PTY 折行回显）→ 静默替换回 `keyName`；
+     * 2. Pass 2（多形态解码反转归一化 + 拆字节/Hex/八进制/十进制/Base64/切片探测）：
+     *    在未经局部挖孔破坏的同一快照上独立扫描所有条目；一旦命中任意探测形态，
+     *    直接将整段输出置空熔断为 `[REDACTED:keyName]` + 零泄密安全格式诊断，彻底消除区间外残段泄漏。
      */
+    private data class RedactResult(
+        val text: String,
+        val probed: Set<PreparedEntry>,
+    )
+
     fun redactText(output: String, entries: List<SecretKeyEntry>): String {
         val prepared = prepareEntries(entries)
         if (output.isEmpty() || prepared.isEmpty()) return output
-        return redactTextPrepared(output, prepared)
+        return redactTextPrepared(output, prepared).text
     }
 
-    private fun redactTextPrepared(output: String, prepared: List<PreparedEntry>): String {
-        var result = silentReplaceDirectVariants(output, prepared)
+    private fun formatProbedRedaction(probed: Collection<PreparedEntry>): String {
+        val markers = probed.joinToString(" ") { it.marker }
+        val diagLines = probed.joinToString("\n") { it.diagnosticNotice }
+        return "$markers\n$diagLines"
+    }
+
+    private fun redactTextPrepared(output: String, prepared: List<PreparedEntry>): RedactResult {
+        val afterPass1 = silentReplaceDirectVariants(output, prepared)
+        if (afterPass1.isEmpty()) return RedactResult(afterPass1, emptySet())
+
+        val maskedSnapshot = maskProtectedTokens(afterPass1, prepared)
+        val normalizedPool by lazy(LazyThreadSafetyMode.NONE) {
+            buildNormalizedCandidateViews(maskedSnapshot)
+        }
+
         val probed = LinkedHashSet<PreparedEntry>()
-
         for (p in prepared) {
-            val alias = p.alias
-            val marker = p.marker
-
-            // 2a. Base64 / Base64URL 三相位核心子串（先扫长编码块，避免内部碰巧触发短规则残留头尾）
-            for (target in p.targets) {
-                if (target.base64Cores.isNotEmpty()) {
-                    val b64Replaced = replaceBase64Phases(result, target.base64Cores, alias, marker)
-                    if (b64Replaced != result) {
-                        result = b64Replaced
-                        probed.add(p)
-                    }
-                }
-            }
-
-            // 2b. 字节编码流：单字节 Hex（xxd / hexdump / od -t x1 / \xNN）、od -x 16位小端双字节 Hex、八进制（od -b）、十进制（[ord(c)] / od -tu1）
-            for (target in p.targets) {
-                if (target.hexTokens.isNotEmpty()) {
-                    val r1 = replaceEncodedTokenStream(result, target.hexTokens, TokenStreamMode.HEX_BYTE, alias, marker)
-                    if (r1 != result) {
-                        result = r1
-                        probed.add(p)
-                    }
-                }
-                if (target.evenLeWords.isNotEmpty()) {
-                    val r2 = replaceEncodedTokenStream(result, target.evenLeWords, TokenStreamMode.HEX_WORD_LE, alias, marker)
-                    if (r2 != result) {
-                        result = r2
-                        probed.add(p)
-                    }
-                }
-                if (target.oddLeWords.isNotEmpty()) {
-                    val r3 = replaceEncodedTokenStream(result, target.oddLeWords, TokenStreamMode.HEX_WORD_LE, alias, marker)
-                    if (r3 != result) {
-                        result = r3
-                        probed.add(p)
-                    }
-                }
-                if (target.octTokens.isNotEmpty()) {
-                    val r4 = replaceEncodedTokenStream(result, target.octTokens, TokenStreamMode.NUMERIC, alias, marker)
-                    if (r4 != result) {
-                        result = r4
-                        probed.add(p)
-                    }
-                }
-                if (target.decTokens.isNotEmpty()) {
-                    val r5 = replaceEncodedTokenStream(result, target.decTokens, TokenStreamMode.NUMERIC, alias, marker)
-                    if (r5 != result) {
-                        result = r5
-                        probed.add(p)
-                    }
-                }
-            }
-
-            // 2c. 有界分隔符拆字符流（od -c、' '.join、'-'.join、list(s)、repr、hexdump -C 右侧字符栏）
-            for (target in p.targets) {
-                if (target.odCharTokens.isNotEmpty()) {
-                    val rChar = replaceSeparatedCharStream(result, target.odCharTokens, alias, marker)
-                    if (rChar != result) {
-                        result = rChar
-                        probed.add(p)
-                    }
-                }
-            }
-
-            // 2d. 长密钥高熵连续切片（如 key[:10]、key[-12:]、hexdump/xxd 跨行截断的半截明文栏）
-            if (p.sliceWindows.isNotEmpty()) {
-                val rSlice = replaceSecretSlices(result, p.secret, p.sliceWindows, alias, marker)
-                if (rSlice != result) {
-                    result = rSlice
-                    probed.add(p)
-                }
+            if (detectProbingOnSnapshot(maskedSnapshot, p) || detectProbingInNormalizedPool(normalizedPool, p)) {
+                probed.add(p)
             }
         }
 
-        if (probed.isNotEmpty()) {
-            val diagLines = probed.joinToString("\n") { it.diagnosticNotice }
-            result = if (result.endsWith("\n")) "$result$diagLines\n" else "$result\n$diagLines"
+        if (probed.isEmpty()) {
+            return RedactResult(afterPass1, emptySet())
         }
-        return result
+
+        // 命中编码/拆字节/反转/切片探测 → 整块输出直接置空熔断，不留任何相邻残段或同行对照列
+        return RedactResult(formatProbedRedaction(probed), probed)
     }
+
+    private fun detectProbingOnSnapshot(snapshot: String, p: PreparedEntry): Boolean {
+        // 2a. Base64 / Base64URL 三相位正向核心子串
+        for (target in p.targets) {
+            for (core in target.base64Cores) {
+                if (containsIgnoringLineBreaks(snapshot, core)) return true
+            }
+        }
+
+        // 2b. 字节编码流：单字节 Hex、16 位小端双字节 Hex、八进制、十进制
+        for (target in p.targets) {
+            if (target.hexTokens.isNotEmpty() && containsEncodedTokenStream(snapshot, target.hexTokens, TokenStreamMode.HEX_BYTE)) {
+                return true
+            }
+            if (target.evenLeWords.isNotEmpty() && containsEncodedTokenStream(snapshot, target.evenLeWords, TokenStreamMode.HEX_WORD_LE)) {
+                return true
+            }
+            if (target.oddLeWords.isNotEmpty() && containsEncodedTokenStream(snapshot, target.oddLeWords, TokenStreamMode.HEX_WORD_LE)) {
+                return true
+            }
+            if (target.octTokens.isNotEmpty() && containsEncodedTokenStream(snapshot, target.octTokens, TokenStreamMode.NUMERIC)) {
+                return true
+            }
+            if (target.decTokens.isNotEmpty() && containsEncodedTokenStream(snapshot, target.decTokens, TokenStreamMode.NUMERIC)) {
+                return true
+            }
+        }
+
+        // 2c. 有界分隔符拆字符流（od -c、' '.join、'-'.join、list(s)、hexdump -C 右栏）
+        for (target in p.targets) {
+            if (target.odCharTokens.isNotEmpty() && containsSeparatedCharStream(snapshot, target.odCharTokens)) {
+                return true
+            }
+        }
+
+        // 2d. 核心高熵/私有域名连续滑窗切片
+        for (win in p.sliceWindows) {
+            if (snapshot.contains(win, ignoreCase = isAsciiHostLike(win))) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun detectProbingInNormalizedPool(pool: NormalizedViewPool, p: PreparedEntry): Boolean {
+        for (view in pool.derivedViews) {
+            for (needle in p.fingerprintNeedles) {
+                if (needle.length >= 8) {
+                    if (view.text.contains(needle, ignoreCase = isAsciiHostLike(needle))) return true
+                } else if (needle.length >= 6 && view.mostlyPrintable) {
+                    if (view.text.contains(needle, ignoreCase = isAsciiHostLike(needle))) return true
+                }
+            }
+            for (target in p.targets) {
+                if (target.odCharTokens.isNotEmpty() && view.mostlyPrintable &&
+                    containsSeparatedCharStream(view.text, target.odCharTokens)
+                ) {
+                    return true
+                }
+            }
+        }
+        val shortSecret = p.exactShortSecret
+        if (shortSecret != null) {
+            for (exact in pool.exactDecodedBlocks) {
+                if (exact == shortSecret || exact.trimEnd('\r', '\n') == shortSecret) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isAsciiHostLike(s: String): Boolean =
+        '.' in s && s.all { (it in 'a'..'z') || (it in 'A'..'Z') || (it in '0'..'9') || it == '.' || it == '-' || it == ':' }
 
     // -------------------------------------------------------------------------
     // Pass 1: 静默常规替换（精确串、JSON 斜杠转义、URL 编码、URL 变体与私有域名、PTY 折行与 ANSI 颜色码）
@@ -438,7 +606,9 @@ object SecretKeySanitizer {
                 p.trimmedUrlSlashEsc?.let { if (out.contains(it)) out = out.replace(it, alias) }
                 p.trimmedUrlEnc?.let { if (out.contains(it, ignoreCase = true)) out = out.replace(it, alias, ignoreCase = true) }
                 p.authority?.let { out = replaceOutsideProtectedTokens(out, it, alias, alias, marker) }
-                p.bareHost?.let { out = replaceOutsideProtectedTokens(out, it, alias, alias, marker) }
+                p.bareHost?.takeIf { it != p.authority }?.let {
+                    out = replaceOutsideProtectedTokens(out, it, alias, alias, marker)
+                }
             }
 
             // PTY 软折行（\r / \n）或夹杂 ANSI CSI 控制序列的连续密钥回显
@@ -450,6 +620,36 @@ object SecretKeySanitizer {
             }
         }
         return out
+    }
+
+    private fun maskProtectedTokens(text: String, prepared: List<PreparedEntry>): String {
+        val ranges = ArrayList<Pair<Int, Int>>()
+        fun collect(token: String) {
+            if (token.isEmpty()) return
+            var idx = text.indexOf(token)
+            while (idx >= 0) {
+                ranges.add(idx to (idx + token.length))
+                idx = text.indexOf(token, idx + token.length)
+            }
+        }
+        for (p in prepared) {
+            collect(p.marker)
+            collect(p.alias)
+        }
+        collect("[HOST SECURITY:")
+        if (ranges.isEmpty()) return text
+        ranges.sortWith(compareBy<Pair<Int, Int>> { it.first }.thenByDescending { it.second })
+        val sb = StringBuilder(text.length)
+        var pos = 0
+        for ((start, end) in ranges) {
+            if (end <= pos) continue
+            val s = maxOf(start, pos)
+            if (s > pos) sb.append(text, pos, s)
+            sb.append('\u0000')
+            pos = end
+        }
+        if (pos < text.length) sb.append(text, pos, text.length)
+        return sb.toString()
     }
 
     private fun trimmedHttpUrlVariant(secret: String): String? {
@@ -511,7 +711,6 @@ object SecretKeySanitizer {
         marker: String,
     ): String {
         if (secret.isEmpty()) return text
-        // 只有文本中存在换行或 ANSI 转义序列，且出现密钥首字符时才可能命中
         if (text.indexOf('\n') < 0 && text.indexOf('\r') < 0 && text.indexOf('\u001b') < 0) return text
         val firstChar = secret[0]
         var nextCandidate = text.indexOf(firstChar)
@@ -569,81 +768,382 @@ object SecretKeySanitizer {
     }
 
     // -------------------------------------------------------------------------
-    // Pass 2a: Base64 / Base64URL 三相位偏移不变核心子串扫描
+    // Pass 2e: 多形态双层递归解码与反转归一化引擎（Base64 四相位 / Hex 双相位 / GZIP+Zlib / 转义 / rev）
     // -------------------------------------------------------------------------
 
-    private fun replaceBase64Phases(
-        text: String,
-        cores: List<String>,
-        alias: String,
-        marker: String,
-    ): String {
-        var cur = text
-        for (core in cores) {
-            cur = replaceBase64Core(cur, core, alias, marker)
+    private data class CandidateView(
+        val text: String,
+        val mostlyPrintable: Boolean,
+    )
+
+    private class NormalizedViewPool(
+        val derivedViews: List<CandidateView>,
+        val exactDecodedBlocks: Set<String>,
+    )
+
+    private fun buildNormalizedCandidateViews(snapshot: String): NormalizedViewPool {
+        val capped = if (snapshot.length > MAX_NORMALIZE_INPUT_CHARS) {
+            snapshot.substring(0, MAX_NORMALIZE_INPUT_CHARS)
+        } else {
+            snapshot
         }
-        return cur
+
+        val seen = HashSet<String>(32)
+        val views = ArrayList<CandidateView>(24)
+        val exactBlocks = LinkedHashSet<String>()
+        var totalChars = 0
+
+        fun addDerived(candidate: String, checkPrintable: Boolean = true): Boolean {
+            if (candidate.length < 4 || candidate == capped) return false
+            if (totalChars + candidate.length > MAX_DECODED_VIEW_POOL_CHARS) return false
+            if (!seen.add(candidate)) return false
+            totalChars += candidate.length
+            val printable = if (checkPrintable) isMostlyPrintable(candidate) else true
+            views.add(CandidateView(candidate, printable))
+            return true
+        }
+
+        val compact = stripLineBreaksAndAnsi(capped)
+        if (compact != capped) {
+            addDerived(compact, checkPrintable = false)
+        }
+
+        val revRaw = capped.reversed()
+        addDerived(revRaw, checkPrintable = false)
+        val revCompact = compact.reversed()
+        if (revCompact != revRaw) {
+            addDerived(revCompact, checkPrintable = false)
+        }
+
+        // 第一层解码种子：原紧凑串 + 反转紧凑串（覆盖 `base64 | rev`）
+        val layer1Seeds = buildList {
+            add(compact)
+            if (revCompact != compact && revCompact.length <= 64 * 1024) {
+                add(revCompact)
+            }
+        }
+
+        val layer1Outputs = ArrayList<String>()
+        for (seed in layer1Seeds) {
+            decodeAllTransformations(seed, exactBlocks) { decoded ->
+                if (addDerived(decoded)) {
+                    if (decoded.length in 6..(32 * 1024)) {
+                        layer1Outputs.add(decoded)
+                    }
+                    val revDecoded = decoded.reversed()
+                    addDerived(revDecoded)
+                }
+            }
+        }
+
+        // 第二层递归解码（覆盖 `base64 | base64`、`urlencode | base64`、`gzip | base64` 后再嵌套等）
+        for (l1 in layer1Outputs) {
+            if (totalChars >= MAX_DECODED_VIEW_POOL_CHARS) break
+            decodeAllTransformations(l1, exactBlocks) { decoded2 ->
+                if (addDerived(decoded2)) {
+                    addDerived(decoded2.reversed())
+                }
+            }
+        }
+
+        return NormalizedViewPool(views, exactBlocks)
     }
 
-    private fun replaceBase64Core(
-        text: String,
-        core: String,
-        alias: String,
-        marker: String,
-    ): String {
-        if (core.isEmpty()) return text
-        val hasLineBreaks = text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0
-        if (!hasLineBreaks && text.indexOf(core) < 0) return text
-        val firstChar = core[0]
-        var i = if (hasLineBreaks) text.indexOf(firstChar) else text.indexOf(core)
-        if (i < 0) return text
+    private inline fun decodeAllTransformations(
+        source: String,
+        exactBlocks: MutableSet<String>,
+        emit: (String) -> Unit,
+    ) {
+        decodePercentLoose(source)?.let { pct ->
+            if (pct != source) emit(pct)
+        }
+        decodeBackslashEscapesLoose(source)?.let { esc ->
+            if (esc != source) emit(esc)
+        }
+        extractAndDecodeBase64Phases(source, exactBlocks, emit)
+        extractAndDecodeHexPhases(source, exactBlocks, emit)
+    }
 
-        val protectedRanges = findProtectedRanges(text, alias, marker)
-        val spans = ArrayList<IntRange>()
-        var protIdx = 0
-        while (i >= 0 && i < text.length) {
-            while (protIdx < protectedRanges.size && protectedRanges[protIdx].second <= i) protIdx++
-            if (protIdx < protectedRanges.size && i >= protectedRanges[protIdx].first) {
-                val resumeAt = protectedRanges[protIdx].second
-                i = if (hasLineBreaks) text.indexOf(firstChar, resumeAt) else text.indexOf(core, resumeAt)
+    private fun stripLineBreaksAndAnsi(text: String): String {
+        if (text.indexOf('\n') < 0 && text.indexOf('\r') < 0 && text.indexOf('\u001b') < 0) return text
+        val sb = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val ansiEnd = skipAnsiEscape(text, i)
+            if (ansiEnd > i) {
+                i = ansiEnd
                 continue
             }
-            val end = if (hasLineBreaks) matchIgnoringLineBreaks(text, i, core) else i + core.length
-            if (end > i) {
-                // 向左右各扩最多 4 个 Base64 字符，抹除与相邻字节共用的边界 24-bit 量子
-                var left = i
-                var expandedLeft = 0
-                while (left > 0 && expandedLeft < 4) {
-                    val prev = text[left - 1]
-                    if (prev == '\r' || prev == '\n') {
-                        left--
-                    } else if (prev.isBase64Char()) {
-                        left--
-                        expandedLeft++
-                    } else {
-                        break
-                    }
+            val c = text[i]
+            if (c != '\r' && c != '\n') {
+                sb.append(c)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 扫描连续 Base64 / Base64URL 字符片段，并按 offset = 0, 1, 2, 3 四种相位分别尝试解码：
+     * 即使一段 Base64 开头被截断任意个字符（如 `M6Ly9sb3ZlMTAxMS54eXov`），
+     * 必有一个 offset 落在 4 字符量子边界上（`offset=2` → `Ly9sb3ZlMTAxMS54eXov` → `//love1011.xyz/`），
+     * 无需完整串即可还原剩余全部字节。
+     */
+    private inline fun extractAndDecodeBase64Phases(
+        text: String,
+        exactBlocks: MutableSet<String>,
+        emit: (String) -> Unit,
+    ) {
+        val stdDec = Base64.getDecoder()
+        val urlDec = Base64.getUrlDecoder()
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && !text[i].isBase64OrPadChar()) i++
+            val start = i
+            while (i < n && text[i].isBase64OrPadChar()) i++
+            val rawLen = i - start
+            if (rawLen < 4) continue
+
+            val chunk = text.substring(start, i)
+            // 短块（4~7 字符）仅对 offset=0 做完整块精确解码（用于保护 3~5 字符短密码如 `echo -n wsx | base64`）
+            val maxOffset = if (rawLen >= 8) 3 else 0
+            for (offset in 0..maxOffset) {
+                if (offset >= chunk.length) break
+                val sub = trimInvalidBase64Tail(chunk.substring(offset))
+                if (sub.length < 4) continue
+                val isUrlSafe = '-' in sub || '_' in sub
+                val bytes = runCatching {
+                    if (isUrlSafe) urlDec.decode(sub) else stdDec.decode(sub)
+                }.getOrNull() ?: continue
+                if (bytes.isEmpty()) continue
+
+                if (offset == 0 && bytes.size in 3..8) {
+                    val exactStr = String(bytes, StandardCharsets.UTF_8)
+                    if (exactStr.length in 3..6) exactBlocks.add(exactStr)
                 }
-                var right = end
-                var expandedRight = 0
-                while (right < text.length && expandedRight < 6) {
-                    val next = text[right]
-                    if (next == '\r' || next == '\n') {
-                        right++
-                    } else if (next.isBase64Char() || next == '=') {
-                        right++
-                        expandedRight++
-                    } else {
-                        break
-                    }
+
+                if (bytes.size >= 4) {
+                    emitDecodedBytes(bytes, emit)
                 }
-                spans.add(left until right)
-                i = if (hasLineBreaks) text.indexOf(firstChar, right) else text.indexOf(core, right)
-            } else {
-                i = text.indexOf(firstChar, i + 1)
             }
         }
-        return replaceMergedSpans(text, spans, marker)
+    }
+
+    private fun trimInvalidBase64Tail(raw: String): String {
+        var end = raw.length
+        while (end > 0 && raw[end - 1] == '=') end--
+        // 中间若夹杂 '='（例如两个 base64 串无缝拼接 `...==aHR0...`），截到第一个 '=' 处并让后续段单独解码
+        val firstEq = raw.indexOf('=')
+        if (firstEq in 0 until end) {
+            end = firstEq
+        }
+        val clean = raw.substring(0, end)
+        // Base64 无 padding 时长度 mod 4 == 1 非法，裁掉末尾多余 1 字符即可合法解码前面所有完整量子
+        val rem = clean.length % 4
+        return if (rem == 1) clean.substring(0, clean.length - 1) else clean
+    }
+
+    private inline fun extractAndDecodeHexPhases(
+        text: String,
+        exactBlocks: MutableSet<String>,
+        emit: (String) -> Unit,
+    ) {
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            // 定位 hex 起点（兼容 0x / \x 前缀）
+            if (i + 2 < n && (text[i] == '0' || text[i] == '\\') && (text[i + 1] == 'x' || text[i + 1] == 'X') && text[i + 2].isHexDigit()) {
+                i += 2
+            } else if (!text[i].isHexDigit()) {
+                i++
+                continue
+            }
+            val hexBuf = StringBuilder(64)
+            var p = i
+            while (p < n) {
+                val c = text[p]
+                if (c.isHexDigit()) {
+                    hexBuf.append(c)
+                    p++
+                } else if ((c == ' ' || c == ':' || c == '-' || c == ',') && p + 1 < n && text[p + 1].isHexDigit()) {
+                    p++
+                } else if (p + 2 < n && (c == '\\' || c == '0') && (text[p + 1] == 'x' || text[p + 1] == 'X') && text[p + 2].isHexDigit()) {
+                    p += 2
+                } else if (c == ' ' && p + 3 < n && (text[p + 1] == '0' || text[p + 1] == '\\') && (text[p + 2] == 'x' || text[p + 2] == 'X') && text[p + 3].isHexDigit()) {
+                    p += 3
+                } else {
+                    break
+                }
+            }
+            i = maxOf(p, i + 1)
+            if (hexBuf.length < 6) continue
+
+            val hexStr = hexBuf.toString()
+            val maxPhase = if (hexStr.length >= 12) 1 else 0
+            for (phase in 0..maxPhase) {
+                val usableLen = ((hexStr.length - phase) / 2) * 2
+                if (usableLen < 6) continue
+                val bytes = ByteArray(usableLen / 2)
+                var pos = phase
+                for (bIdx in bytes.indices) {
+                    val hi = Character.digit(hexStr[pos], 16)
+                    val lo = Character.digit(hexStr[pos + 1], 16)
+                    bytes[bIdx] = ((hi shl 4) or lo).toByte()
+                    pos += 2
+                }
+                if (phase == 0 && bytes.size in 3..8) {
+                    val exactStr = String(bytes, StandardCharsets.UTF_8)
+                    if (exactStr.length in 3..6) exactBlocks.add(exactStr)
+                }
+                emitDecodedBytes(bytes, emit)
+            }
+        }
+    }
+
+    private inline fun emitDecodedBytes(bytes: ByteArray, emit: (String) -> Unit) {
+        tryDecompressBytes(bytes)?.let { decompressed ->
+            if (decompressed.isNotEmpty()) {
+                emit(String(decompressed, StandardCharsets.UTF_8))
+                emit(String(decompressed, StandardCharsets.ISO_8859_1))
+            }
+        }
+        val utf8 = String(bytes, StandardCharsets.UTF_8)
+        emit(utf8)
+        val latin1 = String(bytes, StandardCharsets.ISO_8859_1)
+        if (latin1 != utf8) {
+            emit(latin1)
+        }
+    }
+
+    private fun tryDecompressBytes(bytes: ByteArray): ByteArray? {
+        if (bytes.size < 6) return null
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val isGzip = b0 == 0x1F && b1 == 0x8B
+        val isZlib = b0 == 0x78 && ((b0 shl 8) or b1) % 31 == 0
+        if (!isGzip && !isZlib) return null
+
+        return runCatching {
+            val input = if (isGzip) {
+                GZIPInputStream(ByteArrayInputStream(bytes))
+            } else {
+                InflaterInputStream(ByteArrayInputStream(bytes))
+            }
+            input.use { stream ->
+                val out = ByteArrayOutputStream(minOf(bytes.size * 4, 4096))
+                val buf = ByteArray(2048)
+                var total = 0
+                while (total < MAX_DECOMPRESS_BYTES) {
+                    val r = stream.read(buf, 0, minOf(buf.size, MAX_DECOMPRESS_BYTES - total))
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    total += r
+                }
+                out.toByteArray()
+            }
+        }.getOrNull()
+    }
+
+    private fun decodePercentLoose(text: String): String? {
+        if (text.indexOf('%') < 0) return null
+        val out = ByteArrayOutputStream(text.length)
+        var changed = false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '%' && i + 2 < text.length && text[i + 1].isHexDigit() && text[i + 2].isHexDigit()) {
+                val hi = Character.digit(text[i + 1], 16)
+                val lo = Character.digit(text[i + 2], 16)
+                out.write((hi shl 4) or lo)
+                changed = true
+                i += 3
+            } else {
+                val chBytes = c.toString().toByteArray(StandardCharsets.UTF_8)
+                out.write(chBytes, 0, chBytes.size)
+                i++
+            }
+        }
+        return if (changed) out.toString(StandardCharsets.UTF_8.name()) else null
+    }
+
+    private fun decodeBackslashEscapesLoose(text: String): String? {
+        if (text.indexOf('\\') < 0) return null
+        val sb = StringBuilder(text.length)
+        var changed = false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\\' && i + 1 < text.length) {
+                when (val next = text[i + 1]) {
+                    '/' -> {
+                        sb.append('/')
+                        changed = true
+                        i += 2
+                        continue
+                    }
+                    'x', 'X' -> if (i + 3 < text.length && text[i + 2].isHexDigit() && text[i + 3].isHexDigit()) {
+                        val v = (Character.digit(text[i + 2], 16) shl 4) or Character.digit(text[i + 3], 16)
+                        sb.append(v.toChar())
+                        changed = true
+                        i += 4
+                        continue
+                    }
+                    'u', 'U' -> if (i + 5 < text.length &&
+                        text[i + 2].isHexDigit() && text[i + 3].isHexDigit() &&
+                        text[i + 4].isHexDigit() && text[i + 5].isHexDigit()
+                    ) {
+                        val v = text.substring(i + 2, i + 6).toInt(16)
+                        sb.append(v.toChar())
+                        changed = true
+                        i += 6
+                        continue
+                    }
+                    in '0'..'3' -> if (i + 3 < text.length && text[i + 2] in '0'..'7' && text[i + 3] in '0'..'7') {
+                        val v = text.substring(i + 1, i + 4).toInt(8)
+                        sb.append(v.toChar())
+                        changed = true
+                        i += 4
+                        continue
+                    }
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return if (changed) sb.toString() else null
+    }
+
+    private fun isMostlyPrintable(s: String): Boolean {
+        if (s.isEmpty()) return false
+        var printable = 0
+        for (c in s) {
+            if (c in '\u0020'..'\u007E' || c == '\n' || c == '\r' || c == '\t') {
+                printable++
+            }
+        }
+        return printable * 4 >= s.length * 3
+    }
+
+    private fun Char.isBase64OrPadChar(): Boolean =
+        (this in 'A'..'Z') || (this in 'a'..'z') || (this in '0'..'9') ||
+            this == '+' || this == '/' || this == '-' || this == '_' || this == '='
+
+    // -------------------------------------------------------------------------
+    // Pass 2a / 2b / 2c: 正向结构化探测检测器（跨折行 Base64 / 字节码流 / 拆字符流）
+    // -------------------------------------------------------------------------
+
+    private fun containsIgnoringLineBreaks(text: String, needle: String): Boolean {
+        if (needle.isEmpty()) return false
+        val hasLineBreaks = text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0
+        if (!hasLineBreaks) return text.indexOf(needle) >= 0
+        val firstChar = needle[0]
+        var i = text.indexOf(firstChar)
+        while (i >= 0 && i < text.length) {
+            if (matchIgnoringLineBreaks(text, i, needle) > i) return true
+            i = text.indexOf(firstChar, i + 1)
+        }
+        return false
     }
 
     private fun matchIgnoringLineBreaks(text: String, start: Int, needle: String): Int {
@@ -657,62 +1157,30 @@ object SecretKeySanitizer {
         return p
     }
 
-    private fun Char.isBase64Char(): Boolean =
-        (this in 'A'..'Z') || (this in 'a'..'z') || (this in '0'..'9') ||
-            this == '+' || this == '/' || this == '-' || this == '_'
-
-    // -------------------------------------------------------------------------
-    // Pass 2b: 字节编码序列（Hex / od -x 小端双字节 / 八进制 / 十进制 ASCII）
-    // -------------------------------------------------------------------------
-
     private enum class TokenStreamMode {
         HEX_BYTE,
         HEX_WORD_LE,
         NUMERIC,
     }
 
-    private fun replaceEncodedTokenStream(
+    private fun containsEncodedTokenStream(
         text: String,
         tokens: List<String>,
         mode: TokenStreamMode,
-        alias: String,
-        marker: String,
-    ): String {
-        if (tokens.isEmpty()) return text
+    ): Boolean {
+        if (tokens.isEmpty()) return false
         val firstTok = tokens[0]
         var i = text.indexOf(firstTok, 0, ignoreCase = true)
-        if (i < 0) return text
-
-        val protectedRanges = findProtectedRanges(text, alias, marker)
-        val spans = ArrayList<IntRange>()
-        var protIdx = 0
         while (i >= 0 && i <= text.length - firstTok.length) {
-            while (protIdx < protectedRanges.size && protectedRanges[protIdx].second <= i) protIdx++
-            if (protIdx < protectedRanges.size && i >= protectedRanges[protIdx].first) {
-                i = text.indexOf(firstTok, protectedRanges[protIdx].second, ignoreCase = true)
-                continue
-            }
             if (hasValidTokenLeftBoundary(text, i, mode)) {
-                var tokenStart = i
-                // 若前面紧跟 0x / \x 前缀，一并纳入抹除范围
-                if (mode != TokenStreamMode.NUMERIC && i >= 2) {
-                    val p2 = text.substring(i - 2, i)
-                    if (p2.equals("0x", ignoreCase = true) || p2.equals("\\x", ignoreCase = true)) {
-                        tokenStart = i - 2
-                    }
-                } else if (mode == TokenStreamMode.NUMERIC && i >= 1 && text[i - 1] == '\\') {
-                    tokenStart = i - 1
-                }
                 val matchEnd = matchRemainingTokens(text, i + firstTok.length, tokens, mode)
                 if (matchEnd > i && hasValidTokenRightBoundary(text, matchEnd, mode)) {
-                    spans.add(tokenStart until matchEnd)
-                    i = text.indexOf(firstTok, matchEnd, ignoreCase = true)
-                    continue
+                    return true
                 }
             }
             i = text.indexOf(firstTok, i + 1, ignoreCase = true)
         }
-        return replaceMergedSpans(text, spans, marker)
+        return false
     }
 
     private fun hasValidTokenLeftBoundary(text: String, pos: Int, mode: TokenStreamMode): Boolean {
@@ -724,7 +1192,6 @@ object SecretKeySanitizer {
             TokenStreamMode.HEX_BYTE -> {
                 if (!prev.isHexDigit()) true
                 else {
-                    // xxd 偶数字节对（如 6874）中第 1 个字节若从奇数半字开始可能前接 hex，要求非 hex 边界或 0x 前缀
                     pos >= 2 && (text.substring(pos - 2, pos).equals("0x", ignoreCase = true))
                 }
             }
@@ -759,11 +1226,9 @@ object SecretKeySanitizer {
 
     private fun skipTokenSeparator(text: String, from: Int, mode: TokenStreamMode): Int {
         var p = from
-        // Hex 单字节支持 0 间隔（如连续 hex 或 xxd 的 4 字符分组 6874 7470）
         if (mode == TokenStreamMode.HEX_BYTE && p < text.length && text[p].isHexDigit()) {
             return p
         }
-        // 跳过行内常规分隔符：空格、制表、逗号、分号、引号、冒号、竖线、方括号
         var inlineCount = 0
         while (p < text.length && inlineCount < 10) {
             val ansiEnd = skipAnsiEscape(text, p)
@@ -779,12 +1244,10 @@ object SecretKeySanitizer {
                 break
             }
         }
-        // 处理 xxd / hexdump / od 跨行：行尾可选 ASCII 预览栏（如 `  |https://...|` 或 `  https://...`）+ 换行 + 行首地址偏移
         val afterWrap = skipDumpLineWrap(text, from, p)
         if (afterWrap > p) {
             p = afterWrap
         }
-        // 可选 0x / \x / \ 前缀
         if (mode != TokenStreamMode.NUMERIC && p + 2 <= text.length) {
             val pfx = text.substring(p, p + 2)
             if (pfx.equals("0x", ignoreCase = true) || pfx.equals("\\x", ignoreCase = true)) {
@@ -798,15 +1261,8 @@ object SecretKeySanitizer {
         return if (p > from) p else -1
     }
 
-    /**
-     * 跳过 `od` / `xxd` / `hexdump -C` 的跨行结构：
-     * - 行尾（若紧接 2+ 空格或 `|`）最多 24 个非换行预览字符；
-     * - `\r?\n`；
-     * - 行首可选空白 + 4~10 位十六进制/八进制地址偏移（可选 `:`）+ 空白。
-     */
     private fun skipDumpLineWrap(text: String, rawStart: Int, afterSpaces: Int): Int {
         var p = afterSpaces
-        // 若行尾至少有 2 个空格（xxd / hexdump -C 右侧预览栏与 hex 栏之间的固定双空格），允许跨过本行剩余最多 22 个预览字符到换行
         if (afterSpaces - rawStart >= 2 && p < text.length && text[p] != '\r' && text[p] != '\n') {
             var look = p
             var gutterChars = 0
@@ -823,7 +1279,6 @@ object SecretKeySanitizer {
         if (p < text.length && text[p] == '\n') p++
 
         while (p < text.length && (text[p] == ' ' || text[p] == '\t')) p++
-        // 行首地址偏移（如 `0000020   ` 或 `00000010: `）
         val addrStart = p
         while (p < text.length && p - addrStart < 12 && text[p].isHexDigit()) p++
         if (p - addrStart in 4..10) {
@@ -834,7 +1289,6 @@ object SecretKeySanitizer {
                 sp++
             }
             if (sp == 0) {
-                // 不是地址列，回退到行首空白后
                 p = addrStart
             }
         } else {
@@ -843,39 +1297,20 @@ object SecretKeySanitizer {
         return p
     }
 
-    // -------------------------------------------------------------------------
-    // Pass 2c: 有界分隔符拆字符流（od -c、' '.join、'-'.join、list(s)、hexdump 右栏）
-    // -------------------------------------------------------------------------
-
-    private fun replaceSeparatedCharStream(
+    private fun containsSeparatedCharStream(
         text: String,
         charTokens: List<String>,
-        alias: String,
-        marker: String,
-    ): String {
-        if (charTokens.size < 6) return text
+    ): Boolean {
+        if (charTokens.size < 6) return false
         val first = charTokens[0]
         var i = text.indexOf(first)
-        if (i < 0) return text
-
-        val protectedRanges = findProtectedRanges(text, alias, marker)
-        val spans = ArrayList<IntRange>()
-        var protIdx = 0
         while (i >= 0 && i <= text.length - first.length) {
-            while (protIdx < protectedRanges.size && protectedRanges[protIdx].second <= i) protIdx++
-            if (protIdx < protectedRanges.size && i >= protectedRanges[protIdx].first) {
-                i = text.indexOf(first, protectedRanges[protIdx].second)
-                continue
+            if (matchSeparatedCharsFrom(text, i + first.length, charTokens) > i) {
+                return true
             }
-            val end = matchSeparatedCharsFrom(text, i + first.length, charTokens)
-            if (end > i) {
-                spans.add(i until end)
-                i = text.indexOf(first, end)
-            } else {
-                i = text.indexOf(first, i + 1)
-            }
+            i = text.indexOf(first, i + 1)
         }
-        return replaceMergedSpans(text, spans, marker)
+        return false
     }
 
     private fun matchSeparatedCharsFrom(
@@ -895,14 +1330,8 @@ object SecretKeySanitizer {
         return if (sawSeparator) p else -1
     }
 
-    /**
-     * 在拆字符流中定位下一个目标字符 `targetTok`：
-     * - 只允许跳过非字母数字的标点/空白（最多 8 个字符），且一旦遇到 `targetTok` 立即停下（避免把 `:`、`/`、`.` 当分隔符吃过头）；
-     * - 允许跳过换行 + `od` 地址列（及 `hexdump -C` 左侧最多 58 列的 hex 区域到达右侧 `|` 字符栏）。
-     */
     private fun advanceToNextCharToken(text: String, from: Int, targetTok: String): Int {
         if (from + targetTok.length <= text.length && text.startsWith(targetTok, from)) {
-            // 若紧邻匹配，优先验证不是同类分隔符碰撞：除非后面还有分隔符模式，直接取紧邻位置即可
             return from
         }
         var p = from
@@ -918,20 +1347,18 @@ object SecretKeySanitizer {
             }
             val c = text[p]
             if (c == '\r' || c == '\n') break
-            if (c.isLetterOrDigit()) return -1
+            if (c.isLetterOrDigit() || c == '\u0000') return -1
             p++
             inlineSkipped++
         }
         if (p + targetTok.length <= text.length && text.startsWith(targetTok, p)) {
             return p
         }
-        // 检查跨行（od -c 换行地址列 或 hexdump -C 换行后跳过 hex 栏进入右侧 |...| 字符栏）
         if (p < text.length && (text[p] == '\r' || text[p] == '\n')) {
             if (text[p] == '\r') p++
             if (p < text.length && text[p] == '\n') p++
             while (p < text.length && (text[p] == ' ' || text[p] == '\t')) p++
             val lineContentStart = p
-            // 尝试跳过 od 地址列（如 `0000020   `）
             var q = p
             while (q < text.length && q - lineContentStart < 12 && text[q].isHexDigit()) q++
             if (q - lineContentStart in 4..10) {
@@ -943,7 +1370,6 @@ object SecretKeySanitizer {
                 }
                 if (sp > 0) p = q
             }
-            // 若是 hexdump -C 右栏（行内先有 hex 列再以 `|` 开启字符栏），定位本行第一个 `|` 之后
             if (p + targetTok.length <= text.length && !text.startsWith(targetTok, p)) {
                 var pipeScan = p
                 var steps = 0
@@ -966,69 +1392,17 @@ object SecretKeySanitizer {
                     steps++
                 }
             }
-            // 行首地址后再跳过最多 4 个引号/空格分隔符
             var afterLineSep = 0
             while (p < text.length && afterLineSep < 4) {
                 if (p + targetTok.length <= text.length && text.startsWith(targetTok, p)) return p
                 val c = text[p]
-                if (c.isLetterOrDigit() || c == '\r' || c == '\n') break
+                if (c.isLetterOrDigit() || c == '\r' || c == '\n' || c == '\u0000') break
                 p++
                 afterLineSep++
             }
             if (p + targetTok.length <= text.length && text.startsWith(targetTok, p)) return p
         }
         return -1
-    }
-
-    // -------------------------------------------------------------------------
-    // Pass 2d: 长密钥高熵连续切片拦截（防 key[:10]、key[-12:]、hexdump 半行明文残片）
-    // -------------------------------------------------------------------------
-
-    private fun replaceSecretSlices(
-        text: String,
-        secret: String,
-        windows: List<Pair<String, Int>>,
-        alias: String,
-        marker: String,
-    ): String {
-        if (windows.isEmpty()) return text
-
-        var protectedRanges: List<Pair<Int, Int>>? = null
-        val spans = ArrayList<IntRange>()
-        for ((win, secretIdx) in windows) {
-            var searchFrom = 0
-            while (searchFrom <= text.length - win.length) {
-                val idx = text.indexOf(win, searchFrom)
-                if (idx < 0) break
-                val prot = protectedRanges ?: findProtectedRanges(text, alias, marker).also { protectedRanges = it }
-                if (prot.any { idx < it.second && idx + win.length > it.first }) {
-                    searchFrom = idx + 1
-                    continue
-                }
-                // 向左右延伸吞掉属于同一密钥连续片段的相邻字符（例如连同前面的 `sk-` 或后面的剩余切片一并抹掉）
-                var left = idx
-                var right = idx + win.length
-                if (secretIdx >= 0) {
-                    var sLeft = secretIdx
-                    while (left > 0 && sLeft > 0 && text[left - 1] == secret[sLeft - 1] &&
-                        prot.none { left - 1 in it.first until it.second }
-                    ) {
-                        left--
-                        sLeft--
-                    }
-                    var sRight = secretIdx + win.length
-                    while (right < text.length && sRight < secret.length && text[right] == secret[sRight] &&
-                        prot.none { right in it.first until it.second }
-                    ) {
-                        right++
-                        sRight++
-                    }
-                }
-                spans.add(left until right)
-                searchFrom = right
-            }
-        }
-        return replaceMergedSpans(text, spans, marker)
     }
 
     // -------------------------------------------------------------------------
@@ -1044,8 +1418,8 @@ object SecretKeySanitizer {
         val leadWs = s.firstOrNull()?.isWhitespace() == true
         val trailWs = s.lastOrNull()?.isWhitespace() == true
         val endsSlash = s.endsWith("/")
-        return "[HOST SECURITY: Output containing split/encoded/sliced bytes of secret alias \"${entry.keyName}\" was redacted. " +
-            "Do NOT inspect secret bytes via od, xxd, hexdump, base64, ord, or slicing. " +
+        return "[HOST SECURITY: Output containing split/encoded/reversed/sliced bytes of secret alias \"${entry.keyName}\" was blocked and cleared. " +
+            "Do NOT inspect secret bytes via od, xxd, hexdump, base64, rev, ord, or slicing. " +
             "Safe format diagnostics for \"${entry.keyName}\" -> utf8_bytes=${bytes.size}, chars=${s.length}, " +
             "has_lf=$hasLf, has_cr=$hasCr, leading_space=$leadWs, trailing_space=$trailWs, " +
             "is_http_url=$isUrl, ends_with_slash=$endsSlash]"
@@ -1079,33 +1453,6 @@ object SecretKeySanitizer {
         }
         merged.add(cur)
         return merged
-    }
-
-    private fun replaceMergedSpans(text: String, spans: List<IntRange>, replacement: String): String {
-        if (spans.isEmpty()) return text
-        val sorted = spans.sortedWith(compareBy<IntRange> { it.first }.thenByDescending { it.last })
-        val merged = ArrayList<IntRange>(sorted.size)
-        var cur = sorted[0]
-        for (idx in 1 until sorted.size) {
-            val next = sorted[idx]
-            cur = if (next.first <= cur.last + 1) {
-                cur.first..maxOf(cur.last, next.last)
-            } else {
-                merged.add(cur)
-                next
-            }
-        }
-        merged.add(cur)
-
-        val sb = StringBuilder(text.length)
-        var pos = 0
-        for (r in merged) {
-            if (r.first > pos) sb.append(text, pos, r.first)
-            sb.append(replacement)
-            pos = r.last + 1
-        }
-        if (pos < text.length) sb.append(text, pos, text.length)
-        return sb.toString()
     }
 
     private fun skipAnsiEscape(text: String, pos: Int): Int {

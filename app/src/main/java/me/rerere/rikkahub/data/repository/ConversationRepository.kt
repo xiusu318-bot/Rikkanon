@@ -311,36 +311,49 @@ class ConversationRepository(
     }
 
     suspend fun insertConversation(conversation: Conversation) {
-        database.withTransaction {
-            conversationDAO.insert(
-                conversationToConversationEntity(conversation)
-            )
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+        upsertConversation(conversation)
+    }
+
+    /**
+     * 在单事务内原子执行「不存在则插入，存在则更新」，
+     * 避免并发保存同一新建对话（特别是子代理并发创建/入队/检查点）时触发 `UNIQUE constraint failed`。
+     * 返回值表示本次是否为首次插入。
+     */
+    suspend fun upsertConversation(conversation: Conversation): Boolean {
+        val convId = conversation.id.toString()
+        val entity = conversationToConversationEntity(conversation)
+        val inserted = database.withTransaction {
+            val exists = conversationDAO.existsById(convId)
+            if (!exists) {
+                conversationDAO.insert(entity)
+                saveMessageNodes(convId, conversation.messageNodes)
+                true
+            } else {
+                conversationDAO.update(entity)
+                messageNodeDAO.deleteByConversation(convId)
+                saveMessageNodes(convId, conversation.messageNodes)
+                false
+            }
         }
         messageFtsManager.indexConversation(conversation)
-        runCatching {
-            org.koin.mp.KoinPlatformTools.defaultContext().getOrNull()
-                ?.getOrNull<me.rerere.rikkahub.data.plugin.PluginBridge>()
-                ?.emit("conversation.create", kotlinx.serialization.json.buildJsonObject {
-                    put("conversationId", kotlinx.serialization.json.JsonPrimitive(conversation.id.toString()))
-                    put("assistantId", kotlinx.serialization.json.JsonPrimitive(conversation.assistantId.toString()))
-                    conversation.config?.parentConversationId?.let {
-                        put("parentConversationId", kotlinx.serialization.json.JsonPrimitive(it.toString()))
-                    }
-                })
+        if (inserted) {
+            runCatching {
+                org.koin.mp.KoinPlatformTools.defaultContext().getOrNull()
+                    ?.getOrNull<me.rerere.rikkahub.data.plugin.PluginBridge>()
+                    ?.emit("conversation.create", kotlinx.serialization.json.buildJsonObject {
+                        put("conversationId", kotlinx.serialization.json.JsonPrimitive(convId))
+                        put("assistantId", kotlinx.serialization.json.JsonPrimitive(conversation.assistantId.toString()))
+                        conversation.config?.parentConversationId?.let {
+                            put("parentConversationId", kotlinx.serialization.json.JsonPrimitive(it.toString()))
+                        }
+                    })
+            }
         }
+        return inserted
     }
 
     suspend fun updateConversation(conversation: Conversation) {
-        database.withTransaction {
-            conversationDAO.update(
-                conversationToConversationEntity(conversation)
-            )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
-        }
-        messageFtsManager.indexConversation(conversation)
+        upsertConversation(conversation)
     }
 
     /**
@@ -353,28 +366,34 @@ class ConversationRepository(
         dirtyFromNodeIndex: Int = (conversation.messageNodes.size - 1).coerceAtLeast(0),
     ) {
         require(conversation.messageNodes.none { it.messages.any { message -> message.hasBase64Part() } })
-        if (!existsConversationById(conversation.id)) {
-            insertConversation(conversation)
-            return
-        }
         val convId = conversation.id.toString()
         val nodes = conversation.messageNodes
         val startIdx = dirtyFromNodeIndex.coerceIn(0, nodes.size)
-        database.withTransaction {
-            conversationDAO.updateTimestamp(convId, conversation.updateAt.toEpochMilli())
-            if (startIdx < nodes.size) {
-                val tailEntities = nodes.subList(startIdx, nodes.size).mapIndexed { offset, node ->
-                    MessageNodeEntity(
-                        id = node.id.toString(),
-                        conversationId = convId,
-                        nodeIndex = startIdx + offset,
-                        messages = JsonInstant.encodeToString(node.messages),
-                        selectIndex = node.selectIndex,
-                    )
+        val inserted = database.withTransaction {
+            if (!conversationDAO.existsById(convId)) {
+                conversationDAO.insert(conversationToConversationEntity(conversation))
+                saveMessageNodes(convId, nodes)
+                true
+            } else {
+                conversationDAO.updateTimestamp(convId, conversation.updateAt.toEpochMilli())
+                if (startIdx < nodes.size) {
+                    val tailEntities = nodes.subList(startIdx, nodes.size).mapIndexed { offset, node ->
+                        MessageNodeEntity(
+                            id = node.id.toString(),
+                            conversationId = convId,
+                            nodeIndex = startIdx + offset,
+                            messages = JsonInstant.encodeToString(node.messages),
+                            selectIndex = node.selectIndex,
+                        )
+                    }
+                    messageNodeDAO.insertAll(tailEntities)
                 }
-                messageNodeDAO.insertAll(tailEntities)
+                messageNodeDAO.deleteFromIndex(convId, nodes.size)
+                false
             }
-            messageNodeDAO.deleteFromIndex(convId, nodes.size)
+        }
+        if (inserted) {
+            messageFtsManager.indexConversation(conversation)
         }
     }
 
@@ -489,6 +508,33 @@ class ConversationRepository(
             id = conversationId.toString(),
             isPinned = isPinned,
         )
+    }
+
+    /** 单列更新标题，避免异步生成标题完成后拿旧整行快照覆盖流式消息或子代理配置。 */
+    suspend fun updateConversationTitle(conversationId: Uuid, title: String) {
+        conversationDAO.updateTitle(
+            id = conversationId.toString(),
+            title = title,
+        )
+    }
+
+    /** 单列更新建议列表，避免异步生成建议完成后拿旧整行快照覆盖流式消息或子代理配置。 */
+    suspend fun updateConversationSuggestions(conversationId: Uuid, suggestions: List<String>) {
+        conversationDAO.updateSuggestions(
+            id = conversationId.toString(),
+            suggestions = JsonInstant.encodeToString(suggestions),
+        )
+    }
+
+    /** 按 `parentConversationId` 从数据库反查归属该主对话的全部子代理会话摘要，作为主对话 `config` 映射丢失时的兜底修复来源。 */
+    suspend fun getSubConversationsOfParent(parentId: Uuid): List<Conversation> {
+        return conversationDAO.getConversationsReferencingParent(parentId.toString())
+            .mapNotNull { entity ->
+                runCatching { conversationEntityToConversation(entity, emptyList()) }.getOrNull()
+            }
+            .filter { conv ->
+                conv.id != parentId && conv.config?.parentConversationId == parentId
+            }
     }
 
     suspend fun updateConversationAssistant(conversationId: Uuid, assistantId: Uuid) {

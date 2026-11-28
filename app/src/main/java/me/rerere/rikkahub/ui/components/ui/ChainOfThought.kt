@@ -88,10 +88,7 @@ fun <T> ChainOfThought(
     val cardBody: @Composable () -> Unit = {
         Column(
             modifier = Modifier
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-                .animateContentSize(
-                    animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec()
-                ),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
         ) {
             val visibleSteps = if (expanded || !canCollapse) {
                 steps

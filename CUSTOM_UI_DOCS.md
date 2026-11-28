@@ -1075,7 +1075,7 @@ ui.page("SettingDonate", {
   - `Lorebook`（`me.rerere.rikkahub.data.model.Lorebook`）：`getId()` (`Uuid`)、`getName()` (`String`)、`getDescription()` (`String`)、`getEnabled()` (`boolean`)、`getEntries()` (`List<LorebookEntry>`)
   - `PromptInjection$ModeInjection`：`getId()` (`Uuid`)、`getName()` (`String`)、`getEnabled()` (`boolean`)、`getPrompt()` (`String`)
   - `QuickMessage`（`me.rerere.rikkahub.data.model.QuickMessage`）：`getId()` (`Uuid`)、`getTitle()` (`String`)、`getContent()` (`String`)
-  - `SecretKeyEntry`（`me.rerere.rikkahub.data.datastore.SecretKeyEntry`）：`getId()` (`Uuid`)、`getAlias()` (`String`)、`getDescription()` (`String`)
+  - `SecretKeyEntry`（`me.rerere.rikkahub.data.datastore.SecretKeyEntry`）：`getId()` (`Uuid`)、`getKeyName()` (`String`)、`getDescription()` (`String`)、`getEnabled()` (`boolean`)、`getReplaceMode()`（枚举 `SecretKeyReplaceMode`：`EXEC_ONLY` / `GLOBAL`）
   - `McpServerConfig`（`me.rerere.rikkahub.data.ai.mcp.McpServerConfig`）：`getId()` (`Uuid`)、`getEnable()` (`boolean`)、`getCommonOptions()`（含 `.getName()`）
   - `TTSProviderSetting` / `ASRProviderSetting`：`getId()` (`Uuid`)、`getName()` (`String`)、`getEnabled()` (`boolean`)
   - `Workspaces` / `Skills` / `Plugins` 服务：`host.get("me.rerere.rikkahub.data.repository.WorkspaceRepository")`、`host.get("me.rerere.rikkahub.data.skills.SkillManager")`、`host.get("me.rerere.plugin.host.PluginHost")`。

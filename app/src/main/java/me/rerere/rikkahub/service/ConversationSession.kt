@@ -33,8 +33,10 @@ class ConversationSession(
     private val initializationMutex = Mutex()
     private val metadataMutex = Mutex()
     internal val approvalMutex = Mutex()
+    internal val saveMutex = Mutex()
     @Volatile
     private var initialized = false
+    val isInitialized: Boolean get() = initialized
     val messageQueue = MessageQueue()
 
     // 页面切换和 SSE 重连只加载一次；活跃 session 的内存状态始终优先。
@@ -54,6 +56,16 @@ class ConversationSession(
         require(conversation.id == id)
         _state.value = conversation
         initialized = true
+    }
+
+    /** 原子地基于当前内存最新状态进行变换，防止流式消息更新与并发子代理注册互相覆写。 */
+    @Synchronized
+    fun updateConversation(transform: (Conversation) -> Conversation): Conversation {
+        val next = transform(_state.value)
+        require(next.id == id)
+        _state.value = next
+        initialized = true
+        return next
     }
 
     // 元数据先应用到最新内存状态；落库只更新对应列，不能用旧消息快照覆盖流式输出。

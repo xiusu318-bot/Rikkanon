@@ -90,6 +90,11 @@ class ChatToolFactory(
                     workspaceId = assistant.workspaceId?.toString(),
                     cwd = workspaceCwd,
                     disabledTools = assistant.disabledWorkspaceTools,
+                    secretEntries = if (settings.enableSecretKeyAlias || assistant.enableSecretKeyAlias) {
+                        settings.secretKeys
+                    } else {
+                        emptyList()
+                    },
                 )
             )
             if (assistant.enabledSkills.isNotEmpty()) {
@@ -169,6 +174,7 @@ class ChatToolFactory(
         workspaceId: String?,
         cwd: String?,
         disabledTools: Set<String> = emptySet(),
+        secretEntries: List<me.rerere.rikkahub.data.datastore.SecretKeyEntry> = emptyList(),
     ): List<Tool> {
         if (workspaceId.isNullOrBlank()) return emptyList()
         val workspace = workspaceRepository.getById(workspaceId) ?: return emptyList()
@@ -184,6 +190,7 @@ class ChatToolFactory(
             workspaceRepository = workspaceRepository,
             cwd = cwd,
             disabledTools = disabledTools,
+            secretEntries = secretEntries,
         )
     }
 }

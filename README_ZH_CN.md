@@ -16,8 +16,8 @@
 
 > [!WARNING]
 > ### ⚠️ 更新预警与项目声明（使用前必读）
-> 1. **🚨 `v1.3.0` 慎重更新提示（未经充分测试，可能存在大量 Bug）**：
->    - 本次更新改动面较大，**未经充分测试，仅开发者个人日常自用，很多场景和边界下的 Bug 可能根本测试不到；目前可能存在大量未知问题，追求日常稳定使用的用户请慎重更新**（建议继续使用旧版；如要尝试更新，请务必提前备份聊天记录与配置）。
+> 1. **📢 `v1.3.1` 更新建议（修复多个重大 Bug，建议更新）**：
+>    - 本次 `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（包括单块长文本/密集换行渲染卡顿与 OOM、多助手切换或久看子代理后后台唤醒导致主代理消失并异常迁移至其他助手、子代理并发槽位泄漏与并发落库冲突、消息/工具编辑器点击下方内容跳回顶部、极速模型流式跳拍，以及 Release 包 `BadParcelableException` 状态恢复崩溃等）。**虽然作者依然未经全场景充分测试（个人日常自用向），但相比 `v1.3.0` 稳定性提升明显，建议更新**（升级前仍建议先备份聊天记录与配置）。
 >    - **关于新增「主题美化（界面自定义）」功能的说明**：这个模块**目前不太稳定，也不太好用**（默认关闭）。因为个人爱好原因，宿主侧**只做了偏底层的底座能力**，没有提供省事的一键换皮模板或现成封装；如果只是简单改色还好，**想把界面彻底改成另一种风格基本需要手写代码覆盖很多插槽和页面，并不灵活方便**，唯一相对好一点的地方大概是限制少、相对自由一些。
 > 2. **🚨 插件系统无限制与源码自审声明（重要）**：
 >    - **请务必了解所安装插件的全部源代码及具体作用**：在导入和启用任何插件前，请确保它是你自己编写的代码，或你已完整审阅并明确知晓其全部源码与行为逻辑。
@@ -41,29 +41,26 @@
 
 ---
 
-## 📌 v1.3.0 更新内容（未经充分测试，请慎重更新）
+## 📌 v1.3.1 更新内容（修复多个重大 Bug，虽仍未充分测试但建议更新）
 
-> **再次提醒**：本次更新**未经充分测试，仅开发者个人自用，很多没用到的路径可能存在测试不到的 Bug，整体可能存在大量问题，请慎重更新**，升级前请做好数据备份。
+> **说明**：本次更新集中修复了多个较严重的重大 Bug，**虽然作者依然未做全场景充分测试，但整体稳定性相比 `v1.3.0` 明显改善，建议更新**（升级前仍建议先备份数据）。完整历史更新记录见 [`MOD_DOCS.md`](MOD_DOCS.md)。
 
-1. **新增实验性「主题美化（界面自定义）」底座（[`CUSTOM_UI_DOCS.md`](CUSTOM_UI_DOCS.md)）**：
-   - 入口位于「设置 -> 偏好设置 -> 界面自定义」，总开关默认关闭（关闭时走原版逻辑，异常启动时可通过安全模式关闭）。
-   - **优缺点说明**：宿主只暴露了底层配色/字体/形状（含 `cut` 切角及超长卡片触摸修复）、共用组件样式覆写（`ui.style`）、插槽替换与聊天页骨架调整（`ui.slot` / `chat.layout`，含助手消息前置思考与正文中途工具按时间序拆分）、着色器/动画/视频节点（`Shader` / `animate` / `Video`），以及懒加载列表与宿主反射桥（`LazyColumn` / `Compose` / `NativeView` / `java.copy`）等底座能力。**目前不太稳定，也不太好用**——想彻底改掉界面外观需要手写代码覆盖很多组件和二级页面，并不灵活方便，只是相对自由一点。
-2. **JS 插件系统（`:plugin`）能力扩充与宿主修复（[`PLUGIN_API_DOC.md`](PLUGIN_API_DOC.md)）**：
-   - **原生全能力**：新增需显式声明 `native` / `hook` 权限的 `rikka.java`（反射调用任意 Java/Kotlin 代码、私有成员与隐藏 API、`java.copy` 数据类浅拷贝、接口代理与 `$async`/`$main` 线程切换）、`rikka.host`（取宿主内部服务）与 `rikka.hook`（基于 Pine 拦截/改写/替换方法），支持插件热重载与 `rikka.onUnload`；
-   - **底层服务真流式与能力补齐**：Provider 支持 `async function*` 真流式输出，新增查余额 `getBalance`、向量 `generateEmbedding`、生图 `generateImage`、改图 `editImage` 及完整模型能力声明；TTS 支持流式音频分片播放；ASR 新增实时 PCM 流式语音识别（`startStream` / `pushAudio` / `stopStream`）；
-   - **工具、网络与二进制文件**：`registerTool` 支持动态 `parameters`/`systemPrompt`、多媒体 `display` 及中途挂起提问 `await ctx.askUser`；`rikka.fetch` 与 `intercept` 支持单次请求动态指定 `proxy`、`rikka.fetch` 支持 `stream: true` 流式与 `base64` 二进制收发；新增 `rikka.ws` WebSocket、`rikka.attachments.save` 附件存储桥，以及 `rikka.files` / `rikka.workspace` 的 `readBase64` / `writeBase64` 二进制读写；插件宏支持在高级提示词预设与世界书组装阶段展开（含 JSON 块内递归展开）；
-   - **UI 挂载与 WebView 增强**：新增 `chat.more`（`+` 面板）、`message.footer`（消息底栏）、`tool.card`（自定义工具卡片图标/标题/摘要/详情）、`conversation.menu`（会话长按菜单）、顶底栏 `menu` 下拉菜单及 `rikka.ui.update` 动态局部刷新；`form` 新增 `password` / `slider` / `segmented` / `model` 控件与实时变更回调；WebView 默认透明、自动注入宿主主题色 CSS 变量、移除高度上限支持 DOM 自适应伸缩，`floating` 悬浮窗支持最小化折叠为胶囊；
-   - **宿主问题修复**：修复插件工具 `ctx.progress` / `ctx.askUser` 跨协程更新消息抛异常中断生成的问题；修复等待用户回答计入 30 秒调用超时的问题；修复 UI 挂载变化触发多余后台服务/WorkManager 同步的问题；禁止插件经 `rikka.files` 修改自身 `manifest.json`。
-3. **密钥代名词出入站阀门与防拆字节脱敏（`SecretKeySanitizer`）**：
-   - 保留外部与工作区执行工具的真实密钥展开与配置落盘，排除内部子代理通信（`conversation_*`）、记忆库（`memory_*`）与提问工具（`ask_*`）入参展开；
-   - 工具返回前逐字段解包 JSON 脱敏（覆盖 `stdout`、`stderr`、插件 `onProgress` 与 `workspace_edit_file` 编辑 Diff），还原常规编码回显并拦截 `od`、`xxd`、`hexdump`、任意偏移三相位 `base64`、字符拼接与高熵切片等拆字节探测（附零泄密格式诊断）。
-4. **提供商重写（`providerOverwrite` 子渠道）完整继承父渠道**：
-   - 模型「提供商重写」留空的 `名称`、`API Key`、`API Base Url` 实时回退继承父渠道当前值（跨 `OpenAI / Google / Claude` 协议切换自动适配 `/v1` ⇄ `/v1beta` 后缀），并同步继承父渠道的 `customHeaders`（自定义请求头）、`balanceOption`（余额配置）、API 路径及 Vertex 服务账号字段；关闭重写启用开关时直接回退父渠道。
-5. **连续工具单步增量落库、防连坐删消息与超长节点分片读取**：
-   - 多步工具启动与完成边界单事务增量更新尾部节点（`checkpointConversation`）；
-   - 修复网络断流或报错留下未执行完工具时直接把整条助手消息（连同前面已完成的所有工具步骤）整条删掉的问题，支持冷启动恢复（保留 `Pending` 待审批工具），在落库前自动兜底将残留 `data:` Base64 图片（含工具输出内图片）转存为本地文件防崩溃，并补充超 2MB `CursorWindow` 消息节点的 256K 分片流式读取。
-6. **Markdown `<div style="...">` 盒模型样式渲染**：
-   - 消息 Markdown 中写了 `padding` / `border` / `border-radius` / `background` 的 `<div style>` 支持渲染为整块圆角边框背景盒，不再只是逐字涂底色。
+1. **密钥代名词双模式与脱敏熔断加固（`SecretKeySanitizer` / `WorkspaceSecretFileGuard`）**：
+   - 单条密钥支持切换 **「仅执行时替换」**（默认，写/改文件不展开真值，仅替换命令入参本身并将刚变动文件中的真值洗回代名词，拉取文件含未传参代名词时在原输出后追加提示）与 **「全局替换」**；排除内部子代理通信（`conversation_*`）、记忆库（`memory_*`）、提问（`ask_*`）与剪贴板工具入参展开；
+   - 工具返回前逐字段解包 JSON 脱敏（覆盖 `stdout`、`stderr`、插件 `onProgress` 与 `workspace_edit_file` 编辑 Diff），静默还原常规回显，统一私有域名与去前缀核心的编码指纹，新增四相位容错 `base64`（防截断残段）、双相位 `hex`、`gzip`/zlib 解压、百分号/转义与 `rev` 反转的双层递归解码归一化扫描，结合 `od`、`xxd`、`hexdump`、字符拼接与滑窗检测，命中探测时直接将整块输出（含同载荷附属通道）置空熔断并附零泄密格式诊断。
+2. **单块超长文本、思考块与密集换行渲染性能修复（防卡顿与防 OOM）**：
+   - 移除正文气泡、代码块与思考链卡片内外嵌套的 `animateContentSize` 弹簧动画（消除每次换行触发 120Hz 全量段落重排风暴），并为流式输出改为按当前消息长度自适应的 UI 刷新节流（`< 8K` 字原生 60/120Hz 零人为节流、`>= 8K` / `>= 24K` 字逐步 60/30fps 防重排）与无正则回溯的 `<think>` 扫描；
+   - 思考块 `Preview` 预览窗改为仅渲染末尾窗口（展开时渲染全文）、重写 `extractThinkingTitle` 消除全文切行与循环内编译正则、下沉计时器状态读取；将 `MarkdownDocument` 提升至 `SelectionContainer` 分支外并加入字符权重受控的 LRU 缓存与超长首帧异步解析；
+   - 超长 Markdown（`> 20K` 字符）按安全顶层空行切分为 ~16KB 分片解析以大幅降低 Jsoup DOM 内存峰值，单块多段落/多列表项自动合并为分组 `AnnotatedString`（减少 90%+ `LayoutNode`），并对超长单块、代码块（行号合并为单 `Text` + 修复换行行号绕过 4K 高亮上限）、表格与 Diff 增加分段展开保护。
+3. **子代理并发限流、精准读取/JSON 兜底、多助手隔离与侧边栏交互修复**：
+   - 重构并发限流池（`SubAgentConcurrencyPool`），修复排队任务被取消时未在 `NonCancellable` 中清理导致的并发槽位永久泄漏与 `"排队等待"` 状态残留；调高子代理并发上限后实时按 FIFO 唤醒等待队列；
+   - 新增会话级 `saveMutex` 与单事务原子 `upsertConversation`，解决子代理并发落库失败；将自动标题/建议改为单列更新（子代理跳过自动建议），结合原子状态更新与 `mergeSubAgentRegistrationConfig` 防止主对话 `subAgentIdMap`/`childConversationIds` 被旧快照覆写，并补齐数据库按 `parentConversationId` 反查自愈，彻底避免“后台已跑但主代理检索不到”的幽灵子代理；
+   - **子代理精准读取与虚拟 JSON 文件兜底**：`conversation_read` 读取子代理时未传 `offset` 改为默认返回末尾最近 5 条（时间正序并附 `omitted_earlier_messages`/`has_more_after` 提示），新增 `roles`（角色过滤）、`include`（按需开关 `text`/`reasoning`/`tool_summary`/`tool_input`/`tool_output`/`attachments`/`usage`）、`tool_call_ids`（点查单步工具完整入参/输出）与 `max_chars`；新增兜底工具 `conversation_read_json`，仅基于子代理对话区底层存储（不含预设/工具定义，剥离不透明签名与 Base64 二进制、展开 JSON 入参），支持按行范围（含负行号倒数）、`json_path` 子树切片与 `query` 关键字检索阅读；
+   - **后台唤醒会话归属隔离修复**：修复切换至其他助手或长时间查看子代理超过 5 秒导致主代理内存会话空闲回收后，后台自动唤醒误拿带 UI 当前助手 ID 的占位空壳覆写数据库，导致原主代理消失并异常迁移至其他助手的问题；所有后台唤醒/发送/重生成/审批/父子注册入口强制先加载数据库真身，`saveConversation` 新增占位壳拦截防线，侧边栏进入子代理时静默补载父会话；
+   - 修复进入子代理助手或子代理会话时左侧抽屉隐藏记录导致无法点击的问题：子代理仅在主代理助手的可见主对话树下折叠挂载，在子代理自身助手左侧列表中直接展示可点击条目（含 `🤖` 标识与运行状态点），并补充静默按需加载避免冷启动标题退化。
+4. **消息/工具编辑器防获焦回顶与 Release 包 `BadParcelableException` 修复**：
+   - 重构消息部件/JSON 编辑器（`MessagePartsEditorSheet`）与单工具编辑器（`ToolCallEditorContent`）：多行输入框全面升级为新版 `TextFieldState` + 独立 `scrollState` + 稳定 `key(draft.id)`（不走 `rememberTextFieldState` 防大消息 `TransactionTooLargeException`），拆分为固定顶底栏 + 独立滚动内容区 + `imePadding()` 并关闭编辑态弹窗拖拽手势冲突，修复滚到底部内容点击编辑时因初始光标归零被强行拉回顶部的问题；
+   - 在 `proguard-rules.pro` 强保留 `kotlin.uuid.UuidSerialized` 及 `Serializable`/`Externalizable` 反射序列化契约成员（`readResolve` / 无参构造等），并将 `ChatList` 列表 `key` 改为字符串，解决 Activity 重建恢复 Compose `SaveableStateHolder` 时 R8 裁剪导致的反序列化崩溃。
 
 ---
 
@@ -71,7 +68,7 @@
 
 前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**更新前请先备份数据**）：
 
-- 📱 **ARM64 版本（手机主力包）**：[`Rikkanon_v1.3.0_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.0/Rikkanon_v1.3.0_Release_arm64-v8a.apk)
+- 📱 **ARM64 版本（手机主力包）**：[`Rikkanon_v1.3.1_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.1/Rikkanon_v1.3.1_Release_arm64-v8a.apk)
 
 ---
 
@@ -85,7 +82,7 @@
 4. **🌐 多代理分模块出站 & 本地沙盒透明出网**：支持多 `HTTP`/`HTTPS`/`SOCKS5` 代理节点管理与测速，可为 LLM、工作区沙盒、MCP 分别指定代理；本地沙盒通过 libc 层预加载实现无代理环境变量痕迹的远端 DoH 解析与 TCP 转发。
 5. **🖥️ 工作区持久化交互式多终端（`workspace_terminal`）**：跨主对话、子代理与终端界面共享伪终端池（支持本地沙盒与远程 SSH），提供进程树状态检测、增量输出 + 屏幕快照、工作区工具「启用/审批」分离及沙箱常见兼容补丁。
 6. **🤖 子代理（Sub-Agent）多助手绑定与主从跟随 UI**：支持绑定多个助手作为子代理、标签职责说明注入、`sub_N` 局部路由与主对话分支（Fork）克隆隔离、5 级控制权限、逐工具「用户/主代理」双轨审批、中断唤醒，以及顶栏窥屏小窗与抽屉树状缩进。
-7. **⚡ 生成控制与消息编辑扩展**：支持同轮多工具并发、连续工具期间免暂停插话（Steer）、单步增量落库、单工具参数/结果编辑重跑与双层 Roll、整条消息可视化/JSON 双模式编辑器、密钥代名词脱敏与 `ask_key` 工具、提供商重写继承及模型多选批量删除。
+7. **⚡ 生成控制与消息编辑扩展**：支持同轮多工具并发、连续工具期间免暂停插话（Steer）、单步增量落库、单工具参数/结果编辑重跑与双层 Roll、整条消息可视化/JSON 双模式编辑器、密钥代名词双模式（默认仅执行时替换 + 全局替换归一化熔断脱敏）、`ask_key` 工具、提供商重写继承及模型多选批量删除。
 
 ---
 

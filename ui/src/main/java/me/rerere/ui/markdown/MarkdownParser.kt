@@ -34,14 +34,39 @@ import org.jsoup.parser.Tag
 private val flavour = GFMFlavourDescriptor(useSafeLinks = true, makeHttpsAutoLinks = true)
 private val markdownParser = MarkdownParser(flavour)
 
+private const val CHUNK_PARSE_THRESHOLD = 20_000
+private const val TARGET_CHUNK_CHARS = 16_000
+private const val MAX_LIST_CHUNK_CHARS = 48_000
+
 /**
  * 把 Markdown 文本解析成 [MarkdownDocument]。纯计算、线程安全，长文本建议放在后台线程调用。
  *
  * @param softBreakAsLineBreak 段落内的单个换行是否渲染为换行（聊天场景的习惯）；为 false 时按 CommonMark 当作空格
  */
 fun parseMarkdown(content: String, softBreakAsLineBreak: Boolean = true): MarkdownDocument {
+    if (content.isEmpty()) return MarkdownDocument(source = content, blocks = emptyList())
     // 解析器只认 \n 作为换行，CRLF 里残留的 \r 会让围栏行匹配不上（比如结尾的 ``` 不被当作闭合）
-    val text = normalizeLatexDelimiters(content.replace(LINE_ENDING_REGEX, "\n"))
+    val normalizedLf = if ('\r' in content) content.replace(LINE_ENDING_REGEX, "\n") else content
+    val text = normalizeLatexDelimiters(normalizedLf)
+    if (text.length > CHUNK_PARSE_THRESHOLD && !hasLinkReferenceDefinitions(text)) {
+        val ranges = splitSafeMarkdownChunks(text)
+        if (ranges.size > 1) {
+            val allBlocks = ArrayList<MarkdownBlock>(ranges.size * 8)
+            for (range in ranges) {
+                val slice = text.substring(range.first, range.last + 1)
+                allBlocks.addAll(parseMarkdownSlice(slice, softBreakAsLineBreak))
+            }
+            return MarkdownDocument(source = content, blocks = allBlocks)
+        }
+    }
+    return MarkdownDocument(
+        source = content,
+        blocks = parseMarkdownSlice(text, softBreakAsLineBreak),
+    )
+}
+
+private fun parseMarkdownSlice(text: String, softBreakAsLineBreak: Boolean): List<MarkdownBlock> {
+    if (text.isBlank()) return emptyList()
     val tree = markdownParser.buildMarkdownTreeFromString(text)
     val providers = flavour.createHtmlGeneratingProviders(LinkMap.buildLinkMap(tree, text), null) + mapOf(
         MarkdownTokenTypes.HTML_TAG to InlineHtmlTagProvider,
@@ -50,10 +75,157 @@ fun parseMarkdown(content: String, softBreakAsLineBreak: Boolean = true): Markdo
     )
     val html = HtmlGenerator(text, tree, providers, false).generateHtml(tagRenderer)
     val body = Jsoup.parse(html).body()
-    return MarkdownDocument(
-        source = content,
-        blocks = DomConverter(text, softBreakAsLineBreak).flow(body.childNodes(), markdown = false),
-    )
+    return DomConverter(text, softBreakAsLineBreak).flow(body.childNodes(), markdown = false)
+}
+
+private val LINK_REF_DEF_REGEX = Regex("""(?m)^ {0,3}\[[^\]\n]+\]:\s*\S""")
+
+private fun hasLinkReferenceDefinitions(text: String): Boolean {
+    if ("]:" !in text) return false
+    return LINK_REF_DEF_REGEX.containsMatchIn(text)
+}
+
+private val CONTAINER_HTML_TAGS = setOf(
+    "div", "details", "table", "blockquote", "ul", "ol", "pre", "section", "article",
+    "aside", "header", "footer", "main", "nav", "figure", "form", "fieldset", "style", "script",
+)
+private val HTML_TAG_SCAN_REGEX = Regex("""<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?(/?)>""")
+
+/**
+ * 将超长 Markdown 按安全的顶层空行边界切分为多个 ~16KB 分片，避免一次性构建百兆级 AST + HTML + Jsoup DOM。
+ * 切分点保证不在代码围栏、`$$` 块级公式、未闭合的 HTML 块级容器或缩进续行内部。
+ */
+internal fun splitSafeMarkdownChunks(text: String): List<IntRange> {
+    val ranges = mutableListOf<IntRange>()
+    val len = text.length
+    var chunkStart = 0
+    var lineStart = 0
+    var fenceChar: Char? = null
+    var fenceLen = 0
+    var inMathFence = false
+    var htmlDepth = 0
+
+    while (lineStart < len) {
+        val nlIdx = text.indexOf('\n', lineStart)
+        val lineEnd = if (nlIdx < 0) len else nlIdx
+        val nextLineStart = if (nlIdx < 0) len else nlIdx + 1
+
+        // 统计前导空格
+        var nonSpace = lineStart
+        while (nonSpace < lineEnd && text[nonSpace] == ' ') nonSpace++
+        val leadingSpaces = nonSpace - lineStart
+        val isBlankLine = nonSpace == lineEnd || (nonSpace..lineEnd - 1).all { text[it] == ' ' || text[it] == '\t' }
+
+        if (!isBlankLine) {
+            if (fenceChar != null) {
+                if (leadingSpaces <= 3 && text[nonSpace] == fenceChar) {
+                    var count = 0
+                    var p = nonSpace
+                    while (p < lineEnd && text[p] == fenceChar) {
+                        count++
+                        p++
+                    }
+                    val restBlank = (p until lineEnd).all { text[it] == ' ' || text[it] == '\t' }
+                    if (count >= fenceLen && restBlank) {
+                        fenceChar = null
+                        fenceLen = 0
+                    }
+                }
+            } else {
+                val ch = text[nonSpace]
+                if (leadingSpaces <= 3 && (ch == '`' || ch == '~')) {
+                    var count = 0
+                    var p = nonSpace
+                    while (p < lineEnd && text[p] == ch) {
+                        count++
+                        p++
+                    }
+                    // 反引号围栏的信息串里不能再出现反引号（区分行内 `code`）
+                    val validFence = count >= 3 && (ch == '~' || (p until lineEnd).none { text[it] == '`' })
+                    if (validFence) {
+                        fenceChar = ch
+                        fenceLen = count
+                    }
+                }
+                if (fenceChar == null) {
+                    // 追踪独立 $$ 公式块
+                    val trimmed = text.substring(nonSpace, lineEnd).trimEnd()
+                    if (trimmed == "$$") {
+                        inMathFence = !inMathFence
+                    }
+                    // 追踪 HTML 容器嵌套深度
+                    if (!inMathFence && text.indexOf('<', nonSpace).let { it in nonSpace until lineEnd }) {
+                        val lineStr = text.substring(nonSpace, lineEnd)
+                        HTML_TAG_SCAN_REGEX.findAll(lineStr).forEach { m ->
+                            val isClose = m.groupValues[1] == "/"
+                            val tagName = m.groupValues[2].lowercase()
+                            val isSelfClose = m.groupValues[3] == "/"
+                            if (tagName in CONTAINER_HTML_TAGS && !isSelfClose) {
+                                if (isClose) {
+                                    htmlDepth = (htmlDepth - 1).coerceAtLeast(0)
+                                } else {
+                                    htmlDepth++
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (
+            fenceChar == null &&
+            !inMathFence &&
+            htmlDepth == 0 &&
+            lineEnd - chunkStart >= TARGET_CHUNK_CHARS &&
+            nextLineStart < len
+        ) {
+            // 向前看下一个非空行，确保不切断缩进续行、表格或短松散列表
+            var peek = nextLineStart
+            while (peek < len && (text[peek] == '\n' || text[peek] == ' ' || text[peek] == '\t')) {
+                if (text[peek] == '\n') {
+                    peek++
+                    continue
+                }
+                break
+            }
+            // 找到下一个非空行的行首
+            var nextNonBlankLineStart = nextLineStart
+            while (nextNonBlankLineStart < len) {
+                val nextNl = text.indexOf('\n', nextNonBlankLineStart)
+                val nextEnd = if (nextNl < 0) len else nextNl
+                if ((nextNonBlankLineStart until nextEnd).any { text[it] != ' ' && text[it] != '\t' }) {
+                    break
+                }
+                if (nextNl < 0) {
+                    nextNonBlankLineStart = len
+                    break
+                }
+                nextNonBlankLineStart = nextNl + 1
+            }
+
+            if (nextNonBlankLineStart < len) {
+                var ns = nextNonBlankLineStart
+                while (ns < len && text[ns] == ' ') ns++
+                val indent = ns - nextNonBlankLineStart
+                val hasTabIndent = ns < len && text[ns] == '\t'
+                val nextCh = if (ns < len) text[ns] else '\u0000'
+                val looksLikeListOrQuote = nextCh == '-' || nextCh == '*' || nextCh == '+' || nextCh == '>' || nextCh in '0'..'9'
+                val forceSplitLongList = lineEnd - chunkStart >= MAX_LIST_CHUNK_CHARS
+                if (!hasTabIndent && indent < 4 && (!looksLikeListOrQuote || forceSplitLongList)) {
+                    ranges += chunkStart..lineEnd
+                    chunkStart = nextNonBlankLineStart
+                    lineStart = nextNonBlankLineStart
+                    continue
+                }
+            }
+        }
+
+        lineStart = nextLineStart
+    }
+
+    if (chunkStart < len) {
+        ranges += chunkStart until len
+    }
+    return ranges
 }
 
 // ---- 预处理 ----
@@ -68,7 +240,7 @@ private val LATEX_LINE_BREAK_REGEX = Regex("""[ \t]*\r?\n[ \t]*""")
 
 /** 把 `\( \)`、`\[ \]` 形式的公式定界符换成解析器认识的 `$ $`、`$$ $$` */
 internal fun normalizeLatexDelimiters(content: String): String {
-    if ('\\' !in content) return content
+    if ("\\(" !in content && "\\[" !in content) return content
     return LATEX_DELIMITER_REGEX.replace(content) { match ->
         val inline = match.groups[2]?.value?.trim()
         when {
@@ -336,14 +508,18 @@ private class DomConverter(
     }
 
     private fun inlines(nodes: List<Node>, markdown: Boolean): List<MarkdownInline> {
-        val out = mutableListOf<MarkdownInline>()
-        nodes.forEach { inline(it, markdown, out) }
-        return out
+        if (nodes.isEmpty()) return emptyList()
+        val raw = mutableListOf<MarkdownInline>()
+        nodes.forEach { inline(it, markdown, raw) }
+        return mergeAdjacentTextInlines(raw)
     }
 
     private fun inline(node: Node, markdown: Boolean, out: MutableList<MarkdownInline>) {
         when (node) {
-            is TextNode -> out.appendText(normalizeText(node.wholeText, markdown))
+            is TextNode -> {
+                val normalized = normalizeText(node.wholeText, markdown)
+                if (normalized.isNotEmpty()) out += MarkdownInline.Text(normalized)
+            }
             is Element -> inlineElement(node, markdown, out)
         }
     }
@@ -352,7 +528,7 @@ private class DomConverter(
         val tag = element.normalName()
         when {
             tag in SKIPPED_TAGS -> Unit
-            tag == "br" -> out.appendText("\n")
+            tag == "br" -> out += MarkdownInline.Text("\n")
             tag in CODE_TAGS -> out += MarkdownInline.Code(element.wholeText())
 
             tag == "img" -> element.attr("src").takeIf { it.isNotBlank() }?.let { src ->
@@ -384,19 +560,12 @@ private class DomConverter(
             else -> {
                 // 行内上下文里遇到块级元素（例如单元格里的 <p>），退化成换行分隔的文本
                 val isBlock = tag in BLOCK_TAGS
-                if (isBlock && out.isNotEmpty()) out.appendText("\n")
+                if (isBlock && out.isNotEmpty()) out += MarkdownInline.Text("\n")
                 val children = inlines(element.childNodes(), if (isBlock) element.hasAttr(MARKDOWN_ATTR) else markdown)
                 val style = element.inlineStyle()
                 when {
                     children.isEmpty() -> Unit
-                    style == null -> children.forEach {
-                        if (it is MarkdownInline.Text) {
-                            out.appendText(it.text)
-                        } else {
-                            out +=
-                                it
-                        }
-                    }
+                    style == null -> out.addAll(children)
                     else -> out += MarkdownInline.Styled(style, children)
                 }
             }
@@ -438,16 +607,45 @@ private fun Element.inlineStyle(): SpanStyle? {
     }
 }
 
-private fun MutableList<MarkdownInline>.appendText(text: String) {
-    val last = lastOrNull() as? MarkdownInline.Text
-    // 换行后面紧跟的空白没有意义：<br> 后面的换行符不该再多出一个空行
-    val appended = if (last != null && last.text.endsWith('\n')) text.trimStart() else text
-    if (appended.isEmpty()) return
-    if (last != null) {
-        this[lastIndex] = MarkdownInline.Text(last.text + appended)
-    } else {
-        this += MarkdownInline.Text(appended)
+/**
+ * 线性合并相邻 [MarkdownInline.Text] 节点（消除多个 `<br>` 拼接时的 $O(N^2)$ 字符串拷贝）：
+ * 保持与原 `appendText` 完全一致的规则：换行后紧跟的前导空白会被裁掉，避免 `<br>\n` 变成两个换行。
+ */
+private fun mergeAdjacentTextInlines(raw: List<MarkdownInline>): List<MarkdownInline> {
+    if (raw.size <= 1) {
+        val single = raw.singleOrNull()
+        if (single is MarkdownInline.Text && single.text.isEmpty()) return emptyList()
+        return raw
     }
+    val out = ArrayList<MarkdownInline>(raw.size)
+    var sb: StringBuilder? = null
+    for (item in raw) {
+        if (item is MarkdownInline.Text) {
+            val buf = sb
+            val piece = if (buf != null && buf.isNotEmpty() && buf[buf.length - 1] == '\n') {
+                item.text.trimStart()
+            } else {
+                item.text
+            }
+            if (piece.isNotEmpty()) {
+                if (buf == null) {
+                    sb = StringBuilder(piece.length + 16).append(piece)
+                } else {
+                    buf.append(piece)
+                }
+            }
+        } else {
+            if (sb != null && sb.isNotEmpty()) {
+                out += MarkdownInline.Text(sb.toString())
+                sb = null
+            }
+            out += item
+        }
+    }
+    if (sb != null && sb.isNotEmpty()) {
+        out += MarkdownInline.Text(sb.toString())
+    }
+    return out
 }
 
 private fun List<MarkdownInline>.trimmed(): List<MarkdownInline> {

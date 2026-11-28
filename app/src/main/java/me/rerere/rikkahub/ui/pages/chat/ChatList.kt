@@ -333,7 +333,7 @@ private fun ChatListNormal(
             ) {
             itemsIndexed(
                 items = conversation.messageNodes,
-                key = { index, item -> item.id },
+                key = { index, item -> item.id.toString() },
             ) { index, node ->
                 Column {
                     ListSelectableItem(
@@ -729,7 +729,7 @@ private fun ChatListPreview(
         ) {
             itemsIndexed(
                 items = filteredMessages,
-                key = { index, item -> item.second.id },
+                key = { index, item -> item.second.id.toString() },
             ) { _, (originalIndex, node) ->
                 val message = node.currentMessage
                 val isUser = message.role == me.rerere.ai.core.MessageRole.USER

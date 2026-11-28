@@ -102,6 +102,11 @@ fun ColumnScope.ConversationList(
     var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
     val chatService: ChatService = koinInject()
     val activeMainId = current.config?.parentConversationId ?: current.id
+    LaunchedEffect(activeMainId, current.id) {
+        if (activeMainId != current.id) {
+            chatService.ensureConversationLoaded(activeMainId)
+        }
+    }
     val activeMainFlow = remember(activeMainId) { chatService.getConversationFlow(activeMainId) }
     val activeMainConv by activeMainFlow.collectAsStateWithLifecycle()
     val currentChildIds = remember(current, activeMainConv) {
@@ -124,6 +129,23 @@ fun ColumnScope.ConversationList(
                 listState.scrollToItem(currentIndex)
             }
             hasScrolledToCurrent = true
+        }
+    }
+
+    val visibleAttachedChildIds = remember(conversations.itemCount, conversations.itemSnapshotList.items, activeMainId, currentChildIds) {
+        buildSet {
+            conversations.itemSnapshotList.items.forEach { entry ->
+                val conv = (entry as? ConversationListItem.Item)?.conversation ?: return@forEach
+                if (conv.config?.parentConversationId != null) return@forEach
+                if (conv.id == activeMainId) {
+                    addAll(currentChildIds)
+                } else {
+                    addAll(
+                        conv.config?.childConversationIds.orEmpty() -
+                            conv.config?.deletedChildConversationIds.orEmpty()
+                    )
+                }
+            }
         }
     }
 
@@ -196,9 +218,11 @@ fun ColumnScope.ConversationList(
                 }
 
                 is ConversationListItem.Item -> {
-                    val isSubAgentOrAttachedChild = item.conversation.config?.parentConversationId != null ||
-                        (item.conversation.id in currentChildIds && item.conversation.id != activeMainId)
-                    if (!isSubAgentOrAttachedChild) {
+                    // 仅当该子代理已被当前抽屉列表里某个可见主对话以树状子项挂载时，才隐藏独立行避免重复；
+                    // 在子代理所属助手自己的左侧列表（或父对话已删除/不在当前列表/映射丢失）中，直接展示并允许点击查看与操控。
+                    val isAttachedUnderVisibleParent = item.conversation.id in visibleAttachedChildIds &&
+                        item.conversation.id != activeMainId
+                    if (!isAttachedUnderVisibleParent) {
                         val isCurrentMain = item.conversation.id == activeMainId
                         val itemChildIds = if (isCurrentMain) {
                             currentChildIds
@@ -234,6 +258,9 @@ fun ColumnScope.ConversationList(
                             )
                             if (effectiveExpanded && itemChildIds.isNotEmpty()) {
                                 itemChildIds.forEach { childId ->
+                                    LaunchedEffect(childId) {
+                                        chatService.ensureConversationLoaded(childId)
+                                    }
                                     val childFlow = remember(childId) { chatService.getConversationFlow(childId) }
                                     val childConv by childFlow.collectAsStateWithLifecycle()
                                     SubConversationTreeItem(
@@ -413,12 +440,18 @@ private fun ConversationItem(
         mutableStateOf(false)
     }
     val newMessageTitle = stringResource(id = R.string.chat_page_new_message)
+    val rawDisplayTitle = conversation.title.ifBlank { newMessageTitle }
+    val displayTitle = if (conversation.config?.parentConversationId != null && !rawDisplayTitle.startsWith("🤖")) {
+        "🤖 $rawDisplayTitle"
+    } else {
+        rawDisplayTitle
+    }
     // 界面自定义的接入点：主题可用 ui.slot("conversation_item", ...) 接管整个条目；没写时绘制下面的原版
     me.rerere.rikkahub.ui.custom.UISlot(
         name = "conversation_item",
         data = mapOf(
             "id" to conversation.id,
-            "title" to conversation.title.ifBlank { newMessageTitle },
+            "title" to displayTitle,
             "pinned" to conversation.isPinned,
             "selected" to selected,
             "loading" to loading,
@@ -473,7 +506,7 @@ private fun ConversationItem(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                    text = displayTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),

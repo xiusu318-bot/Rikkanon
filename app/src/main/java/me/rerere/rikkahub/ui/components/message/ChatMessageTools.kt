@@ -8,11 +8,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -63,6 +66,9 @@ import me.rerere.hugeicons.stroke.ViewOffSlash
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.ASK_KEY_TOOL_NAME
 import me.rerere.rikkahub.data.datastore.SecretKeyEntry
+import me.rerere.rikkahub.data.datastore.SecretKeyReplaceMode
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.service.ToolEditAction
@@ -328,11 +334,15 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
 
     if (showResult) {
         me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
+            sheetGesturesEnabled = !editingInSheet,
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
                 enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
             ),
-            onDismissRequest = { showResult = false },
+            onDismissRequest = {
+                showResult = false
+                editingInSheet = false
+            },
             content = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     // 顶部操作栏：支持直接编辑工具入参/结果、单工具重跑、以及从此工具步骤处单步 Roll
@@ -435,41 +445,54 @@ private fun ToolCallEditorContent(
     tool: UIMessagePart.Tool,
     onSubmit: (newInput: String, newOutputText: String?, action: ToolEditAction) -> Unit,
 ) {
-    val initialOutputText = remember(tool) {
-        tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    val inputState = remember(tool.toolCallId) { TextFieldState(tool.input) }
+    val outputState = remember(tool.toolCallId) {
+        val initialOutputText = tool.output.filterIsInstance<UIMessagePart.Text>()
+            .joinToString("\n") { it.text }
+        TextFieldState(initialOutputText)
     }
-    var inputText by remember(tool.toolCallId) { mutableStateOf(tool.input) }
-    var outputText by remember(tool.toolCallId) { mutableStateOf(initialOutputText) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
+            .imePadding()
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
             text = "编辑工具: ${tool.toolName}",
             style = MaterialTheme.typography.titleMedium,
         )
-        OutlinedTextField(
-            value = inputText,
-            onValueChange = { inputText = it },
-            label = { Text("工具调用入参 (input JSON)") },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 3,
-            maxLines = 10,
-        )
-        OutlinedTextField(
-            value = outputText,
-            onValueChange = { outputText = it },
-            label = { Text("工具返回结果 (output 文本)") },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 4,
-            maxLines = 14,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                state = inputState,
+                scrollState = rememberScrollState(),
+                label = { Text("工具调用入参 (input JSON)") },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+                lineLimits = TextFieldLineLimits.MultiLine(
+                    minHeightInLines = 3,
+                    maxHeightInLines = 10,
+                ),
+            )
+            OutlinedTextField(
+                state = outputState,
+                scrollState = rememberScrollState(),
+                label = { Text("工具返回结果 (output 文本)") },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+                lineLimits = TextFieldLineLimits.MultiLine(
+                    minHeightInLines = 4,
+                    maxHeightInLines = 14,
+                ),
+            )
+        }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -477,21 +500,21 @@ private fun ToolCallEditorContent(
         ) {
             TextButton(
                 onClick = {
-                    onSubmit(inputText, outputText, ToolEditAction.SAVE_ONLY)
+                    onSubmit(inputState.text.toString(), outputState.text.toString(), ToolEditAction.SAVE_ONLY)
                 }
             ) {
                 Text("仅保存修改")
             }
             FilledTonalButton(
                 onClick = {
-                    onSubmit(inputText, null, ToolEditAction.RERUN_TOOL_AND_CONTINUE)
+                    onSubmit(inputState.text.toString(), null, ToolEditAction.RERUN_TOOL_AND_CONTINUE)
                 }
             ) {
                 Text("按新入参重跑此工具并继续")
             }
             FilledTonalButton(
                 onClick = {
-                    onSubmit(inputText, outputText, ToolEditAction.CONTINUE_FROM_EDITED_OUTPUT)
+                    onSubmit(inputState.text.toString(), outputState.text.toString(), ToolEditAction.CONTINUE_FROM_EDITED_OUTPUT)
                 }
             ) {
                 Text("按新结果重生成后续")
@@ -744,6 +767,7 @@ private fun ChainOfThoughtScope.AskKeyToolStep(
         mutableStateOf(suggestedKeyName.ifBlank { "SECRET_KEY" })
     }
     var newSecretValue by remember { mutableStateOf("") }
+    var newReplaceMode by remember { mutableStateOf(SecretKeyReplaceMode.EXEC_ONLY) }
     var newDescription by remember(reason) { mutableStateOf(reason) }
     var showSecret by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(true) }
@@ -867,6 +891,22 @@ private fun ChainOfThoughtScope.AskKeyToolStep(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        ConnectedChoiceButtons(
+                            options = SecretKeyReplaceMode.entries,
+                            selected = newReplaceMode,
+                            onSelect = { newReplaceMode = it },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            minHeight = 36.dp,
+                            growSelected = false,
+                        ) { mode, selected ->
+                            ConnectedChoiceLabel(
+                                text = when (mode) {
+                                    SecretKeyReplaceMode.EXEC_ONLY -> "仅执行时替换"
+                                    SecretKeyReplaceMode.GLOBAL -> "全局替换"
+                                },
+                                selected = selected,
+                            )
+                        }
                         OutlinedTextField(
                             value = newDescription,
                             onValueChange = { newDescription = it },
@@ -898,6 +938,7 @@ private fun ChainOfThoughtScope.AskKeyToolStep(
                                         secretValue = newSecretValue,
                                         description = newDescription.trim(),
                                         enabled = true,
+                                        replaceMode = newReplaceMode,
                                     )
                                     settingsStore.update { current ->
                                         val updatedList = current.secretKeys.filterNot {

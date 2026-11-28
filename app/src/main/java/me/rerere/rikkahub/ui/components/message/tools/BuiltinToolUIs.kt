@@ -56,6 +56,7 @@ import me.rerere.hugeicons.stroke.ChartLineData01
 import me.rerere.hugeicons.stroke.ChartScatter
 import me.rerere.hugeicons.stroke.Clipboard
 import me.rerere.hugeicons.stroke.Eraser
+import me.rerere.hugeicons.stroke.FileView
 import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.MagicWand01
 import me.rerere.hugeicons.stroke.Message02
@@ -538,6 +539,50 @@ object ConversationReadToolUI : ToolUIRenderer {
                 append("状态: $status")
                 if (!procStatus.isNullOrBlank()) append(" ($procStatus)")
             },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+        )
+    }
+}
+
+/**
+ * 子代理底层 JSON 虚拟文件查看 (`conversation_read_json`)
+ */
+object ConversationReadJsonToolUI : ToolUIRenderer {
+    override val toolName: String = "conversation_read_json"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.FileView
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val cid = context.arguments.getStringContent("conversation_id")?.take(12)
+            ?: context.content.getStringContent("conversation_id")?.take(12)
+            ?: "子代理"
+        val path = context.arguments.getStringContent("json_path")?.takeIf { it.isNotBlank() && it != "$" }
+        return if (path != null) "读取子代理 JSON [$cid · $path]" else "读取子代理 JSON [$cid]"
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = context.content != null
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val content = context.content ?: return
+        val mode = content.getStringContent("mode")
+        val totalLines = content.getStringContent("total_lines")
+        val summaryText = when (mode) {
+            "search" -> {
+                val query = content.getStringContent("query").orEmpty()
+                val matches = content.getStringContent("total_matches") ?: "0"
+                "搜索 \"$query\" · 命中 $matches 处 (共 $totalLines 行)"
+            }
+            else -> {
+                val start = content.getStringContent("returned_start_line") ?: "1"
+                val end = content.getStringContent("returned_end_line") ?: totalLines.orEmpty()
+                "第 $start–$end 行 / 共 ${totalLines ?: "?"} 行"
+            }
+        }
+        Text(
+            text = summaryText,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
         )

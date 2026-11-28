@@ -46,10 +46,13 @@ import me.rerere.hugeicons.stroke.Key01
 import me.rerere.hugeicons.stroke.ViewOffSlash
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SecretKeyEntry
+import me.rerere.rikkahub.data.datastore.SecretKeyReplaceMode
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -274,6 +277,9 @@ fun SecretKeyEditDialog(
 ) {
     var keyName by remember(initialEntry) { mutableStateOf(initialEntry?.keyName ?: "") }
     var secretValue by remember(initialEntry) { mutableStateOf(initialEntry?.secretValue ?: "") }
+    var replaceMode by remember(initialEntry) {
+        mutableStateOf(initialEntry?.replaceMode ?: SecretKeyReplaceMode.EXEC_ONLY)
+    }
     var description by remember(initialEntry) { mutableStateOf(initialEntry?.description ?: "") }
     var showSecret by remember { mutableStateOf(false) }
 
@@ -314,6 +320,23 @@ fun SecretKeyEditDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                ConnectedChoiceButtons(
+                    options = SecretKeyReplaceMode.entries,
+                    selected = replaceMode,
+                    onSelect = { replaceMode = it },
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    minHeight = 40.dp,
+                    growSelected = false,
+                ) { mode, selected ->
+                    ConnectedChoiceLabel(
+                        text = when (mode) {
+                            SecretKeyReplaceMode.EXEC_ONLY -> "仅执行时替换"
+                            SecretKeyReplaceMode.GLOBAL -> "全局替换"
+                        },
+                        selected = selected,
+                    )
+                }
+
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it },
@@ -334,6 +357,7 @@ fun SecretKeyEditDialog(
                             secretValue = secretValue,
                             description = description.trim(),
                             enabled = initialEntry?.enabled ?: true,
+                            replaceMode = replaceMode,
                         )
                     )
                 },

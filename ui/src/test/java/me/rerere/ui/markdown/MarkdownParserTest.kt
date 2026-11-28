@@ -342,11 +342,47 @@ class MarkdownParserTest {
 
     @Test
     fun `css values`() {
-        assertEquals(Color(0x80, 0x00, 0xFF, 0x80), parseCssColor("rgba(128, 0, 255, 0.5)"))
+        assertEquals(Color(0x80, 0x00, 0xFF, 0.5f.let { 0x80 }), parseCssColor("rgba(128, 0, 255, 0.5)"))
         assertEquals(Color(0x11, 0x22, 0x33, 0xFF), parseCssColor("#123"))
         assertEquals(Color(0xFF008000), parseCssColor("Green"))
         assertNull(parseCssColor("#12"))
         assertNull(parseSpanStyle("unknown: 1"))
         assertEquals(1.5f, parseSpanStyle("font-size: 150%")!!.fontSize.value)
+    }
+
+    @Test
+    fun `large document chunked parsing preserves code fences and html blocks`() {
+        val longParagraphs = (1..600).joinToString("\n\n") { idx ->
+            "Paragraph #$idx with **bold**, *italic*, \"quoted\" text and path C:\\Users\\test\\$idx."
+        }
+        val fencedWithBlankLines = """
+            ```kotlin
+            val first = 1
+
+            val second = 2
+            ```
+        """.trimIndent()
+        val detailsWithBlankLines = """
+            <details open>
+            <summary>Summary</summary>
+
+            Inside details paragraph 1.
+
+            Inside details paragraph 2.
+
+            </details>
+        """.trimIndent()
+        val fullDoc = "$longParagraphs\n\n$fencedWithBlankLines\n\n$detailsWithBlankLines\n\n$longParagraphs"
+        assertTrue(fullDoc.length > 40_000)
+
+        val parsed = parseMarkdown(fullDoc)
+        assertEquals(1202, parsed.blocks.size)
+        val code = parsed.blocks[600] as CodeBlock
+        assertEquals("kotlin", code.language)
+        assertTrue(code.closed)
+        assertEquals("val first = 1\n\nval second = 2", code.code)
+        val details = parsed.blocks[601] as Details
+        assertTrue(details.open)
+        assertEquals(2, details.children.size)
     }
 }

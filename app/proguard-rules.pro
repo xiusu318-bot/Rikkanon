@@ -46,6 +46,25 @@
 -keep class me.rerere.plugin.host.** { *; }
 -keep class kotlin.uuid.Uuid { *; }
 -keep class kotlin.uuid.Uuid$Companion { *; }
+-keep class kotlin.uuid.UuidSerialized { *; }
+
+# 保留所有实现 Serializable / Externalizable 类的 Java 序列化契约成员，
+# 防止 R8 裁掉仅通过 ObjectInputStream/ObjectOutputStream 反射调用的 writeReplace/readResolve/无参构造
+# （典型案例：Compose SaveableStateHolder 把 kotlin.uuid.Uuid 写入 Parcel 时依赖 UuidSerialized.<init>() 与 readResolve()）
+-keepclassmembers class * implements java.io.Serializable {
+    static final long serialVersionUID;
+    private static final java.io.ObjectStreamField[] serialPersistentFields;
+    !static !transient <fields>;
+    private void writeObject(java.io.ObjectOutputStream);
+    private void readObject(java.io.ObjectInputStream);
+    java.lang.Object writeReplace();
+    java.lang.Object readResolve();
+}
+-keepclassmembers class * implements java.io.Externalizable {
+    public <init>();
+    public void writeExternal(java.io.ObjectOutput);
+    public void readExternal(java.io.ObjectInput);
+}
 
 # 反射需要的元数据：泛型签名、内部类关系、注解、Kotlin 元数据（参数名、默认参数等）
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,MethodParameters,RuntimeVisibleParameterAnnotations,AnnotationDefault

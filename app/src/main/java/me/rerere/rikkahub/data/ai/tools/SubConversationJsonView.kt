@@ -1,0 +1,494 @@
+package me.rerere.rikkahub.data.ai.tools
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessageAnnotation
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.service.SubConversationPendingToolInfo
+import me.rerere.rikkahub.utils.JsonInstantPretty
+
+internal const val JSON_VIEW_DEFAULT_LINES = 150
+internal const val JSON_VIEW_MAX_LINES = 400
+internal const val JSON_VIEW_MAX_LINE_CHARS = 3_000
+internal const val JSON_VIEW_MAX_RESPONSE_CHARS = 24_000
+internal const val JSON_VIEW_DEFAULT_CONTEXT_LINES = 2
+internal const val JSON_VIEW_MAX_CONTEXT_LINES = 10
+internal const val JSON_VIEW_DEFAULT_MAX_MATCHES = 20
+internal const val JSON_VIEW_MAX_MATCHES = 50
+private const val BASE64_FOLD_THRESHOLD = 256
+
+/**
+ * 将子代理对话区的底层存储构建为干净的虚拟 JSON 对象：
+ * - 仅包含对话区存储与最小运行态元信息，不包含预设、世界书与工具 Schema 定义列表；
+ * - 默认剥离供应商不透明签名/加密缓存（`metadata`）与内联 Base64 二进制，并仅导出当前激活分支，
+ *   使 `messages[i].position` 与 `conversation_read` 保持 1:1 严格对齐。
+ */
+internal fun buildSubConversationStorageJson(
+    logicalId: String,
+    conversation: Conversation,
+    status: String,
+    processingStatus: String? = null,
+    assistantName: String? = null,
+    modelName: String? = null,
+    pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
+): JsonObject {
+    val activeDialogueNodes = conversation.messageNodes.mapNotNull { node ->
+        val msg = node.messages.getOrNull(node.selectIndex) ?: return@mapNotNull null
+        if (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) {
+            msg to node.messages.size
+        } else {
+            null
+        }
+    }
+
+    return buildJsonObject {
+        put("conversation_id", logicalId)
+        put("title", conversation.title.ifBlank { "Untitled" })
+        put("status", status)
+        if (!processingStatus.isNullOrBlank()) {
+            put("processing_status", processingStatus)
+        }
+        if (!assistantName.isNullOrBlank()) {
+            put("assistant_name", assistantName)
+        }
+        if (!modelName.isNullOrBlank()) {
+            put("model", modelName)
+        }
+        if (!conversation.workspaceCwd.isNullOrBlank()) {
+            put("workspace_cwd", conversation.workspaceCwd)
+        }
+        put("total_messages", activeDialogueNodes.size)
+        if (pendingApprovalTools.isNotEmpty()) {
+            put("pending_approval_tools", buildJsonArray {
+                pendingApprovalTools.forEach { pt ->
+                    add(buildJsonObject {
+                        put("tool_call_id", pt.toolCallId)
+                        put("tool", pt.toolName)
+                        put("input", parseJsonOrSanitizedString(pt.input))
+                        put("allow_agent_approval", pt.allowAgentApproval)
+                        put("allow_user_approval", pt.allowUserApproval)
+                    })
+                }
+            })
+        }
+        put("messages", buildJsonArray {
+            activeDialogueNodes.forEachIndexed { position, (msg, branchCount) ->
+                add(serializeMessageForJsonView(position, msg, branchCount))
+            }
+        })
+    }
+}
+
+private fun serializeMessageForJsonView(
+    position: Int,
+    msg: UIMessage,
+    branchCount: Int,
+): JsonObject = buildJsonObject {
+    put("position", position)
+    put("role", msg.role.name)
+    put("created_at", msg.createdAt.toString())
+    msg.finishedAt?.let { put("finished_at", it.toString()) }
+    if (branchCount > 1) {
+        put("branch_count", branchCount)
+    }
+    if (msg.isContextCheckpoint) {
+        put("is_context_checkpoint", true)
+    }
+    msg.usage?.let { u ->
+        put("usage", buildJsonObject {
+            put("prompt_tokens", u.promptTokens)
+            put("completion_tokens", u.completionTokens)
+            put("cached_tokens", u.cachedTokens)
+            put("total_tokens", u.totalTokens)
+        })
+    }
+    if (msg.annotations.isNotEmpty()) {
+        put("annotations", buildJsonArray {
+            msg.annotations.forEach { ann ->
+                when (ann) {
+                    is UIMessageAnnotation.UrlCitation -> add(buildJsonObject {
+                        put("type", "url_citation")
+                        put("title", ann.title)
+                        put("url", ann.url)
+                    })
+                }
+            }
+        })
+    }
+    put("parts", buildJsonArray {
+        msg.parts.forEach { part ->
+            add(serializePartForJsonView(part))
+        }
+    })
+}
+
+@Suppress("DEPRECATION")
+private fun serializePartForJsonView(part: UIMessagePart): JsonObject = when (part) {
+    is UIMessagePart.Text -> buildJsonObject {
+        put("type", "text")
+        put("text", sanitizeBlobString(part.text))
+    }
+
+    is UIMessagePart.Reasoning -> buildJsonObject {
+        put("type", "reasoning")
+        put("text", part.reasoning)
+        put("created_at", part.createdAt.toString())
+        part.finishedAt?.let { put("finished_at", it.toString()) }
+    }
+
+    is UIMessagePart.Tool -> buildJsonObject {
+        put("type", "tool")
+        put("tool_call_id", part.toolCallId)
+        put("tool_name", part.toolName)
+        put("approval_state", formatApprovalState(part.approvalState))
+        put("executed", part.isExecuted)
+        part.startedAt?.let { put("started_at", it.toString()) }
+        part.finishedAt?.let { put("finished_at", it.toString()) }
+        put("input", parseJsonOrSanitizedString(part.input))
+        if (part.output.isNotEmpty()) {
+            put("output", buildJsonArray {
+                part.output.forEach { outPart ->
+                    add(serializePartForJsonView(outPart))
+                }
+            })
+        }
+    }
+
+    is UIMessagePart.ServerTool -> buildJsonObject {
+        put("type", "server_tool")
+        put("tool_call_id", part.toolCallId)
+        put("tool_name", part.toolName)
+        put("status", part.status.name.lowercase())
+        part.input?.let { put("input", sanitizeJsonElement(it)) }
+        part.output?.let { put("output", sanitizeJsonElement(it)) }
+    }
+
+    is UIMessagePart.Image -> buildJsonObject {
+        put("type", "image")
+        put("url", sanitizeBlobString(part.url))
+    }
+
+    is UIMessagePart.Video -> buildJsonObject {
+        put("type", "video")
+        put("url", sanitizeBlobString(part.url))
+    }
+
+    is UIMessagePart.Audio -> buildJsonObject {
+        put("type", "audio")
+        put("url", sanitizeBlobString(part.url))
+    }
+
+    is UIMessagePart.Document -> buildJsonObject {
+        put("type", "document")
+        put("file_name", part.fileName)
+        put("mime", part.mime)
+        put("url", sanitizeBlobString(part.url))
+    }
+
+    is UIMessagePart.ToolCall -> buildJsonObject {
+        put("type", "tool_call")
+        put("tool_call_id", part.toolCallId)
+        put("tool_name", part.toolName)
+        put("approval_state", formatApprovalState(part.approvalState))
+        put("arguments", parseJsonOrSanitizedString(part.arguments))
+    }
+
+    is UIMessagePart.ToolResult -> buildJsonObject {
+        put("type", "tool_result")
+        put("tool_call_id", part.toolCallId)
+        put("tool_name", part.toolName)
+        put("arguments", sanitizeJsonElement(part.arguments))
+        put("content", sanitizeJsonElement(part.content))
+    }
+
+    UIMessagePart.Search -> buildJsonObject {
+        put("type", "search")
+    }
+}
+
+internal fun formatApprovalState(state: ToolApprovalState): String = when (state) {
+    ToolApprovalState.Auto -> "auto"
+    ToolApprovalState.Pending -> "pending"
+    ToolApprovalState.Approved -> "approved"
+    is ToolApprovalState.Denied -> if (state.reason.isBlank()) "denied" else "denied: ${state.reason}"
+    is ToolApprovalState.Answered -> "answered: ${state.answer}"
+}
+
+internal fun parseJsonOrSanitizedString(raw: String): JsonElement {
+    val trimmed = raw.trim()
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+        val parsed = runCatching { JsonInstantPretty.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) return sanitizeJsonElement(parsed)
+    }
+    return JsonPrimitive(sanitizeBlobString(raw))
+}
+
+internal fun sanitizeBlobString(value: String): String {
+    if (value.length > BASE64_FOLD_THRESHOLD && value.startsWith("data:") && ";base64," in value.take(128)) {
+        val prefixEnd = value.indexOf(";base64,") + ";base64,".length
+        val header = value.substring(0, prefixEnd)
+        val payloadLen = (value.length - prefixEnd).coerceAtLeast(0)
+        return "$header<omitted base64 ($payloadLen chars)>"
+    }
+    return value
+}
+
+internal fun sanitizeJsonElement(element: JsonElement): JsonElement = when (element) {
+    is JsonPrimitive -> if (element.isString) {
+        val cleaned = sanitizeBlobString(element.content)
+        if (cleaned === element.content) element else JsonPrimitive(cleaned)
+    } else {
+        element
+    }
+
+    is JsonArray -> JsonArray(element.map { sanitizeJsonElement(it) })
+    is JsonObject -> JsonObject(element.mapValues { (_, v) -> sanitizeJsonElement(v) })
+    JsonNull -> JsonNull
+}
+
+private sealed interface PathSegment {
+    data class Key(val name: String) : PathSegment
+    data class Index(val index: Int) : PathSegment
+}
+
+private fun parseJsonPathSegments(rawPath: String): List<PathSegment> {
+    var path = rawPath.trim()
+    if (path.startsWith("$")) {
+        path = path.removePrefix("$")
+    }
+    if (path.startsWith(".")) {
+        path = path.removePrefix(".")
+    }
+    if (path.isEmpty()) return emptyList()
+
+    val segments = mutableListOf<PathSegment>()
+    var i = 0
+    val n = path.length
+    while (i < n) {
+        when (path[i]) {
+            '.' -> i++
+            '[' -> {
+                val close = path.indexOf(']', i + 1)
+                require(close > i + 1) { "Invalid json_path near '${path.substring(i)}': missing ']'" }
+                val token = path.substring(i + 1, close).trim()
+                val idx = token.toIntOrNull()
+                if (idx != null) {
+                    segments.add(PathSegment.Index(idx))
+                } else if ((token.startsWith("\"") && token.endsWith("\"")) ||
+                    (token.startsWith("'") && token.endsWith("'"))
+                ) {
+                    segments.add(PathSegment.Key(token.substring(1, token.length - 1)))
+                } else {
+                    throw IllegalArgumentException("Invalid array index '$token' in json_path '$rawPath'")
+                }
+                i = close + 1
+            }
+
+            else -> {
+                val start = i
+                while (i < n && path[i] != '.' && path[i] != '[') {
+                    i++
+                }
+                val key = path.substring(start, i).trim()
+                if (key.isNotEmpty()) {
+                    segments.add(PathSegment.Key(key))
+                }
+            }
+        }
+    }
+    return segments
+}
+
+/**
+ * 解析轻量 JSON 路径（支持点号与数组正/负下标，如 `messages[-1].parts[1].output`）。
+ */
+internal fun resolveSubConversationJsonPath(root: JsonElement, rawPath: String?): JsonElement {
+    if (rawPath.isNullOrBlank()) return root
+    val trimmed = rawPath.trim()
+    if (trimmed == "$" || trimmed == ".") return root
+
+    var current = root
+    val traversed = StringBuilder("$")
+    for (seg in parseJsonPathSegments(trimmed)) {
+        when (seg) {
+            is PathSegment.Key -> {
+                val obj = current as? JsonObject
+                    ?: throw IllegalArgumentException("Path '$traversed' is not an object; cannot access key '${seg.name}'")
+                current = obj[seg.name]
+                    ?: throw IllegalArgumentException(
+                        "Key '${seg.name}' not found at '$traversed'. Available keys: ${obj.keys.joinToString(", ")}"
+                    )
+                traversed.append('.').append(seg.name)
+            }
+
+            is PathSegment.Index -> {
+                val arr = current as? JsonArray
+                    ?: throw IllegalArgumentException("Path '$traversed' is not an array; cannot index [${seg.index}]")
+                val resolvedIdx = if (seg.index < 0) arr.size + seg.index else seg.index
+                if (resolvedIdx !in arr.indices) {
+                    throw IllegalArgumentException(
+                        "Index [${seg.index}] out of bounds at '$traversed' (size=${arr.size})"
+                    )
+                }
+                current = arr[resolvedIdx]
+                traversed.append('[').append(seg.index).append(']')
+            }
+        }
+    }
+    return current
+}
+
+private fun formatJsonFileLine(lineNo: Int, rawLine: String): String {
+    val clipped = if (rawLine.length > JSON_VIEW_MAX_LINE_CHARS) {
+        rawLine.substring(0, JSON_VIEW_MAX_LINE_CHARS) +
+            "... [line truncated, total ${rawLine.length} chars]"
+    } else {
+        rawLine
+    }
+    return "$lineNo: $clipped"
+}
+
+/**
+ * 将 JSON 对象视作带行号的格式化虚拟文本文件，支持：
+ * - `jsonPath` 切出子树再阅读；
+ * - `query` 关键字搜索（返回命中行号与上下文）；
+ * - `startLine`（支持负数从末尾倒数）+ `lineCount` 行范围分页阅读，并带单行与总字符防爆保护。
+ */
+internal fun readVirtualJsonFile(
+    root: JsonElement,
+    jsonPath: String? = null,
+    startLine: Int = 1,
+    lineCount: Int = JSON_VIEW_DEFAULT_LINES,
+    query: String? = null,
+    contextLines: Int = JSON_VIEW_DEFAULT_CONTEXT_LINES,
+    maxMatches: Int = JSON_VIEW_DEFAULT_MAX_MATCHES,
+): JsonObject {
+    val target = resolveSubConversationJsonPath(root, jsonPath)
+    val prettyText = JsonInstantPretty.encodeToString(JsonElement.serializer(), target)
+    val lines = prettyText.split('\n')
+    val totalLines = lines.size
+    val normalizedPath = jsonPath?.trim()?.takeIf { it.isNotEmpty() && it != "$" && it != "." } ?: "$"
+
+    val trimmedQuery = query?.trim().orEmpty()
+    if (trimmedQuery.isNotEmpty()) {
+        val ctx = contextLines.coerceIn(0, JSON_VIEW_MAX_CONTEXT_LINES)
+        val matchCap = maxMatches.coerceIn(1, JSON_VIEW_MAX_MATCHES)
+        val matchedLineNumbers = mutableListOf<Int>()
+        for (idx in lines.indices) {
+            if (lines[idx].contains(trimmedQuery, ignoreCase = true)) {
+                matchedLineNumbers.add(idx + 1)
+            }
+        }
+        val selectedMatches = matchedLineNumbers.take(matchCap)
+        val mergedRanges = mutableListOf<IntRange>()
+        for (lineNo in selectedMatches) {
+            val rangeStart = (lineNo - ctx).coerceAtLeast(1)
+            val rangeEnd = (lineNo + ctx).coerceAtMost(totalLines)
+            val last = mergedRanges.lastOrNull()
+            if (last != null && rangeStart <= last.last + 1) {
+                mergedRanges[mergedRanges.lastIndex] = last.first..maxOf(last.last, rangeEnd)
+            } else {
+                mergedRanges.add(rangeStart..rangeEnd)
+            }
+        }
+
+        val out = StringBuilder()
+        var truncated = matchedLineNumbers.size > selectedMatches.size
+        var shownMatchSetCount = 0
+        val matchedSet = selectedMatches.toHashSet()
+        outer@ for ((rangeIdx, range) in mergedRanges.withIndex()) {
+            if (rangeIdx > 0) {
+                if (out.length + 5 > JSON_VIEW_MAX_RESPONSE_CHARS) {
+                    truncated = true
+                    break@outer
+                }
+                out.append("---\n")
+            }
+            for (lineNo in range) {
+                val formatted = formatJsonFileLine(lineNo, lines[lineNo - 1])
+                if (out.isNotEmpty() && out.length + formatted.length + 1 > JSON_VIEW_MAX_RESPONSE_CHARS) {
+                    truncated = true
+                    break@outer
+                }
+                out.append(formatted).append('\n')
+                if (lineNo in matchedSet) {
+                    shownMatchSetCount++
+                }
+            }
+        }
+
+        return buildJsonObject {
+            put("mode", "search")
+            put("json_path", normalizedPath)
+            put("query", trimmedQuery)
+            put("total_lines", totalLines)
+            put("total_matches", matchedLineNumbers.size)
+            put("shown_matches", shownMatchSetCount)
+            put("truncated", truncated)
+            put("content", out.toString().trimEnd('\n'))
+        }
+    }
+
+    val safeLineCount = lineCount.coerceIn(1, JSON_VIEW_MAX_LINES)
+    val resolvedStart = if (startLine < 0) {
+        (totalLines + startLine + 1).coerceAtLeast(1)
+    } else {
+        startLine.coerceAtLeast(1)
+    }
+
+    if (resolvedStart > totalLines) {
+        return buildJsonObject {
+            put("mode", "lines")
+            put("json_path", normalizedPath)
+            put("total_lines", totalLines)
+            put("returned_start_line", resolvedStart)
+            put("returned_end_line", totalLines)
+            put("has_more", false)
+            put("content", "")
+        }
+    }
+
+    val targetEnd = (resolvedStart + safeLineCount - 1).coerceAtMost(totalLines)
+    val out = StringBuilder()
+    var actualEnd = resolvedStart - 1
+    var truncatedByCharLimit = false
+
+    for (lineNo in resolvedStart..targetEnd) {
+        val formatted = formatJsonFileLine(lineNo, lines[lineNo - 1])
+        if (out.isNotEmpty() && out.length + formatted.length + 1 > JSON_VIEW_MAX_RESPONSE_CHARS) {
+            truncatedByCharLimit = true
+            break
+        }
+        out.append(formatted).append('\n')
+        actualEnd = lineNo
+    }
+
+    val hasMore = actualEnd < totalLines
+    return buildJsonObject {
+        put("mode", "lines")
+        put("json_path", normalizedPath)
+        put("total_lines", totalLines)
+        put("returned_start_line", resolvedStart)
+        put("returned_end_line", actualEnd)
+        put("has_more", hasMore)
+        if (hasMore) {
+            put("next_start_line", actualEnd + 1)
+        }
+        if (truncatedByCharLimit) {
+            put("truncated_by_char_limit", true)
+        }
+        put("content", out.toString().trimEnd('\n'))
+    }
+}

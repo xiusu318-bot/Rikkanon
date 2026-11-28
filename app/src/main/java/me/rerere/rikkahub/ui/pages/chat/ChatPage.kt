@@ -1127,6 +1127,16 @@ private fun TopBarFollowerActions(
 ) {
     val parentId = conversation.config?.parentConversationId
     val childIds = remember(conversation) { conversation.allChildConversationIds.toList() }
+    LaunchedEffect(conversation.id, parentId) {
+        if (parentId == null) {
+            vm.reconcileSubAgents()
+        }
+    }
+    LaunchedEffect(childIds) {
+        childIds.forEach { childId ->
+            vm.ensureSubConversationLoaded(childId)
+        }
+    }
     val conversationJobs by vm.conversationJobs.collectAsStateWithLifecycle(initialValue = emptyMap())
     var showSubAgentPanel by remember(conversation.id) { mutableStateOf(false) }
     var showTerminalPanel by remember(conversation.id) { mutableStateOf(false) }

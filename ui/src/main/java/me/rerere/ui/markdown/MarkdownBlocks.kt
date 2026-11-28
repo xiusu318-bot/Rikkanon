@@ -44,9 +44,15 @@ import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
@@ -61,22 +67,250 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.ui.table.DataTable
 import kotlin.math.max
 
+private const val COALESCE_BLOCKS_THRESHOLD = 48
+private const val COALESCE_LIST_ITEMS_THRESHOLD = 32
+private const val COALESCE_CHUNK_TARGET_CHARS = 3_600
+private const val INITIAL_RENDER_UNITS_LIMIT = 80
+private const val RENDER_UNITS_STEP = 120
+private const val INITIAL_TABLE_ROWS_LIMIT = 80
+private const val TABLE_ROWS_STEP = 120
+
+private sealed interface RenderBlockUnit {
+    data class Single(val block: MarkdownBlock, val first: Boolean) : RenderBlockUnit
+    data class Coalesced(val items: List<MarkdownBlock>, val first: Boolean) : RenderBlockUnit
+}
+
 @Composable
 internal fun MarkdownBlocks(
     blocks: List<MarkdownBlock>,
     modifier: Modifier = Modifier,
     spacing: Dp = LocalMarkdownContext.current.theme.blockSpacing,
 ) {
-    val htmlBoxStyle = LocalMarkdownContext.current.theme.htmlBoxStyle
+    val context = LocalMarkdownContext.current
+    val htmlBoxStyle = context.theme.htmlBoxStyle
     val shown = if (htmlBoxStyle) blocks else remember(blocks) { blocks.flattenBoxOnlyContainers() }
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(spacing),
-    ) {
-        shown.fastForEachIndexed { index, block ->
-            MarkdownBlockNode(block = block, first = index == 0)
+    if (shown.size <= COALESCE_BLOCKS_THRESHOLD) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(spacing),
+        ) {
+            shown.fastForEachIndexed { index, block ->
+                MarkdownBlockNode(block = block, first = index == 0)
+            }
+        }
+    } else {
+        val hasCustomInlineLink = context.components.inlineLink != null
+        val units = remember(shown, hasCustomInlineLink) {
+            buildCoalescedUnits(shown, hasCustomInlineLink)
+        }
+        var maxUnits by remember(units.size > INITIAL_RENDER_UNITS_LIMIT) {
+            mutableStateOf(INITIAL_RENDER_UNITS_LIMIT)
+        }
+        val displayedCount = units.size.coerceAtMost(maxUnits)
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(spacing),
+        ) {
+            for (i in 0 until displayedCount) {
+                when (val unit = units[i]) {
+                    is RenderBlockUnit.Single -> MarkdownBlockNode(block = unit.block, first = unit.first)
+                    is RenderBlockUnit.Coalesced -> CoalescedBlocksText(
+                        blocks = unit.items,
+                        spacing = spacing,
+                    )
+                }
+            }
+            if (displayedCount < units.size) {
+                val remaining = units.size - displayedCount
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f))
+                        .clickable { maxUnits += RENDER_UNITS_STEP }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "展开更多内容（剩余 $remaining 段）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    if (remaining > RENDER_UNITS_STEP) {
+                        Text(
+                            text = "全部展开",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .clickable { maxUnits = Int.MAX_VALUE }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+private fun buildCoalescedUnits(
+    blocks: List<MarkdownBlock>,
+    hasCustomInlineLink: Boolean,
+): List<RenderBlockUnit> {
+    val units = ArrayList<RenderBlockUnit>(blocks.size / 4 + 4)
+    val run = ArrayList<MarkdownBlock>()
+    var runChars = 0
+    var runFirst = false
+
+    fun flushRun() {
+        if (run.isEmpty()) return
+        if (run.size == 1) {
+            units += RenderBlockUnit.Single(run[0], runFirst)
+        } else {
+            units += RenderBlockUnit.Coalesced(run.toList(), runFirst)
+        }
+        run.clear()
+        runChars = 0
+    }
+
+    blocks.fastForEachIndexed { index, block ->
+        val charEst = block.coalesceableCharCount(hasCustomInlineLink)
+        if (charEst >= 0) {
+            if (run.isNotEmpty() && runChars + charEst > COALESCE_CHUNK_TARGET_CHARS) {
+                flushRun()
+            }
+            if (run.isEmpty()) {
+                runFirst = index == 0
+            }
+            run += block
+            runChars += charEst.coerceAtLeast(1)
+        } else {
+            flushRun()
+            units += RenderBlockUnit.Single(block, index == 0)
+        }
+    }
+    flushRun()
+    return units
+}
+
+/**
+ * 若该块可无损并入合并文本块（不含内嵌图片、公式及自定义链接角标组件），返回估算字符数；否则返回 -1。
+ */
+private fun MarkdownBlock.coalesceableCharCount(hasCustomInlineLink: Boolean): Int = when (this) {
+    is MarkdownBlock.Paragraph -> content.coalesceableInlineChars(hasCustomInlineLink)
+    is MarkdownBlock.Heading -> content.coalesceableInlineChars(hasCustomInlineLink)
+    else -> -1
+}
+
+private fun List<MarkdownInline>.coalesceableInlineChars(hasCustomInlineLink: Boolean): Int {
+    var total = 0
+    for (node in this) {
+        val c = node.coalesceableNodeChars(hasCustomInlineLink)
+        if (c < 0) return -1
+        total += c
+    }
+    return total
+}
+
+private fun MarkdownInline.coalesceableNodeChars(hasCustomInlineLink: Boolean): Int = when (this) {
+    is MarkdownInline.Text -> text.length
+    is MarkdownInline.Code -> code.length
+    is MarkdownInline.Styled -> children.coalesceableInlineChars(hasCustomInlineLink)
+    is MarkdownInline.Link -> {
+        // 可能被 inlineLink 转为角标组件的链接（如 [citation,...]）单独走原节点渲染
+        if (hasCustomInlineLink && children.plainText().startsWith("citation,")) -1
+        else children.coalesceableInlineChars(hasCustomInlineLink)
+    }
+    is MarkdownInline.Image, is MarkdownInline.Math -> -1
+}
+
+@Composable
+private fun CoalescedBlocksText(
+    blocks: List<MarkdownBlock>,
+    spacing: Dp,
+) {
+    val context = LocalMarkdownContext.current
+    val baseStyle = LocalTextStyle.current
+    val density = LocalDensity.current
+    val contentColor = baseStyle.color.takeOrElse { LocalContentColor.current }
+    val mergedText = remember(blocks, context, baseStyle, density, contentColor, spacing) {
+        val gapSp = with(density) { spacing.toSp() }
+        val indentStyle = if (context.theme.firstLineIndentSp > 0f) {
+            TextIndent(
+                firstLine = TextUnit(
+                    context.theme.firstLineIndentSp,
+                    androidx.compose.ui.unit.TextUnitType.Sp,
+                )
+            )
+        } else null
+
+        buildAnnotatedString {
+            blocks.fastForEachIndexed { idx, block ->
+                if (idx > 0) {
+                    append('\n')
+                    if (gapSp.value > 1f) {
+                        withStyle(ParagraphStyle(lineHeight = gapSp)) {
+                            withStyle(SpanStyle(fontSize = 1.dp.let { with(density) { it.toSp() } })) {
+                                append(' ')
+                                append('\n')
+                            }
+                        }
+                    }
+                }
+                when (block) {
+                    is MarkdownBlock.Paragraph -> {
+                        val resolvedBlockStyle = block.style?.resolveFontSize(baseStyle.fontSize)
+                        val effectiveStyle = if (resolvedBlockStyle != null) baseStyle.merge(resolvedBlockStyle) else baseStyle
+                        val pStyle = ParagraphStyle(
+                            textAlign = effectiveStyle.textAlign,
+                            lineHeight = effectiveStyle.lineHeight,
+                            textIndent = indentStyle,
+                        )
+                        withStyle(pStyle) {
+                            val span = resolvedBlockStyle?.toSpanStyle()
+                            val built = buildRenderedInlineText(block.content, context, effectiveStyle, density, contentColor)
+                            if (span != null) {
+                                withStyle(span) { append(built.text) }
+                            } else {
+                                append(built.text)
+                            }
+                        }
+                    }
+                    is MarkdownBlock.Heading -> {
+                        val hThemeStyle = context.theme.headings.getOrNull(block.level - 1) ?: TextStyle.Default
+                        val hBaseFontSize = hThemeStyle.fontSize.takeOrElse { baseStyle.fontSize }
+                        val hMerged = hThemeStyle.merge(block.style?.resolveFontSize(hBaseFontSize))
+                        val effectiveStyle = baseStyle.merge(hMerged)
+                        val pStyle = ParagraphStyle(
+                            textAlign = effectiveStyle.textAlign,
+                            lineHeight = effectiveStyle.lineHeight,
+                        )
+                        withStyle(pStyle) {
+                            val built = buildRenderedInlineText(block.content, context, effectiveStyle, density, contentColor)
+                            withStyle(hMerged.toSpanStyle()) {
+                                append(built.text)
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+    val needsFullWidth = blocks.any { b ->
+        val align = when (b) {
+            is MarkdownBlock.Paragraph -> b.style?.textAlign ?: baseStyle.textAlign
+            is MarkdownBlock.Heading -> b.style?.textAlign ?: baseStyle.textAlign
+            else -> baseStyle.textAlign
+        }
+        align.needsFullWidth()
+    }
+    Text(
+        text = mergedText,
+        style = baseStyle,
+        modifier = if (needsFullWidth) Modifier.fillMaxWidth() else Modifier,
+    )
 }
 
 // 节点都是不可变的 data class，block 与上次相等时这个函数整个被跳过，流式输出时只有变化的块会重组
@@ -254,29 +488,189 @@ private fun QuoteBlock(block: MarkdownBlock.Quote) {
 private val LocalListDepth = compositionLocalOf { 0 }
 private val BULLETS = listOf("•", "◦", "▪")
 
+private sealed interface ListRenderUnit {
+    data class Single(val index: Int, val item: ListItem) : ListRenderUnit
+    data class Coalesced(val startIndex: Int, val items: List<ListItem>) : ListRenderUnit
+}
+
 @Composable
 private fun ListBlock(block: MarkdownBlock.ListBlock) {
-    val theme = LocalMarkdownContext.current.theme
+    val context = LocalMarkdownContext.current
+    val theme = context.theme
     val depth = LocalListDepth.current
     val spacing = if (block.tight) theme.blockSpacing / 3 else theme.blockSpacing
     CompositionLocalProvider(LocalListDepth provides depth + 1) {
-        Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
-            block.items.fastForEachIndexed { index, item ->
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    when {
-                        item.checked != null -> TaskCheckbox(item.checked)
-                        block.ordered -> Text(text = "${block.start + index}.", color = theme.markerColor)
-                        else -> Text(text = BULLETS[depth % BULLETS.size], color = theme.markerColor)
+        if (block.items.size <= COALESCE_LIST_ITEMS_THRESHOLD) {
+            Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                block.items.fastForEachIndexed { index, item ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        when {
+                            item.checked != null -> TaskCheckbox(item.checked)
+                            block.ordered -> Text(text = "${block.start + index}.", color = theme.markerColor)
+                            else -> Text(text = BULLETS[depth % BULLETS.size], color = theme.markerColor)
+                        }
+                        MarkdownBlocks(
+                            blocks = item.children,
+                            modifier = Modifier.weight(1f, fill = false),
+                            spacing = spacing,
+                        )
                     }
-                    MarkdownBlocks(
-                        blocks = item.children,
-                        modifier = Modifier.weight(1f, fill = false),
-                        spacing = spacing,
+                }
+            }
+        } else {
+            val hasCustomInlineLink = context.components.inlineLink != null
+            val units = remember(block.items, hasCustomInlineLink) {
+                buildCoalescedListUnits(block.items, hasCustomInlineLink)
+            }
+            var maxUnits by remember(units.size > INITIAL_RENDER_UNITS_LIMIT) {
+                mutableStateOf(INITIAL_RENDER_UNITS_LIMIT)
+            }
+            val displayedCount = units.size.coerceAtMost(maxUnits)
+            Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                for (uIdx in 0 until displayedCount) {
+                    when (val unit = units[uIdx]) {
+                        is ListRenderUnit.Single -> {
+                            val item = unit.item
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                when {
+                                    item.checked != null -> TaskCheckbox(item.checked)
+                                    block.ordered -> Text(text = "${block.start + unit.index}.", color = theme.markerColor)
+                                    else -> Text(text = BULLETS[depth % BULLETS.size], color = theme.markerColor)
+                                }
+                                MarkdownBlocks(
+                                    blocks = item.children,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    spacing = spacing,
+                                )
+                            }
+                        }
+                        is ListRenderUnit.Coalesced -> {
+                            CoalescedListItemsText(
+                                ordered = block.ordered,
+                                listStart = block.start,
+                                startIndex = unit.startIndex,
+                                items = unit.items,
+                                bullet = BULLETS[depth % BULLETS.size],
+                                spacing = spacing,
+                                tight = block.tight,
+                            )
+                        }
+                    }
+                }
+                if (displayedCount < units.size) {
+                    val remaining = units.size - displayedCount
+                    Text(
+                        text = "展开更多列表项（剩余 $remaining 组）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { maxUnits += RENDER_UNITS_STEP }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
             }
         }
     }
+}
+
+private fun buildCoalescedListUnits(
+    items: List<ListItem>,
+    hasCustomInlineLink: Boolean,
+): List<ListRenderUnit> {
+    val units = ArrayList<ListRenderUnit>(items.size / 8 + 4)
+    val run = ArrayList<ListItem>()
+    var runStartIndex = 0
+    var runChars = 0
+
+    fun flush() {
+        if (run.isEmpty()) return
+        if (run.size == 1) {
+            units += ListRenderUnit.Single(runStartIndex, run[0])
+        } else {
+            units += ListRenderUnit.Coalesced(runStartIndex, run.toList())
+        }
+        run.clear()
+        runChars = 0
+    }
+
+    items.fastForEachIndexed { index, item ->
+        val singlePara = if (item.checked == null && item.children.size == 1) {
+            item.children[0] as? MarkdownBlock.Paragraph
+        } else null
+        val charEst = if (singlePara != null && singlePara.style == null) {
+            singlePara.content.coalesceableInlineChars(hasCustomInlineLink)
+        } else -1
+
+        if (charEst >= 0) {
+            if (run.isNotEmpty() && runChars + charEst > COALESCE_CHUNK_TARGET_CHARS) {
+                flush()
+            }
+            if (run.isEmpty()) runStartIndex = index
+            run += item
+            runChars += charEst + 4
+        } else {
+            flush()
+            units += ListRenderUnit.Single(index, item)
+        }
+    }
+    flush()
+    return units
+}
+
+@Composable
+private fun CoalescedListItemsText(
+    ordered: Boolean,
+    listStart: Int,
+    startIndex: Int,
+    items: List<ListItem>,
+    bullet: String,
+    spacing: Dp,
+    tight: Boolean,
+) {
+    val context = LocalMarkdownContext.current
+    val baseStyle = LocalTextStyle.current
+    val density = LocalDensity.current
+    val contentColor = baseStyle.color.takeOrElse { LocalContentColor.current }
+    val markerStyle = SpanStyle(color = context.theme.markerColor)
+    val merged = remember(ordered, listStart, startIndex, items, bullet, spacing, tight, context, baseStyle, density, contentColor) {
+        val hangIndent = ParagraphStyle(
+            lineHeight = baseStyle.lineHeight,
+            textIndent = TextIndent(
+                firstLine = TextUnit(0f, androidx.compose.ui.unit.TextUnitType.Sp),
+                restLine = with(density) { 16.dp.toSp() },
+            ),
+        )
+        val gapSp = with(density) { spacing.toSp() }
+        buildAnnotatedString {
+            items.fastForEachIndexed { offset, item ->
+                if (offset > 0) {
+                    append('\n')
+                    if (!tight && gapSp.value > 1f) {
+                        withStyle(ParagraphStyle(lineHeight = gapSp)) {
+                            withStyle(SpanStyle(fontSize = with(density) { 1.dp.toSp() })) {
+                                append(' ')
+                                append('\n')
+                            }
+                        }
+                    }
+                }
+                withStyle(hangIndent) {
+                    withStyle(markerStyle) {
+                        if (ordered) {
+                            append("${listStart + startIndex + offset}. ")
+                        } else {
+                            append("$bullet ")
+                        }
+                    }
+                    val para = item.children[0] as MarkdownBlock.Paragraph
+                    val built = buildRenderedInlineText(para.content, context, baseStyle, density, contentColor)
+                    append(built.text)
+                }
+            }
+        }
+    }
+    Text(text = merged, style = baseStyle)
 }
 
 @Composable
@@ -318,34 +712,53 @@ internal fun MarkdownTable(
     outerBorder: BorderStroke?,
     shape: Shape,
 ) {
-    val columnCount = max(block.header.size, block.rows.maxOfOrNull { it.size } ?: 0)
+    var maxRows by remember(block.rows.size > INITIAL_TABLE_ROWS_LIMIT) {
+        mutableStateOf(INITIAL_TABLE_ROWS_LIMIT)
+    }
+    val shownRows = remember(block.rows, maxRows) {
+        if (block.rows.size <= maxRows) block.rows else block.rows.take(maxRows)
+    }
+    val columnCount = max(block.header.size, shownRows.maxOfOrNull { it.size } ?: 0)
     val headers: List<@Composable () -> Unit> = block.header.mapIndexed { index, cell ->
         @Composable {
             TableCellContent(cell, block.alignments.getOrNull(index), FontWeight.SemiBold)
         }
     }
-    val rows: List<List<@Composable () -> Unit>> = block.rows.map { row ->
+    val rows: List<List<@Composable () -> Unit>> = shownRows.map { row ->
         row.mapIndexed { index, cell ->
             @Composable {
                 TableCellContent(cell, block.alignments.getOrNull(index), null)
             }
         }
     }
-    DataTable(
-        headers = headers,
-        rows = rows,
-        modifier = modifier,
-        columnMinWidths = List(columnCount) { 80.dp },
-        columnMaxWidths = List(columnCount) { 200.dp },
-        columnAlignments = List(columnCount) { index ->
-            block.alignments.getOrNull(index)?.toCellAlignment() ?: Alignment.CenterStart
-        },
-        bodyCellAlignment = { row, column ->
-            block.rows.getOrNull(row)?.getOrNull(column)?.style?.textAlign?.toCellAlignment()
-        },
-        outerBorder = outerBorder,
-        shape = shape,
-    )
+    Column(modifier = modifier) {
+        DataTable(
+            headers = headers,
+            rows = rows,
+            columnMinWidths = List(columnCount) { 80.dp },
+            columnMaxWidths = List(columnCount) { 200.dp },
+            columnAlignments = List(columnCount) { index ->
+                block.alignments.getOrNull(index)?.toCellAlignment() ?: Alignment.CenterStart
+            },
+            bodyCellAlignment = { row, column ->
+                shownRows.getOrNull(row)?.getOrNull(column)?.style?.textAlign?.toCellAlignment()
+            },
+            outerBorder = outerBorder,
+            shape = shape,
+        )
+        if (shownRows.size < block.rows.size) {
+            val remaining = block.rows.size - shownRows.size
+            Text(
+                text = "展开更多表格行（已显示 ${shownRows.size} / 共 ${block.rows.size} 行，剩余 $remaining 行）",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { maxRows += TABLE_ROWS_STEP }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+    }
 }
 
 private fun TextAlign.toCellAlignment(): Alignment? = when (this) {

@@ -306,6 +306,14 @@ class ChatVM(
 
     fun getSubConversationProcessingStatusFlow(childId: Uuid) = chatService.getProcessingStatusFlow(childId)
 
+    suspend fun ensureSubConversationLoaded(childId: Uuid) = chatService.ensureConversationLoaded(childId)
+
+    suspend fun reconcileSubAgents() {
+        if (conversation.value.config?.parentConversationId == null) {
+            chatService.discoverAllChildConversationIds(_conversationId)
+        }
+    }
+
     fun sendToSubAgent(
         targetConversationId: Uuid?,
         title: String? = null,

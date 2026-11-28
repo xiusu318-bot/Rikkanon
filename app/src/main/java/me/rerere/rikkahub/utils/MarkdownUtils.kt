@@ -59,23 +59,33 @@ private fun StringBuilder.appendInlines(nodes: List<MarkdownInline>) {
     }
 }
 
+private val THINKING_BOLD_TITLE_REGEX = Regex("^\\*\\*(.+?)\\*\\*$")
+
 fun String.extractThinkingTitle(): String? {
-    // 按行分割文本
-    val lines = this.lines()
+    if (this.length < 5) return null
+    var lineEnd = this.length
+    while (lineEnd > 0) {
+        val nl = this.lastIndexOf('\n', lineEnd - 1)
+        val lineStart = if (nl < 0) 0 else nl + 1
 
-    // 从后往前查找最后一个符合条件的加粗文本行
-    for (i in lines.indices.reversed()) {
-        val line = lines[i].trim()
+        // 原地去除首尾空白，避免为全文成百上千行创建子串列表
+        var s = lineStart
+        var e = lineEnd
+        while (s < e && this[s].isWhitespace()) s++
+        while (e > s && this[e - 1].isWhitespace()) e--
 
-        // 检查是否为加粗格式且独占一整行
-        val boldPattern = Regex("^\\*\\*(.+?)\\*\\*$")
-        val match = boldPattern.find(line)
-
-        if (match != null) {
-            // 返回加粗标记内的文本内容
-            return match.groupValues[1].trim().takeUnless { it.isBlank() }
+        if (e - s >= 5 &&
+            this[s] == '*' && this[s + 1] == '*' &&
+            this[e - 1] == '*' && this[e - 2] == '*'
+        ) {
+            val inner = this.substring(s + 2, e - 2).trim()
+            if (inner.isNotBlank() && "**" !in inner) {
+                return inner
+            }
         }
-    }
 
+        if (nl < 0) break
+        lineEnd = nl
+    }
     return null
 }

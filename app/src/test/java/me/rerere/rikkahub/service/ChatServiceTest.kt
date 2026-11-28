@@ -262,4 +262,116 @@ class ChatServiceTest {
         assertNotNull(tools[1].finishedAt)
         assertTrue(tools[2].isPending)
     }
+
+    @Test
+    fun `mergeSubAgentRegistrationConfig preserves newly registered sub-agents against stale snapshots without resurrecting deleted ones`() {
+        val child1 = Uuid.random()
+        val child2 = Uuid.random()
+        val childDeleted = Uuid.random()
+        val parentId = Uuid.random()
+
+        // Stale incoming snapshot knows only child1 and deleted child (before deletion)
+        val staleIncoming = ConversationConfig(
+            childConversationIds = setOf(child1, childDeleted),
+            subAgentIdMap = mapOf("sub_1" to child1, "sub_2" to childDeleted),
+            nextSubAgentIndex = 2,
+        )
+        // Live memory has registered child2 AND deleted childDeleted
+        val live = ConversationConfig(
+            parentConversationId = parentId,
+            childConversationIds = setOf(child1, child2),
+            deletedChildConversationIds = setOf(childDeleted),
+            subAgentIdMap = mapOf("sub_1" to child1, "sub_3" to child2),
+            nextSubAgentIndex = 3,
+        )
+
+        val merged = mergeSubAgentRegistrationConfig(staleIncoming, live)!!
+        assertEquals(parentId, merged.parentConversationId)
+        assertEquals(setOf(child1, child2), merged.childConversationIds)
+        assertEquals(setOf(childDeleted), merged.deletedChildConversationIds)
+        assertEquals(mapOf("sub_1" to child1, "sub_3" to child2), merged.subAgentIdMap)
+        assertEquals(3, merged.nextSubAgentIndex)
+    }
+
+    @Test
+    fun `uninitialized placeholder with switched assistantId never overwrites persisted main agent conversation`() {
+        val mainConvId = Uuid.random()
+        val assistantA = Uuid.random()
+        val assistantB = Uuid.random()
+        val child1 = Uuid.random()
+
+        val priorNode = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("original prompt in assistant A")),
+        ).toMessageNode()
+        val persistedMain = Conversation(
+            id = mainConvId,
+            assistantId = assistantA,
+            title = "Main Agent Task",
+            messageNodes = listOf(priorNode),
+            config = ConversationConfig(
+                childConversationIds = setOf(child1),
+                subAgentIdMap = mapOf("sub_1" to child1),
+                nextSubAgentIndex = 1,
+            ),
+            newConversation = false,
+        )
+
+        // 模拟切到助手 B 且原主对话空闲回收后，后台唤醒捏出的带助手 B 身份的占位空壳
+        val wakeupNode = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("[Sub-Agent Completion Notification] done")),
+        ).toMessageNode()
+        val placeholderFromAssistantB = Conversation.ofId(
+            id = mainConvId,
+            assistantId = assistantB,
+            newConversation = true,
+        ).copy(
+            messageNodes = listOf(wakeupNode),
+        )
+
+        val protected = preservePersistedConversationIfPlaceholder(
+            incoming = placeholderFromAssistantB,
+            persisted = persistedMain,
+        )
+
+        assertEquals(assistantA, protected.assistantId)
+        assertEquals("Main Agent Task", protected.title)
+        assertEquals(listOf(priorNode.id, wakeupNode.id), protected.messageNodes.map { it.id })
+        assertEquals(setOf(child1), protected.config?.childConversationIds)
+        assertEquals(false, protected.newConversation)
+    }
+
+    @Test
+    fun `ConversationSession exposes isInitialized false until initialize or updateConversation runs`() = kotlinx.coroutines.runBlocking {
+        val convId = Uuid.random()
+        val assistantA = Uuid.random()
+        val assistantB = Uuid.random()
+        val placeholder = Conversation.ofId(
+            id = convId,
+            assistantId = assistantB,
+            newConversation = true,
+        )
+        val session = ConversationSession(
+            id = convId,
+            initial = placeholder,
+            scope = this,
+            onIdle = {},
+        )
+        assertEquals(false, session.isInitialized)
+        assertEquals(assistantB, session.state.value.assistantId)
+
+        session.initialize {
+            Conversation(
+                id = convId,
+                assistantId = assistantA,
+                title = "Loaded from DB",
+                messageNodes = emptyList(),
+                newConversation = false,
+            )
+        }
+        assertEquals(true, session.isInitialized)
+        assertEquals(assistantA, session.state.value.assistantId)
+        assertEquals("Loaded from DB", session.state.value.title)
+    }
 }

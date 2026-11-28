@@ -1,6 +1,7 @@
 package me.rerere.ui.richtext
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -12,7 +13,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -23,6 +27,9 @@ import androidx.compose.ui.util.fastForEach
 
 val DiffAddedColor = Color(0xFF4CAF50)
 val DiffRemovedColor = Color(0xFFEF5350)
+
+private const val DEFAULT_INITIAL_DIFF_LINES = 250
+private const val DIFF_EXPAND_STEP = 400
 
 /** unified diff 的增删行数统计 */
 data class DiffStats(val additions: Int, val deletions: Int)
@@ -63,7 +70,12 @@ fun DiffView(
             lines
         }
     }
-    val lines = remember(allLines, maxLines) { allLines.take(maxLines) }
+    val expandable = maxLines == Int.MAX_VALUE && allLines.size > DEFAULT_INITIAL_DIFF_LINES
+    var dynamicCap by remember(diff, expandable) {
+        mutableStateOf(if (expandable) DEFAULT_INITIAL_DIFF_LINES else maxLines)
+    }
+    val effectiveLimit = if (maxLines == Int.MAX_VALUE) dynamicCap else maxLines
+    val lines = remember(allLines, effectiveLimit) { allLines.take(effectiveLimit) }
     val truncated = allLines.size - lines.size
 
     Column(
@@ -79,12 +91,14 @@ fun DiffView(
         }
         if (truncated > 0) {
             Text(
-                text = "… +$truncated lines",
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                text = if (expandable) "… 展开更多 Diff（剩余 $truncated 行）" else "… +$truncated lines",
+                color = if (expandable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
-                modifier = Modifier.padding(horizontal = 8.dp),
+                modifier = Modifier
+                    .then(if (expandable) Modifier.clickable { dynamicCap += DIFF_EXPAND_STEP } else Modifier)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
     }

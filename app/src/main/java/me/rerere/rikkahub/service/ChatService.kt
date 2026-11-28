@@ -29,7 +29,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.put
@@ -314,7 +316,38 @@ data class SubConversationStepSummary(
     val inputPreview: String,
     val isExecuted: Boolean,
     val isPendingApproval: Boolean = false,
+    val fullInput: String? = null,
+    val outputText: String? = null,
+    val approvalState: String? = null,
 )
+
+data class SubConversationAttachmentSummary(
+    val type: String,
+    val name: String? = null,
+    val url: String? = null,
+)
+
+data class SubConversationToolDetail(
+    val toolCallId: String,
+    val messagePosition: Int,
+    val toolName: String,
+    val isExecuted: Boolean,
+    val isPendingApproval: Boolean = false,
+    val approvalState: String = "auto",
+    val input: String,
+    val output: String? = null,
+)
+
+data class SubConversationJsonSnapshot(
+    val conversation: Conversation,
+    val status: String,
+    val processingStatus: String?,
+    val assistantName: String?,
+    val modelName: String?,
+    val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
+)
+
+internal val DEFAULT_SUB_CONVERSATION_READ_INCLUDE = setOf("text", "tool_summary")
 
 data class SubConversationPendingToolInfo(
     val toolCallId: String,
@@ -353,8 +386,12 @@ data class SubConversationApproveResult(
 data class SubConversationMessageSnapshot(
     val position: Int,
     val role: String,
-    val text: String,
+    val text: String = "",
+    val hasText: Boolean = true,
+    val reasoning: String? = null,
     val toolSteps: List<SubConversationStepSummary> = emptyList(),
+    val attachments: List<SubConversationAttachmentSummary> = emptyList(),
+    val usage: me.rerere.ai.core.TokenUsage? = null,
 )
 
 data class SubConversationReadResult(
@@ -368,7 +405,228 @@ data class SubConversationReadResult(
     val assistantId: Uuid? = null,
     val assistantName: String? = null,
     val modelName: String? = null,
+    val toolDetails: List<SubConversationToolDetail> = emptyList(),
+    val omittedEarlierMessages: Int = 0,
+    val hasMoreAfter: Boolean = false,
 )
+
+internal data class SubConversationSliceOutcome(
+    val snapshots: List<SubConversationMessageSnapshot>,
+    val toolDetails: List<SubConversationToolDetail>,
+    val omittedEarlierMessages: Int,
+    val hasMoreAfter: Boolean,
+)
+
+internal fun sliceSubConversationMessages(
+    dialogue: List<UIMessage>,
+    offset: Int? = null,
+    limit: Int = 5,
+    roles: Set<MessageRole>? = null,
+    include: Set<String> = DEFAULT_SUB_CONVERSATION_READ_INCLUDE,
+    toolCallIds: Set<String>? = null,
+    maxChars: Int = 12_000,
+): SubConversationSliceOutcome {
+    val safeLimit = limit.coerceIn(1, 50)
+    val safeMaxChars = maxChars.coerceIn(500, 40_000)
+
+    fun extractToolOutputText(parts: List<UIMessagePart>, cap: Int): String? {
+        if (parts.isEmpty()) return null
+        val joined = parts.joinToString("\n") { p ->
+            when (p) {
+                is UIMessagePart.Text -> p.text
+                is UIMessagePart.Image -> "[image: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+                is UIMessagePart.Document -> "[document: ${p.fileName} (${p.mime})]"
+                is UIMessagePart.Audio -> "[audio: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+                is UIMessagePart.Video -> "[video: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+                else -> p.toString()
+            }
+        }
+        return if (joined.length > cap) joined.take(cap) + "\n...[truncated, total ${joined.length} chars]" else joined
+    }
+
+    if (!toolCallIds.isNullOrEmpty()) {
+        val details = buildList {
+            dialogue.forEachIndexed { position, msg ->
+                msg.parts.forEach { part ->
+                    when (part) {
+                        is UIMessagePart.Tool -> if (part.toolCallId in toolCallIds) {
+                            val inputStr = if (part.input.length > safeMaxChars) {
+                                part.input.take(safeMaxChars) + "...[truncated, total ${part.input.length} chars]"
+                            } else {
+                                part.input
+                            }
+                            add(
+                                SubConversationToolDetail(
+                                    toolCallId = part.toolCallId,
+                                    messagePosition = position,
+                                    toolName = part.toolName,
+                                    isExecuted = part.isExecuted,
+                                    isPendingApproval = part.isPending,
+                                    approvalState = me.rerere.rikkahub.data.ai.tools.formatApprovalState(part.approvalState),
+                                    input = inputStr,
+                                    output = extractToolOutputText(part.output, safeMaxChars),
+                                )
+                            )
+                        }
+
+                        is UIMessagePart.ServerTool -> if (part.toolCallId in toolCallIds) {
+                            val inputRaw = part.input?.toString().orEmpty()
+                            val outputRaw = part.output?.toString()
+                            add(
+                                SubConversationToolDetail(
+                                    toolCallId = part.toolCallId,
+                                    messagePosition = position,
+                                    toolName = part.toolName,
+                                    isExecuted = part.isFinished,
+                                    isPendingApproval = false,
+                                    approvalState = part.status.name.lowercase(),
+                                    input = inputRaw.take(safeMaxChars),
+                                    output = outputRaw?.take(safeMaxChars),
+                                )
+                            )
+                        }
+
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        return SubConversationSliceOutcome(
+            snapshots = emptyList(),
+            toolDetails = details,
+            omittedEarlierMessages = 0,
+            hasMoreAfter = false,
+        )
+    }
+
+    val indexed = dialogue.mapIndexed { idx, msg -> idx to msg }
+        .let { list ->
+            if (roles.isNullOrEmpty()) list else list.filter { (_, msg) -> msg.role in roles }
+        }
+
+    val selected = if (offset == null) {
+        indexed.takeLast(safeLimit)
+    } else {
+        val start = offset.coerceAtLeast(0)
+        indexed.filter { (pos, _) -> pos >= start }.take(safeLimit)
+    }
+
+    val includeText = "text" in include
+    val includeReasoning = "reasoning" in include
+    val includeToolSummary = "tool_summary" in include
+    val includeToolInput = "tool_input" in include
+    val includeToolOutput = "tool_output" in include
+    val includeTools = includeToolSummary || includeToolInput || includeToolOutput
+    val includeAttachments = "attachments" in include
+    val includeUsage = "usage" in include
+
+    val snapshots = selected.map { (pos, msg) ->
+        val rawText = if (includeText) {
+            val full = msg.toText()
+            if (full.length > safeMaxChars) {
+                full.take(safeMaxChars) + "\n...[truncated, total ${full.length} chars]"
+            } else {
+                full
+            }
+        } else {
+            ""
+        }
+        val reasoningText = if (includeReasoning) {
+            val combined = msg.parts.filterIsInstance<UIMessagePart.Reasoning>()
+                .joinToString("\n\n") { it.reasoning }
+                .trim()
+            when {
+                combined.isEmpty() -> null
+                combined.length > safeMaxChars -> combined.take(safeMaxChars) + "\n...[truncated, total ${combined.length} chars]"
+                else -> combined
+            }
+        } else {
+            null
+        }
+        val toolSteps = if (includeTools) {
+            msg.getTools().map { tool ->
+                val fullIn = if (includeToolInput) {
+                    if (tool.input.length > safeMaxChars) {
+                        tool.input.take(safeMaxChars) + "...[truncated, total ${tool.input.length} chars]"
+                    } else {
+                        tool.input
+                    }
+                } else {
+                    null
+                }
+                val outTxt = if (includeToolOutput) {
+                    extractToolOutputText(tool.output, safeMaxChars)
+                } else {
+                    null
+                }
+                SubConversationStepSummary(
+                    toolCallId = tool.toolCallId,
+                    toolName = tool.toolName,
+                    inputPreview = tool.input.replace("\n", " ").take(120),
+                    isExecuted = tool.isExecuted,
+                    isPendingApproval = tool.isPending,
+                    fullInput = fullIn,
+                    outputText = outTxt,
+                    approvalState = if (includeToolInput || includeToolOutput) {
+                        me.rerere.rikkahub.data.ai.tools.formatApprovalState(tool.approvalState)
+                    } else {
+                        null
+                    },
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val attachments = if (includeAttachments) {
+            msg.parts.mapNotNull { part ->
+                when (part) {
+                    is UIMessagePart.Image -> SubConversationAttachmentSummary(
+                        type = "image",
+                        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+                    )
+                    is UIMessagePart.Video -> SubConversationAttachmentSummary(
+                        type = "video",
+                        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+                    )
+                    is UIMessagePart.Audio -> SubConversationAttachmentSummary(
+                        type = "audio",
+                        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+                    )
+                    is UIMessagePart.Document -> SubConversationAttachmentSummary(
+                        type = "document",
+                        name = part.fileName,
+                        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+                    )
+                    else -> null
+                }
+            }
+        } else {
+            emptyList()
+        }
+        SubConversationMessageSnapshot(
+            position = pos,
+            role = msg.role.name,
+            text = rawText,
+            hasText = includeText,
+            reasoning = reasoningText,
+            toolSteps = toolSteps,
+            attachments = attachments,
+            usage = if (includeUsage) msg.usage else null,
+        )
+    }
+
+    val firstPos = snapshots.firstOrNull()?.position
+    val lastPos = snapshots.lastOrNull()?.position
+    val omittedEarlier = firstPos ?: 0
+    val hasMoreAfter = lastPos != null && lastPos < dialogue.lastIndex
+
+    return SubConversationSliceOutcome(
+        snapshots = snapshots,
+        toolDetails = emptyList(),
+        omittedEarlierMessages = omittedEarlier,
+        hasMoreAfter = hasMoreAfter,
+    )
+}
 
 private val inputTransformers by lazy {
     listOf(
@@ -414,7 +672,13 @@ class ChatService(
     private val sessionManager = ConversationSessionManager(
         scope = appScope,
         createInitialConversation = { id ->
-            Conversation.ofId(id, assistantId = settingsStore.settingsFlow.value.getCurrentAssistant().id)
+            // 仅作为尚未加载/尚未落库会话的占位对象，必须标为 newConversation = true，
+            // 防止在空闲回收后被后台唤醒或误读时，带着当前 UI 助手的 assistantId 覆写数据库中的真会话。
+            Conversation.ofId(
+                id = id,
+                assistantId = settingsStore.settingsFlow.value.getCurrentAssistant().id,
+                newConversation = true,
+            )
         },
         onGenerationFinished = ::onSessionGenerationFinished,
         onSessionRemoved = memoryConsolidationScheduler::onConversationLeft,
@@ -450,10 +714,7 @@ class ChatService(
 
     // 子代理父子注册锁与并发限流池
     private val subAgentRegistrationMutex = Mutex()
-    private val subAgentConcurrencyMutex = Mutex()
-    private val subAgentActiveCounts = ConcurrentHashMap<Uuid, Int>()
-    private val subAgentWaitQueues = ConcurrentHashMap<Uuid, ArrayDeque<CompletableDeferred<Unit>>>()
-    private val subAgentSlotAcquiredDeferreds = ConcurrentHashMap<Uuid, CompletableDeferred<Unit>>()
+    private val subAgentConcurrencyPool = SubAgentConcurrencyPool()
 
     // 后台子代理完成与中断自动通知状态机
     private val subAgentNotificationLock = Any()
@@ -478,75 +739,26 @@ class ChatService(
         val allowInspect: Boolean,
     )
 
-    private suspend fun <T> withSubAgentConcurrencySlot(
-        parentId: Uuid,
-        childId: Uuid,
-        getMaxConcurrency: suspend () -> Int,
-        onWaitingQueue: (Int) -> Unit,
-        onAcquired: () -> Unit,
-        block: suspend () -> T,
-    ): T {
-        val waiter: CompletableDeferred<Unit>? = subAgentConcurrencyMutex.withLock {
-            val limit = getMaxConcurrency().coerceAtLeast(1)
-            val active = subAgentActiveCounts[parentId] ?: 0
-            if (active < limit) {
-                subAgentActiveCounts[parentId] = active + 1
-                subAgentSlotAcquiredDeferreds[childId]?.complete(Unit)
-                null
-            } else {
-                val deferred = CompletableDeferred<Unit>()
-                val queue = subAgentWaitQueues.getOrPut(parentId) { ArrayDeque() }
-                queue.addLast(deferred)
-                onWaitingQueue(queue.size)
-                deferred
-            }
-        }
-
-        if (waiter != null) {
-            try {
-                waiter.await()
-                subAgentSlotAcquiredDeferreds[childId]?.complete(Unit)
-            } catch (e: Throwable) {
-                subAgentConcurrencyMutex.withLock {
-                    val queue = subAgentWaitQueues[parentId]
-                    val removed = queue?.remove(waiter) == true
-                    if (!removed && waiter.isCompleted) {
-                        releaseSubAgentSlotLocked(parentId, getMaxConcurrency().coerceAtLeast(1))
+    init {
+        // 监听各助手的子代理并发上限变化：用户调高并发数时，立刻唤醒正在排队的子代理
+        appScope.launch {
+            settingsStore.settingsFlow
+                .map { s -> s.assistants.associate { it.id to it.subAgentMaxConcurrency.coerceAtLeast(1) } }
+                .distinctUntilChanged()
+                .collect {
+                    subAgentConcurrencyPool.refreshAllWaitQueues { parentId ->
+                        resolveParentSubAgentMaxConcurrency(parentId)
                     }
                 }
-                throw e
-            }
-        }
-
-        onAcquired()
-        try {
-            return block()
-        } finally {
-            withContext(NonCancellable) {
-                val limit = runCatching { getMaxConcurrency().coerceAtLeast(1) }.getOrDefault(2)
-                subAgentConcurrencyMutex.withLock {
-                    releaseSubAgentSlotLocked(parentId, limit)
-                }
-            }
         }
     }
 
-    private fun releaseSubAgentSlotLocked(parentId: Uuid, limit: Int) {
-        val currentActive = (subAgentActiveCounts[parentId] ?: 1) - 1
-        val queue = subAgentWaitQueues[parentId]
-        var active = currentActive.coerceAtLeast(0)
-        while (queue != null && queue.isNotEmpty() && active < limit) {
-            val next = queue.removeFirst()
-            if (next.complete(Unit)) {
-                active++
-            }
-        }
-        if (active <= 0 && (queue == null || queue.isEmpty())) {
-            subAgentActiveCounts.remove(parentId)
-            subAgentWaitQueues.remove(parentId)
-        } else {
-            subAgentActiveCounts[parentId] = active
-        }
+    private suspend fun resolveParentSubAgentMaxConcurrency(parentId: Uuid): Int {
+        val latestSettings = settingsStore.awaitLoaded()
+        val parentConv = getOrLoadConversation(parentId)
+        val parentAssistant = parentConv?.let { latestSettings.getStoredAssistantOf(it) }
+            ?: latestSettings.getCurrentAssistant()
+        return parentAssistant.subAgentMaxConcurrency.coerceAtLeast(1)
     }
 
     fun cleanup() = runCatching { sessionManager.cleanup() }
@@ -656,10 +868,24 @@ class ChatService(
      * 绝不触发 `getConversationFlow` 在找不到 ID 时自动向数据库插入默认助手空白会话的副作用。
      */
     suspend fun getOrLoadConversation(conversationId: Uuid): Conversation? {
-        sessionManager.get(conversationId)?.state?.value
-            ?.takeIf { it.messageNodes.isNotEmpty() || it.config != null || it.title.isNotBlank() }
+        sessionManager.get(conversationId)
+            ?.takeIf { it.isInitialized }
+            ?.state?.value
             ?.let { return it }
         return loadConversation(conversationId)
+    }
+
+    /**
+     * 静默把已存在的会话（如侧边栏树状子代理、顶栏胶囊或后台被唤醒的主对话）从数据库加载到内存 session，
+     * 绝不切换当前全局选中的助手。
+     */
+    suspend fun ensureConversationLoaded(conversationId: Uuid) {
+        val existingSession = sessionManager.get(conversationId)
+        if (existingSession != null && existingSession.isInitialized) {
+            return
+        }
+        val loaded = loadConversation(conversationId) ?: return
+        sessionManager.getOrCreate(conversationId).initialize { loaded }
     }
 
     // ---- 发送消息 ----
@@ -775,6 +1001,9 @@ class ChatService(
             keepAliveInBackground = answer,
         ) {
             try {
+                // 必须先从数据库完成会话初始化，彻底隔离全局「当前助手」状态：
+                // 防止空闲回收后后台唤醒（如子代理跑完回调主代理）拿到占位空壳，把原会话 assistantId 与历史覆写洗白。
+                ensureInitialized(session)
                 finishInterruptedPendingTools(conversationId)
 
                 val currentConversation = session.state.value
@@ -886,6 +1115,7 @@ class ChatService(
         ) {
             try {
                 previousJob?.join()
+                ensureInitialized(session)
                 val conversation = session.state.value
 
                 if (message.role == MessageRole.USER) {
@@ -940,6 +1170,7 @@ class ChatService(
         ) {
             try {
                 previousJob?.join()
+                ensureInitialized(session)
                 val conversation = session.state.value
                 val node = conversation.getMessageNodeByMessageId(message.id) ?: return@launchGenerationJob
                 val nodeIndex = conversation.messageNodes.indexOf(node)
@@ -1008,6 +1239,7 @@ class ChatService(
         ) {
             try {
                 previousJob?.join()
+                ensureInitialized(session)
                 val conversation = session.state.value
                 val node = conversation.getMessageNodeByMessageId(messageId) ?: return@launchGenerationJob
                 val nodeIndex = conversation.messageNodes.indexOf(node)
@@ -1237,8 +1469,10 @@ class ChatService(
         conversationId: Uuid,
         messageRange: ClosedRange<Int>? = null
     ) {
+        val session = sessionManager.getOrCreate(conversationId)
+        ensureInitialized(session)
         val settings = settingsStore.awaitLoaded()
-        val initialConversation = getConversationFlow(conversationId).value
+        val initialConversation = session.state.value
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(initialConversation)
         val model = settings.getChatModelOf(initialConversation)
@@ -1427,9 +1661,9 @@ class ChatService(
                 }.collect { chunk ->
                     when (chunk) {
                         is GenerationChunk.Messages -> {
-                            val updatedConversation = getConversationFlow(conversationId).value
-                                .updateCurrentMessages(chunk.messages)
-                            updateConversation(conversationId, updatedConversation)
+                            updateConversationState(conversationId) { current ->
+                                current.updateCurrentMessages(chunk.messages)
+                            }
                             sessionManager.getOrCreate(conversationId).replyMessageId.value =
                                 chunk.messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
 
@@ -1450,20 +1684,19 @@ class ChatService(
             }
 
             if (isSubConversation && parentId != null) {
-                withSubAgentConcurrencySlot(
+                subAgentConcurrencyPool.withSlot(
                     parentId = parentId,
                     childId = conversationId,
-                    getMaxConcurrency = {
-                        val latestSettings = settingsStore.awaitLoaded()
-                        val parentConv = getOrLoadConversation(parentId)
-                        val parentAssistant = parentConv?.let { latestSettings.getStoredAssistantOf(it) }
-                            ?: latestSettings.getCurrentAssistant()
-                        parentAssistant.subAgentMaxConcurrency.coerceAtLeast(1)
-                    },
+                    getMaxConcurrency = { resolveParentSubAgentMaxConcurrency(parentId) },
                     onWaitingQueue = { queuePos ->
                         session.processingStatus.value = "排队等待并发执行 (#$queuePos)..."
                     },
                     onAcquired = {
+                        if (session.processingStatus.value?.startsWith("排队等待") == true) {
+                            session.processingStatus.value = null
+                        }
+                    },
+                    onCancelled = {
                         if (session.processingStatus.value?.startsWith("排队等待") == true) {
                             session.processingStatus.value = null
                         }
@@ -1513,12 +1746,15 @@ class ChatService(
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
             val finalConversation = getConversationFlow(conversationId).value
+            val isSubConv = finalConversation.config?.parentConversationId != null
 
             sessionManager.launchWithSession(conversationId) {
                 generateTitle(conversationId, finalConversation)
             }
-            sessionManager.launchWithSession(conversationId) {
-                generateSuggestion(conversationId, finalConversation)
+            if (!isSubConv) {
+                sessionManager.launchWithSession(conversationId) {
+                    generateSuggestion(conversationId, finalConversation)
+                }
             }
             if (assistant.enableMemory && assistant.enableAutoMemoryConsolidation) memoryConsolidationScheduler.onTurnFinished(finalConversation)
         }
@@ -1556,7 +1792,9 @@ class ChatService(
     }
 
     private suspend fun finishInterruptedPendingTools(conversationId: Uuid) {
-        val currentConversation = getConversationFlow(conversationId).value
+        val session = sessionManager.getOrCreate(conversationId)
+        ensureInitialized(session)
+        val currentConversation = session.state.value
         val lastNode = currentConversation.messageNodes.lastOrNull() ?: return
         val lastMessage = lastNode.currentMessage
         val updatedMessage = lastMessage.finishPendingTools(::cancelToolByUser)
@@ -1656,14 +1894,13 @@ class ChatService(
             }
 
             val finalTitle = pluginBridge.taskAfterText("title", rawTitle, extra, titleCtx).trim()
-            if (finalTitle.isNotEmpty()) {
-                // 生成完，conversation可能不是最新了，因此需要重新获取
-                conversationRepo.getConversationById(conversation.id)?.let {
-                    saveConversation(
-                        conversationId,
-                        it.copy(title = finalTitle)
-                    )
-                }
+            if (finalTitle.isNotEmpty() && conversationRepo.existsConversationById(conversationId)) {
+                // 仅按单列局部更新标题，绝不用数据库旧快照整行覆盖正在流式输出或刚注册子代理的活跃会话
+                updateConversationMetadata(
+                    conversationId = conversationId,
+                    update = { it.copy(title = finalTitle) },
+                    persist = { conversationRepo.updateConversationTitle(conversationId, it.title) },
+                )
             }
         }.onFailure {
             it.printStackTrace()
@@ -1743,19 +1980,16 @@ class ChatService(
             }
 
             val finalText = pluginBridge.taskAfterText("suggestion", rawText, extra, sugCtx)
-            val suggestions = finalText.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+            val suggestions = finalText.split("\n").map { it.trim() }.filter { it.isNotBlank() }.take(10)
 
-            val latestConversation = conversationRepo.getConversationById(conversationId)
-                ?: sessionManager.get(conversationId)?.state?.value
-                ?: conversation
-            saveConversation(
-                conversationId,
-                latestConversation.copy(
-                    chatSuggestions = suggestions.take(
-                        10
-                    )
+            if (conversationRepo.existsConversationById(conversationId)) {
+                // 仅按单列局部更新建议，绝不用数据库旧快照整行覆盖正在流式输出或刚注册子代理的活跃会话
+                updateConversationMetadata(
+                    conversationId = conversationId,
+                    update = { it.copy(chatSuggestions = suggestions) },
+                    persist = { conversationRepo.updateConversationSuggestions(conversationId, it.chatSuggestions) },
                 )
-            )
+            }
         }.onFailure {
             it.printStackTrace()
         }
@@ -1968,8 +2202,13 @@ class ChatService(
     }
 
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) {
-        val current = getConversationFlow(conversationId).value
-        updateConversation(conversationId, update(current))
+        val session = sessionManager.getOrCreate(conversationId)
+        var previous: Conversation? = null
+        val updated = session.updateConversation { current ->
+            previous = current
+            update(current)
+        }
+        previous?.let { checkFilesDelete(updated, it) }
     }
 
     private suspend fun updateConversationMetadata(
@@ -2098,49 +2337,86 @@ class ChatService(
         dirtyFromNodeIndex: Int,
     ) {
         runCatching {
-            val current = getConversationFlow(conversationId).value
-            if (current.messageNodes.isEmpty()) return
-            val settings = settingsStore.awaitLoaded()
-            val prepared = sanitizeBase64Images(
-                current.bindConfig(settings).fillModelSnapshots(settings).copy(updateAt = java.time.Instant.now())
-            )
-            if (prepared !== current) {
-                updateConversation(conversationId, prepared)
+            val session = sessionManager.getOrCreate(conversationId)
+            session.saveMutex.withLock {
+                val current = session.state.value
+                if (current.messageNodes.isEmpty()) return@withLock
+                val settings = settingsStore.awaitLoaded()
+                val prepared = sanitizeBase64Images(
+                    current.bindConfig(settings).fillModelSnapshots(settings).copy(updateAt = java.time.Instant.now())
+                )
+                val mergedPrepared = session.updateConversation { live ->
+                    val mergedConfig = mergeSubAgentRegistrationConfig(prepared.config, live.config)
+                    if (prepared !== current || mergedConfig != live.config) {
+                        live.copy(
+                            messageNodes = prepared.messageNodes,
+                            updateAt = prepared.updateAt,
+                            config = mergedConfig,
+                        )
+                    } else {
+                        live
+                    }
+                }
+                conversationRepo.checkpointConversation(mergedPrepared, dirtyFromNodeIndex)
             }
-            conversationRepo.checkpointConversation(prepared, dirtyFromNodeIndex)
         }.onFailure {
             Log.w(TAG, "checkpointConversationStep failed for $conversationId", it)
         }
     }
 
     suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) {
-        val exists = conversationRepo.existsConversationById(conversation.id)
-        if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
-            return // 新会话且为空时不保存
-        }
+        val session = sessionManager.getOrCreate(conversationId)
+        session.saveMutex.withLock {
+            val exists = conversationRepo.existsConversationById(conversation.id)
+            if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
+                return@withLock // 新会话且为空时不保存
+            }
 
-        // 会话落库即视为开始，此时把助手的配置固定到会话上；同时兜底将未落盘的 Base64 图片转存为本地文件，杜绝中途中断保存崩溃
-        val settings = settingsStore.awaitLoaded()
-        val saveCtx = PluginCtx(
-            task = "other",
-            assistantId = conversation.assistantId,
-            conversationId = conversationId,
-            isSubAgent = conversation.config?.parentConversationId != null,
-            parentConversationId = conversation.config?.parentConversationId,
-            workspaceId = conversation.config?.workspaceId,
-        )
-        val updatedConversation = sanitizeBase64Images(
-            pluginBridge.conversationBeforeSave(
-                conversation.bindConfig(settings).fillModelSnapshots(settings),
-                saveCtx,
+            // 终极防线：绝不允许未初始化的空白占位壳（newConversation = true，带着 UI 当前助手的 assistantId）
+            // 覆盖数据库里已存在的真实会话，避免归属助手被篡改与历史消息被清空。
+            val safeInput = if (exists && conversation.newConversation) {
+                val persisted = loadConversation(conversation.id)
+                if (persisted != null) {
+                    Log.w(
+                        TAG,
+                        "saveConversation: intercepted uninitialized placeholder for existing conversation ${conversation.id}; preserving persisted assistantId=${persisted.assistantId}",
+                    )
+                }
+                preservePersistedConversationIfPlaceholder(conversation, persisted)
+            } else {
+                conversation.copy(newConversation = false)
+            }
+
+            // 会话落库即视为开始，此时把助手的配置固定到会话上；同时兜底将未落盘的 Base64 图片转存为本地文件，杜绝中途中断保存崩溃
+            val settings = settingsStore.awaitLoaded()
+            val liveConfig = session.takeIf { it.isInitialized }?.state?.value?.config
+            val protectedInput = safeInput.copy(
+                config = mergeSubAgentRegistrationConfig(safeInput.config, liveConfig),
             )
-        )
-        updateConversation(conversationId, updatedConversation)
-
-        if (!exists) {
-            conversationRepo.insertConversation(updatedConversation)
-        } else {
-            conversationRepo.updateConversation(updatedConversation)
+            val saveCtx = PluginCtx(
+                task = "other",
+                assistantId = protectedInput.assistantId,
+                conversationId = conversationId,
+                isSubAgent = protectedInput.config?.parentConversationId != null,
+                parentConversationId = protectedInput.config?.parentConversationId,
+                workspaceId = protectedInput.config?.workspaceId,
+            )
+            val updatedConversation = sanitizeBase64Images(
+                pluginBridge.conversationBeforeSave(
+                    protectedInput.bindConfig(settings).fillModelSnapshots(settings),
+                    saveCtx,
+                )
+            )
+            // 再次保护性合并 plugin 回调挂起期间可能新注册的子代理映射
+            val finalToPersist = updatedConversation.copy(
+                newConversation = false,
+                config = mergeSubAgentRegistrationConfig(
+                    updatedConversation.config,
+                    session.takeIf { it.isInitialized }?.state?.value?.config,
+                ),
+            )
+            updateConversation(conversationId, finalToPersist)
+            conversationRepo.upsertConversation(finalToPersist)
         }
 
         // 删除消息或切换分支也可能解除工具审批阻塞，保存成功后重新检查队列。
@@ -2603,13 +2879,17 @@ class ChatService(
         }
 
         val targetId = targetConversationId ?: preallocatedNewTargetId ?: Uuid.random()
+        val isCreatingNew = targetConversationId == null
         // 若是新建子代理，在进入任何挂起 I/O 前确保已在内存中同步分配 sub_N 编号，严格保证并发调用顺序
-        val preassignedLogicalId = if (targetConversationId == null) {
+        val preassignedLogicalId = if (isCreatingNew) {
             reserveChildConversationIdImmediate(parentConversationId, targetId)
         } else null
 
+        var childPersistedOrExisting = !isCreatingNew
+        try {
         val settings = settingsStore.awaitLoaded()
-        val parentConversation = getConversationFlow(parentConversationId).value.bindConfig(settings)
+        val parentConversation = (getOrLoadConversation(parentConversationId)
+            ?: getConversationFlow(parentConversationId).value).bindConfig(settings)
         val parentStoredAssistant = settings.getStoredAssistantOf(parentConversation)
         val parentEffectiveAssistant = settings.getAssistantOf(parentConversation)
 
@@ -2653,81 +2933,97 @@ class ChatService(
         val targetSession = sessionManager.getOrCreate(targetId)
         // 持有引用计数，防止 5 秒空闲定时器在排队或刚创建期间将子代理会话从内存卸载
         targetSession.acquire()
+        var releaseHandledByReply = false
 
         try {
-            // 将子对话 ID 持久化记录到主对话的 config.childConversationIds 与 subAgentIdMap 中，获取局部代号（如 "sub_1"）
-            val logicalId = registerChildConversation(parentConversationId, targetId, preassignedLogicalId)
+            // 将父子注册与子对话初始落库放在 NonCancellable 中原子完成，确保绝不会出现「已启动后台子代理但未落库 / 映射丢失」的幽灵态
+            val logicalId = withContext(NonCancellable) {
+                val resolvedLogicalId = registerChildConversation(parentConversationId, targetId, preassignedLogicalId)
 
-            // 初始化或创建子对话
-            targetSession.initialize {
-                loadConversation(targetId) ?: run {
-                    val subConfig = me.rerere.rikkahub.data.model.ConversationConfig(
-                        chatModelId = resolvedSubModel?.id ?: resolvedSubAssistant.chatModelId,
-                        reasoningLevel = resolvedSubAssistant.reasoningLevel,
-                        enableWebSearch = resolvedSubAssistant.enableWebSearch,
-                        builtInSearch = builtInSearch,
-                        mcpServers = resolvedSubAssistant.mcpServers,
-                        workspaceId = sharedWorkspaceId,
-                        enabledSkills = subEnabledSkills,
-                        disabledWorkspaceTools = resolvedSubAssistant.disabledWorkspaceTools,
-                        enableSecretKeyAlias = resolvedSubAssistant.enableSecretKeyAlias || parentEffectiveAssistant.enableSecretKeyAlias,
-                        enableAskKeyTool = false,
-                        childConversationIds = emptySet(),
-                        parentConversationId = parentConversationId,
-                        autoApproveTools = false,
-                        subAgentMaxStepsOverride = maxStepsOverride,
-                    )
-                    val fallbackTitle = message.lineSequence().firstOrNull()?.trim()?.take(16)?.ifBlank { null }
-                        ?: "子代理-$logicalId"
-                    Conversation(
-                        id = targetId,
-                        assistantId = resolvedSubAssistant.id,
-                        title = title?.trim()?.ifBlank { null } ?: fallbackTitle,
-                        messageNodes = emptyList(),
-                        customSystemPrompt = if (resolvedSubAssistant.id == parentConversation.assistantId) {
-                            parentConversation.customSystemPrompt
-                        } else {
-                            null
-                        },
-                        modeInjectionIds = resolvedSubAssistant.modeInjectionIds,
-                        lorebookIds = resolvedSubAssistant.lorebookIds,
-                        config = subConfig,
-                        workspaceCwd = sharedWorkspaceCwd,
-                        folderId = if (resolvedSubAssistant.id == parentConversation.assistantId) {
-                            parentConversation.folderId
-                        } else {
-                            null
-                        },
-                    )
+                // 初始化或创建子对话
+                targetSession.initialize {
+                    loadConversation(targetId) ?: run {
+                        val subConfig = me.rerere.rikkahub.data.model.ConversationConfig(
+                            chatModelId = resolvedSubModel?.id ?: resolvedSubAssistant.chatModelId,
+                            reasoningLevel = resolvedSubAssistant.reasoningLevel,
+                            enableWebSearch = resolvedSubAssistant.enableWebSearch,
+                            builtInSearch = builtInSearch,
+                            mcpServers = resolvedSubAssistant.mcpServers,
+                            workspaceId = sharedWorkspaceId,
+                            enabledSkills = subEnabledSkills,
+                            disabledWorkspaceTools = resolvedSubAssistant.disabledWorkspaceTools,
+                            enableSecretKeyAlias = resolvedSubAssistant.enableSecretKeyAlias || parentEffectiveAssistant.enableSecretKeyAlias,
+                            enableAskKeyTool = false,
+                            childConversationIds = emptySet(),
+                            parentConversationId = parentConversationId,
+                            autoApproveTools = false,
+                            subAgentMaxStepsOverride = maxStepsOverride,
+                        )
+                        val fallbackTitle = message.lineSequence().firstOrNull()?.trim()?.take(16)?.ifBlank { null }
+                            ?: "子代理-$resolvedLogicalId"
+                        Conversation(
+                            id = targetId,
+                            assistantId = resolvedSubAssistant.id,
+                            title = title?.trim()?.ifBlank { null } ?: fallbackTitle,
+                            messageNodes = emptyList(),
+                            customSystemPrompt = if (resolvedSubAssistant.id == parentConversation.assistantId) {
+                                parentConversation.customSystemPrompt
+                            } else {
+                                null
+                            },
+                            modeInjectionIds = resolvedSubAssistant.modeInjectionIds,
+                            lorebookIds = resolvedSubAssistant.lorebookIds,
+                            config = subConfig,
+                            workspaceCwd = sharedWorkspaceCwd,
+                            folderId = if (resolvedSubAssistant.id == parentConversation.assistantId) {
+                                parentConversation.folderId
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
-            }
 
-            // 确保子对话配置了最新工具/步数限制状态，并立即落库防止成为未持久化空壳
-            val existingChild = targetSession.state.value
-            val updatedChildTitle = title?.trim()?.takeIf { it.isNotEmpty() }
-                ?: existingChild.title.takeIf { it.isNotBlank() && !it.startsWith("Sub-", ignoreCase = true) }
-                ?: "子代理-$logicalId"
-            val updatedChildConfig = (existingChild.config ?: parentConversation.config)?.copy(
-                parentConversationId = existingChild.config?.parentConversationId ?: parentConversationId,
-                workspaceId = existingChild.config?.workspaceId ?: sharedWorkspaceId,
-                disabledWorkspaceTools = resolvedSubAssistant.disabledWorkspaceTools,
-                enableSecretKeyAlias = resolvedSubAssistant.enableSecretKeyAlias || parentEffectiveAssistant.enableSecretKeyAlias,
-                mcpServers = resolvedSubAssistant.mcpServers,
-                enabledSkills = subEnabledSkills,
-                enableWebSearch = resolvedSubAssistant.enableWebSearch,
-                autoApproveTools = false,
-                subAgentMaxStepsOverride = maxStepsOverride,
-            )
-            val updatedChild = existingChild.copy(
-                assistantId = if (targetConversationId == null) resolvedSubAssistant.id else existingChild.assistantId,
-                title = updatedChildTitle,
-                config = updatedChildConfig,
-            )
-            if (
-                !conversationRepo.existsConversationById(targetId) ||
-                updatedChild != existingChild
-            ) {
-                saveConversation(targetId, updatedChild)
+                // 确保子对话配置了最新工具/步数限制状态，并立即落库防止成为未持久化空壳
+                val existingChild = targetSession.state.value
+                val updatedChildTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: existingChild.title.takeIf { it.isNotBlank() && !it.startsWith("Sub-", ignoreCase = true) }
+                    ?: "子代理-$resolvedLogicalId"
+                val baseChildConfig = existingChild.config ?: me.rerere.rikkahub.data.model.ConversationConfig(
+                    chatModelId = resolvedSubModel?.id ?: resolvedSubAssistant.chatModelId,
+                    reasoningLevel = resolvedSubAssistant.reasoningLevel,
+                    builtInSearch = builtInSearch,
+                    enableAskKeyTool = false,
+                )
+                val updatedChildConfig = baseChildConfig.copy(
+                    parentConversationId = existingChild.config?.parentConversationId ?: parentConversationId,
+                    workspaceId = existingChild.config?.workspaceId ?: sharedWorkspaceId,
+                    childConversationIds = emptySet(),
+                    deletedChildConversationIds = emptySet(),
+                    subAgentIdMap = emptyMap(),
+                    disabledWorkspaceTools = resolvedSubAssistant.disabledWorkspaceTools,
+                    enableSecretKeyAlias = resolvedSubAssistant.enableSecretKeyAlias || parentEffectiveAssistant.enableSecretKeyAlias,
+                    mcpServers = resolvedSubAssistant.mcpServers,
+                    enabledSkills = subEnabledSkills,
+                    enableWebSearch = resolvedSubAssistant.enableWebSearch,
+                    autoApproveTools = false,
+                    subAgentMaxStepsOverride = maxStepsOverride,
+                )
+                val updatedChild = existingChild.copy(
+                    assistantId = if (targetConversationId == null) resolvedSubAssistant.id else existingChild.assistantId,
+                    title = updatedChildTitle,
+                    config = updatedChildConfig,
+                )
+                if (
+                    !conversationRepo.existsConversationById(targetId) ||
+                    updatedChild != existingChild
+                ) {
+                    saveConversation(targetId, updatedChild)
+                } else if (!targetSession.isInitialized) {
+                    targetSession.initialize { updatedChild.copy(newConversation = false) }
+                }
+                childPersistedOrExisting = true
+                resolvedLogicalId
             }
 
             val childAssistant = settings.getAssistantOf(targetSession.state.value)
@@ -2744,15 +3040,15 @@ class ChatService(
                 stopGeneration(targetId, suppressedByParentAgent = true)
             }
 
-            val slotAcquiredDeferred = CompletableDeferred<Unit>()
-            subAgentSlotAcquiredDeferreds[targetId] = slotAcquiredDeferred
+            val slotAcquiredDeferred = subAgentConcurrencyPool.registerSlotAcquiredSignal(targetId)
             val replyDeferred = CompletableDeferred<String?>()
             replyDeferred.invokeOnCompletion {
-                subAgentSlotAcquiredDeferreds.remove(targetId)
+                subAgentConcurrencyPool.unregisterSlotAcquiredSignal(targetId, slotAcquiredDeferred)
                 slotAcquiredDeferred.complete(Unit)
                 targetSession.release()
                 Unit
             }
+            releaseHandledByReply = true
 
             synchronized(targetSession) {
                 targetSession.messageQueue.resume()
@@ -2902,7 +3198,15 @@ class ChatService(
                 modelName = childModelName,
             )
         } catch (t: Throwable) {
-            targetSession.release()
+            if (!releaseHandledByReply) {
+                targetSession.release()
+            }
+            throw t
+        }
+        } catch (t: Throwable) {
+            if (!childPersistedOrExisting && isCreatingNew) {
+                rollbackReservedChildConversationId(parentConversationId, targetId)
+            }
             throw t
         }
     }
@@ -3160,12 +3464,18 @@ class ChatService(
 
     /**
      * 读取指定对话的实时状态、工具调用进度与消息内容；若正在运行且 [waitMs] > 0，可等待其完成或达到超时上限。
+     * - 未传 [offset] 时默认返回末尾最近 [limit] 条（默认 5 条，保持时间正序）；显式传入 [offset] 时从该位置正向分页。
+     * - 支持按 [roles] 过滤角色、按 [include] 精确控制字段以及按 [toolCallIds] 点查指定工具调用的完整入参/输出。
      */
     suspend fun readSubConversation(
         targetConversationId: Uuid,
-        offset: Int = 0,
-        limit: Int = 20,
+        offset: Int? = null,
+        limit: Int = 5,
         waitMs: Long = 0L,
+        roles: Set<MessageRole>? = null,
+        include: Set<String> = DEFAULT_SUB_CONVERSATION_READ_INCLUDE,
+        toolCallIds: Set<String>? = null,
+        maxChars: Int = 12_000,
     ): SubConversationReadResult {
         if (waitMs > 0L) {
             waitForSubConversations(listOf(targetConversationId), waitMs, waitAll = true)
@@ -3182,23 +3492,15 @@ class ChatService(
         val dialogue = conversation.currentMessages.filter {
             it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT
         }
-        val slice = dialogue.drop(offset.coerceAtLeast(0)).take(limit.coerceIn(1, 50))
-        val snapshots = slice.mapIndexed { idx, msg ->
-            SubConversationMessageSnapshot(
-                position = offset.coerceAtLeast(0) + idx,
-                role = msg.role.name,
-                text = msg.toText().take(12_000),
-                toolSteps = msg.getTools().map { tool ->
-                    SubConversationStepSummary(
-                        toolCallId = tool.toolCallId,
-                        toolName = tool.toolName,
-                        inputPreview = tool.input.replace("\n", " ").take(120),
-                        isExecuted = tool.isExecuted,
-                        isPendingApproval = tool.isPending,
-                    )
-                },
-            )
-        }
+        val sliced = sliceSubConversationMessages(
+            dialogue = dialogue,
+            offset = offset,
+            limit = limit,
+            roles = roles,
+            include = include,
+            toolCallIds = toolCallIds,
+            maxChars = maxChars,
+        )
 
         return SubConversationReadResult(
             conversationId = conversation.id,
@@ -3206,11 +3508,42 @@ class ChatService(
             status = status,
             processingStatus = procStatus,
             totalMessages = dialogue.size,
-            messages = snapshots,
+            messages = sliced.snapshots,
             pendingApprovalTools = extractPendingApprovalTools(conversation, settings),
             assistantId = childAssistant.id,
             assistantName = childAssistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) },
             modelName = childModel?.displayName,
+            toolDetails = sliced.toolDetails,
+            omittedEarlierMessages = sliced.omittedEarlierMessages,
+            hasMoreAfter = sliced.hasMoreAfter,
+        )
+    }
+
+    /**
+     * 为 `conversation_read_json` 兜底工具拉取子代理的完整对话区对象与实时状态快照。
+     */
+    suspend fun loadSubConversationJsonSnapshot(
+        targetConversationId: Uuid,
+        waitMs: Long = 0L,
+    ): SubConversationJsonSnapshot {
+        if (waitMs > 0L) {
+            waitForSubConversations(listOf(targetConversationId), waitMs, waitAll = true)
+        }
+
+        val conversation = getOrLoadConversation(targetConversationId)
+            ?: error("Conversation not found: $targetConversationId")
+        val settings = settingsStore.awaitLoaded()
+        val childAssistant = settings.getAssistantOf(conversation)
+        val childModel = settings.getChatModelOf(conversation)
+        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId)
+
+        return SubConversationJsonSnapshot(
+            conversation = conversation,
+            status = status,
+            processingStatus = procStatus,
+            assistantName = childAssistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) },
+            modelName = childModel?.displayName,
+            pendingApprovalTools = extractPendingApprovalTools(conversation, settings),
         )
     }
 
@@ -3222,34 +3555,59 @@ class ChatService(
     fun reserveChildConversationIdImmediate(parentId: Uuid, childId: Uuid): String? {
         if (parentId == childId) return null
         synchronized(subAgentNotificationLock) {
-            val parentSession = sessionManager.get(parentId) ?: return null
-            val parentConv = parentSession.state.value
+            val parentSession = sessionManager.get(parentId)?.takeIf { it.isInitialized } ?: return null
             val settings = settingsStore.settingsFlow.value
-            val boundParent = parentConv.bindConfig(settings)
-            val oldConfig = boundParent.config ?: return null
+            var assignedLogicalId: String? = null
+            parentSession.updateConversation { latest ->
+                val boundParent = latest.bindConfig(settings)
+                val oldConfig = boundParent.config ?: return@updateConversation latest
 
-            val existing = oldConfig.subAgentIdMap.entries
-                .firstOrNull { (k, v) -> v == childId && k.startsWith("sub_") }
-                ?.key
-            if (existing != null) return existing
+                val existing = oldConfig.subAgentIdMap.entries
+                    .firstOrNull { (k, v) -> v == childId && k.startsWith("sub_") }
+                    ?.key
+                if (existing != null) {
+                    assignedLogicalId = existing
+                    return@updateConversation latest
+                }
 
-            val maxIdxInMap = oldConfig.subAgentIdMap.keys
-                .mapNotNull { k -> k.removePrefix("sub_").toIntOrNull() }
-                .maxOrNull() ?: 0
-            val maxIdx = maxOf(maxIdxInMap, oldConfig.nextSubAgentIndex, oldConfig.childConversationIds.size)
-            var candidateIdx = maxIdx + 1
-            while ("sub_$candidateIdx" in oldConfig.subAgentIdMap) {
-                candidateIdx++
+                val maxIdxInMap = oldConfig.subAgentIdMap.keys
+                    .mapNotNull { k -> k.removePrefix("sub_").toIntOrNull() }
+                    .maxOrNull() ?: 0
+                val maxIdx = maxOf(maxIdxInMap, oldConfig.nextSubAgentIndex, oldConfig.childConversationIds.size)
+                var candidateIdx = maxIdx + 1
+                while ("sub_$candidateIdx" in oldConfig.subAgentIdMap) {
+                    candidateIdx++
+                }
+                val logicalId = "sub_$candidateIdx"
+                assignedLogicalId = logicalId
+                val newConfig = oldConfig.copy(
+                    childConversationIds = oldConfig.childConversationIds + childId,
+                    deletedChildConversationIds = oldConfig.deletedChildConversationIds - childId,
+                    subAgentIdMap = oldConfig.subAgentIdMap + (logicalId to childId),
+                    nextSubAgentIndex = maxOf(oldConfig.nextSubAgentIndex, candidateIdx),
+                )
+                boundParent.copy(config = newConfig)
             }
-            val logicalId = "sub_$candidateIdx"
-            val newConfig = oldConfig.copy(
-                childConversationIds = oldConfig.childConversationIds + childId,
-                deletedChildConversationIds = oldConfig.deletedChildConversationIds - childId,
-                subAgentIdMap = oldConfig.subAgentIdMap + (logicalId to childId),
-                nextSubAgentIndex = maxOf(oldConfig.nextSubAgentIndex, candidateIdx),
-            )
-            parentSession.updateConversation(boundParent.copy(config = newConfig))
-            return logicalId
+            return assignedLogicalId
+        }
+    }
+
+    /** 若新建子代理在真正落库前因校验失败或取消而中止，回滚内存中预订的 `sub_N` 映射，避免残留空壳幽灵 ID。 */
+    private fun rollbackReservedChildConversationId(parentId: Uuid, childId: Uuid) {
+        synchronized(subAgentNotificationLock) {
+            val parentSession = sessionManager.get(parentId) ?: return
+            parentSession.updateConversation { latest ->
+                val oldConfig = latest.config ?: return@updateConversation latest
+                if (childId !in oldConfig.childConversationIds && childId !in oldConfig.subAgentIdMap.values) {
+                    return@updateConversation latest
+                }
+                latest.copy(
+                    config = oldConfig.copy(
+                        childConversationIds = oldConfig.childConversationIds - childId,
+                        subAgentIdMap = oldConfig.subAgentIdMap.filterValues { it != childId },
+                    )
+                )
+            }
         }
     }
 
@@ -3260,7 +3618,11 @@ class ChatService(
     ): String {
         if (parentId == childId) return childId.toString()
         return subAgentRegistrationMutex.withLock {
-            val parentSession = sessionManager.get(parentId)
+            val rawParentSession = sessionManager.get(parentId)
+            if (rawParentSession != null && !rawParentSession.isInitialized) {
+                ensureConversationLoaded(parentId)
+            }
+            val parentSession = rawParentSession?.takeIf { it.isInitialized }
             val parentConv = parentSession?.state?.value ?: conversationRepo.getConversationById(parentId)
                 ?: return@withLock preassignedLogicalId ?: childId.toString()
             val settings = settingsStore.awaitLoaded()
@@ -3273,37 +3635,92 @@ class ChatService(
                 ?: preassignedLogicalId
 
             val logicalId = existingLogicalId ?: synchronized(subAgentNotificationLock) {
-                val maxIdxInMap = oldConfig.subAgentIdMap.keys
+                val latestCfg = parentSession?.state?.value?.bindConfig(settings)?.config ?: oldConfig
+                val maxIdxInMap = latestCfg.subAgentIdMap.keys
                     .mapNotNull { k -> k.removePrefix("sub_").toIntOrNull() }
                     .maxOrNull() ?: 0
-                val maxIdx = maxOf(maxIdxInMap, oldConfig.nextSubAgentIndex, oldConfig.childConversationIds.size)
+                val maxIdx = maxOf(maxIdxInMap, latestCfg.nextSubAgentIndex, latestCfg.childConversationIds.size)
                 var candidateIdx = maxIdx + 1
-                while ("sub_$candidateIdx" in oldConfig.subAgentIdMap) {
+                while ("sub_$candidateIdx" in latestCfg.subAgentIdMap) {
                     candidateIdx++
                 }
                 "sub_$candidateIdx"
             }
 
             val assignedIdx = logicalId.removePrefix("sub_").toIntOrNull() ?: 0
-            val newConfig = synchronized(subAgentNotificationLock) {
-                val latestConv = parentSession?.state?.value?.bindConfig(settings) ?: boundParent
-                val latestCfg = latestConv.config ?: oldConfig
-                latestCfg.copy(
-                    childConversationIds = latestCfg.childConversationIds + childId,
-                    deletedChildConversationIds = latestCfg.deletedChildConversationIds - childId,
-                    subAgentIdMap = latestCfg.subAgentIdMap + (logicalId to childId),
-                    nextSubAgentIndex = maxOf(latestCfg.nextSubAgentIndex, assignedIdx),
-                )
-            }
-            val updatedParent = (parentSession?.state?.value ?: boundParent).copy(config = newConfig)
-            if (parentSession != null) {
-                parentSession.updateConversation(updatedParent)
+            val updatedParent = synchronized(subAgentNotificationLock) {
+                if (parentSession != null) {
+                    parentSession.updateConversation { latest ->
+                        val bound = latest.bindConfig(settings)
+                        val latestCfg = bound.config ?: oldConfig
+                        val newCfg = latestCfg.copy(
+                            childConversationIds = latestCfg.childConversationIds + childId,
+                            deletedChildConversationIds = latestCfg.deletedChildConversationIds - childId,
+                            subAgentIdMap = latestCfg.subAgentIdMap + (logicalId to childId),
+                            nextSubAgentIndex = maxOf(latestCfg.nextSubAgentIndex, assignedIdx),
+                        )
+                        bound.copy(config = newCfg)
+                    }
+                } else {
+                    val newCfg = oldConfig.copy(
+                        childConversationIds = oldConfig.childConversationIds + childId,
+                        deletedChildConversationIds = oldConfig.deletedChildConversationIds - childId,
+                        subAgentIdMap = oldConfig.subAgentIdMap + (logicalId to childId),
+                        nextSubAgentIndex = maxOf(oldConfig.nextSubAgentIndex, assignedIdx),
+                    )
+                    boundParent.copy(config = newCfg)
+                }
             }
             if (conversationRepo.existsConversationById(parentId)) {
                 conversationRepo.updateConversationConfig(updatedParent)
+            } else if (updatedParent.title.isNotBlank() || updatedParent.messageNodes.isNotEmpty()) {
+                conversationRepo.upsertConversation(updatedParent)
             }
             logicalId
         }
+    }
+
+    /**
+     * 兜底发现并修复归属于 [parentId] 的所有子代理对话：
+     * 合并主对话 `config`、内存中活跃的 session 以及数据库中 `parentConversationId == parentId` 的记录，
+     * 剔除已删除项；若发现曾因异常走失而未写入 `parent.config.subAgentIdMap` 的子代理，自动补录映射并持久化。
+     */
+    suspend fun discoverAllChildConversationIds(parentId: Uuid): List<Uuid> {
+        val parentConv = getOrLoadConversation(parentId)
+        val deleted = parentConv?.config?.deletedChildConversationIds.orEmpty()
+        val discovered = LinkedHashSet<Uuid>()
+
+        parentConv?.allChildConversationIds?.forEach { cid ->
+            if (cid != parentId && cid !in deleted) discovered.add(cid)
+        }
+
+        // 1. 扫描内存中所有正在运行或仍驻留的子代理 session
+        sessionManager.snapshot().forEach { s ->
+            val conv = s.state.value
+            if (conv.id != parentId && conv.config?.parentConversationId == parentId && conv.id !in deleted) {
+                discovered.add(conv.id)
+            }
+        }
+
+        // 2. 反查数据库中 parentConversationId == parentId 的子代理行
+        runCatching {
+            conversationRepo.getSubConversationsOfParent(parentId).forEach { child ->
+                if (child.id != parentId && child.id !in deleted) {
+                    discovered.add(child.id)
+                }
+            }
+        }
+
+        // 3. 若有子代理缺失于主对话 config.subAgentIdMap / childConversationIds 中，自动补录回主对话配置
+        val currentKnown = parentConv?.config?.let { it.childConversationIds + it.subAgentIdMap.values }.orEmpty()
+        val missing = discovered.filter { it !in currentKnown }
+        if (missing.isNotEmpty()) {
+            missing.forEach { childId ->
+                runCatching { registerChildConversation(parentId, childId) }
+            }
+        }
+
+        return discovered.toList()
     }
 
     /**
@@ -3593,6 +4010,8 @@ class ChatService(
                 if (hasPendingApproval) return@launch
 
                 val notificationText = drainCompletedSubAgentNotificationText(parentId) ?: return@launch
+                // 唤醒前先静默把主对话真身回填到内存 session，不切换 UI 当前助手、也不被当前助手污染
+                ensureConversationLoaded(parentId)
                 sendMessage(
                     conversationId = parentId,
                     content = listOf(UIMessagePart.Text(notificationText)),
@@ -3625,7 +4044,11 @@ class ChatService(
 
         if (effectiveParentId != null && effectiveParentId != targetConversationId) {
             subAgentRegistrationMutex.withLock {
-                val parentSession = sessionManager.get(effectiveParentId)
+                val rawParentSession = sessionManager.get(effectiveParentId)
+                if (rawParentSession != null && !rawParentSession.isInitialized) {
+                    ensureConversationLoaded(effectiveParentId)
+                }
+                val parentSession = rawParentSession?.takeIf { it.isInitialized }
                 val parentConv = parentSession?.state?.value ?: conversationRepo.getConversationById(effectiveParentId)
                 if (parentConv != null) {
                     val settings = settingsStore.awaitLoaded()
@@ -3673,4 +4096,49 @@ class ChatService(
 
 const val SUB_AGENT_NOTIFICATION_HEADER = "[System Notification: Background Sub-Agent Completed]"
 const val SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER = "[System Notification: Background Sub-Agent Interrupted]"
+
+/**
+ * 单调合并父子代理注册字段（`childConversationIds` / `deletedChildConversationIds` / `subAgentIdMap` / `nextSubAgentIndex` / `parentConversationId`），
+ * 避免任意并发的旧快照 `saveConversation` 把刚注册的子代理映射抹掉，同时绝不复活已删除的子代理。
+ */
+internal fun preservePersistedConversationIfPlaceholder(
+    incoming: Conversation,
+    persisted: Conversation?,
+): Conversation {
+    if (!incoming.newConversation) return incoming
+    if (persisted == null) return incoming.copy(newConversation = false)
+    val existingNodeIds = persisted.messageNodes.mapTo(HashSet()) { it.id }
+    val appendedNodes = incoming.messageNodes.filter { it.id !in existingNodeIds }
+    return persisted.copy(
+        messageNodes = persisted.messageNodes + appendedNodes,
+        config = mergeSubAgentRegistrationConfig(persisted.config, incoming.config),
+        updateAt = incoming.updateAt,
+        newConversation = false,
+    )
+}
+
+internal fun mergeSubAgentRegistrationConfig(
+    incoming: me.rerere.rikkahub.data.model.ConversationConfig?,
+    live: me.rerere.rikkahub.data.model.ConversationConfig?,
+): me.rerere.rikkahub.data.model.ConversationConfig? {
+    if (incoming == null) return live
+    if (live == null) return incoming
+    val mergedDeleted = incoming.deletedChildConversationIds + live.deletedChildConversationIds
+    val mergedChildren = (incoming.childConversationIds + live.childConversationIds) - mergedDeleted
+    val mergedMap = LinkedHashMap<String, Uuid>().apply {
+        putAll(incoming.subAgentIdMap)
+        live.subAgentIdMap.forEach { (k, v) ->
+            if (v !in mergedDeleted) putIfAbsent(k, v)
+        }
+        entries.removeAll { (_, v) -> v in mergedDeleted }
+    }
+    val mergedNextIdx = maxOf(incoming.nextSubAgentIndex, live.nextSubAgentIndex)
+    return incoming.copy(
+        parentConversationId = incoming.parentConversationId ?: live.parentConversationId,
+        childConversationIds = mergedChildren,
+        deletedChildConversationIds = mergedDeleted,
+        subAgentIdMap = mergedMap,
+        nextSubAgentIndex = mergedNextIdx,
+    )
+}
 

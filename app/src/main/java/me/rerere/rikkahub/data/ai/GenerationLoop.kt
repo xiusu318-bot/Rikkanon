@@ -91,6 +91,33 @@ private const val MAX_PROVIDER_NETWORK_RETRIES = 4
 private const val INITIAL_PROVIDER_RETRY_DELAY_MS = 1_200L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 2_500L
 
+// 流式 UI 刷新自适应节流：中短消息不人为降帧，保持屏幕原生 60/120Hz 丝滑输出；
+// 仅在单条流式消息增长到超长规模时逐步降频，防止重排与内存峰值。
+private const val STREAM_UI_FAST_THRESHOLD_CHARS = 8_000
+private const val STREAM_UI_LARGE_THRESHOLD_CHARS = 24_000
+private const val STREAM_UI_MEDIUM_INTERVAL_NANOS = 16_000_000L // ~60fps
+private const val STREAM_UI_LARGE_INTERVAL_NANOS = 32_000_000L  // ~30fps
+
+internal fun streamingUiEmitIntervalNanos(streamingChars: Int): Long = when {
+    streamingChars < STREAM_UI_FAST_THRESHOLD_CHARS -> 0L
+    streamingChars < STREAM_UI_LARGE_THRESHOLD_CHARS -> STREAM_UI_MEDIUM_INTERVAL_NANOS
+    else -> STREAM_UI_LARGE_INTERVAL_NANOS
+}
+
+private fun estimateStreamingUiChars(messages: List<UIMessage>): Int {
+    val last = messages.lastOrNull() ?: return 0
+    var total = 0
+    for (part in last.parts) {
+        total += when (part) {
+            is UIMessagePart.Text -> part.text.length
+            is UIMessagePart.Reasoning -> part.reasoning.length
+            is UIMessagePart.Tool -> part.input.length
+            else -> 0
+        }
+    }
+    return total
+}
+
 private class StreamChunkHandlingException(cause: Throwable) : RuntimeException(cause)
 
 @Serializable
@@ -187,12 +214,13 @@ class GenerationLoop(
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
                 val curCtx = pluginCtx(stepIndex)
+                var lastUiEmitNanos = 0L
                 generateInternal(
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
-                    onUpdateMessages = {
-                        messages = it.transforms(
+                    onUpdateMessages = { updated, forceEmit ->
+                        messages = updated.transforms(
                             transformers = outputTransformers,
                             context = context,
                             model = model,
@@ -200,15 +228,20 @@ class GenerationLoop(
                             settings = settings,
                             pluginCtx = curCtx,
                         )
-                        val visual = messages.visualTransforms(
-                            transformers = outputTransformers,
-                            context = context,
-                            model = model,
-                            assistant = assistant,
-                            settings = settings,
-                            pluginCtx = curCtx,
-                        ).let { vm -> pluginBridge.responseVisual(vm, assistant, curCtx) }
-                        emit(GenerationChunk.Messages(visual))
+                        val uiEmitIntervalNanos = streamingUiEmitIntervalNanos(estimateStreamingUiChars(messages))
+                        val nowNanos = System.nanoTime()
+                        if (forceEmit || uiEmitIntervalNanos == 0L || nowNanos - lastUiEmitNanos >= uiEmitIntervalNanos) {
+                            lastUiEmitNanos = nowNanos
+                            val visual = messages.visualTransforms(
+                                transformers = outputTransformers,
+                                context = context,
+                                model = model,
+                                assistant = assistant,
+                                settings = settings,
+                                pluginCtx = curCtx,
+                            ).let { vm -> pluginBridge.responseVisual(vm, assistant, curCtx) }
+                            emit(GenerationChunk.Messages(visual))
+                        }
                     },
                     transformers = inputTransformers,
                     model = model,
@@ -489,8 +522,16 @@ class GenerationLoop(
                                         is ToolBeforeResult.Proceed -> try {
                                             val expandInput = useSecretAlias &&
                                                 me.rerere.rikkahub.data.secret.SecretKeySanitizer.shouldExpandToolInput(toolDef.name)
-                                            withContext(progressElement) {
-                                                toolDef.execute(before.args.replaceSecretKeyAliases(settings, expandInput))
+                                            val includeExecOnly = !me.rerere.rikkahub.data.secret.SecretKeySanitizer.isFileWriteTool(toolDef.name)
+                                            val rawArgsCtx = me.rerere.rikkahub.data.secret.WorkspaceSecretFileGuard.RawToolArgsElement.fromJson(before.args)
+                                            withContext(progressElement + rawArgsCtx) {
+                                                toolDef.execute(
+                                                    before.args.replaceSecretKeyAliases(
+                                                        settings = settings,
+                                                        enabled = expandInput,
+                                                        includeExecOnly = includeExecOnly,
+                                                    )
+                                                )
                                             }
                                         } finally {
                                             // 工具已结束（完成 / 出错 / 生成被停止）：仍在等待回答的提问以错误结束，插件不会一直挂着
@@ -638,7 +679,7 @@ class GenerationLoop(
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
-        onUpdateMessages: suspend (List<UIMessage>) -> Unit,
+        onUpdateMessages: suspend (messages: List<UIMessage>, forceEmit: Boolean) -> Unit,
         transformers: List<MessageTransformer>,
         model: Model,
         providerImpl: Provider<ProviderSetting>,
@@ -763,11 +804,19 @@ class GenerationLoop(
                                     processingStatus.value = null
                                 }
                                 val chunks = pluginStream?.process(chunk) ?: listOf(chunk)
+                                var isBoundaryChunk = false
                                 for (c in chunks) {
                                     attemptMessages = streamChunkHandler.handle(attemptMessages, c)
+                                    if (c is me.rerere.ai.ui.StreamChunk.Finish ||
+                                        c is me.rerere.ai.ui.StreamChunk.ReasoningEnd ||
+                                        c is me.rerere.ai.ui.StreamChunk.TextEnd ||
+                                        c is me.rerere.ai.ui.StreamChunk.ToolCallEnd
+                                    ) {
+                                        isBoundaryChunk = true
+                                    }
                                 }
                                 attemptMessages = applyToolDisplays(attemptMessages, tools)
-                                onUpdateMessages(attemptMessages)
+                                onUpdateMessages(attemptMessages, isBoundaryChunk)
                             } catch (error: CancellationException) {
                                 throw error
                             } catch (error: Throwable) {
@@ -775,13 +824,15 @@ class GenerationLoop(
                                 throw StreamChunkHandlingException(error)
                             }
                         }
-                        pluginStream?.end()?.takeIf { it.isNotEmpty() }?.let { tail ->
+                        val tail = pluginStream?.end().orEmpty()
+                        if (tail.isNotEmpty()) {
                             for (c in tail) {
                                 attemptMessages = streamChunkHandler.handle(attemptMessages, c)
                             }
                             attemptMessages = applyToolDisplays(attemptMessages, tools)
-                            onUpdateMessages(attemptMessages)
                         }
+                        // 流结束时强制刷新一次最终状态，确保节流窗口内最后一个 token 立即呈现
+                        onUpdateMessages(attemptMessages, true)
                         messages = attemptMessages
                         break
                     } catch (error: Throwable) {
@@ -812,7 +863,7 @@ class GenerationLoop(
                     )
                 }
                 messages = applyToolDisplays(messages.handleTextGenerationResult(result = result, model = model), tools)
-                onUpdateMessages(messages)
+                onUpdateMessages(messages, true)
             }
         } finally {
             processingStatus.value = null

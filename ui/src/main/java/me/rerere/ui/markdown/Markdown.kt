@@ -85,23 +85,78 @@ fun Markdown(
     }
 }
 
+private const val SYNC_INITIAL_PARSE_MAX_CHARS = 12_000
+private const val CACHE_SINGLE_MAX_CHARS = 160_000
+private const val CACHE_TOTAL_MAX_CHARS = 512_000
+
+private data class MarkdownCacheKey(
+    val content: String,
+    val softBreakAsLineBreak: Boolean,
+)
+
+private object MarkdownDocumentCache {
+    private val map = LinkedHashMap<MarkdownCacheKey, MarkdownDocument>(32, 0.75f, true)
+    private var totalChars = 0
+
+    @Synchronized
+    fun get(content: String, softBreakAsLineBreak: Boolean): MarkdownDocument? {
+        if (content.length > CACHE_SINGLE_MAX_CHARS) return null
+        return map[MarkdownCacheKey(content, softBreakAsLineBreak)]
+    }
+
+    @Synchronized
+    fun put(doc: MarkdownDocument, softBreakAsLineBreak: Boolean) {
+        val len = doc.source.length
+        if (len > CACHE_SINGLE_MAX_CHARS) return
+        val key = MarkdownCacheKey(doc.source, softBreakAsLineBreak)
+        map.remove(key)?.let { old -> totalChars -= old.source.length }
+        map[key] = doc
+        totalChars += len
+        val iter = map.entries.iterator()
+        while (totalChars > CACHE_TOTAL_MAX_CHARS && iter.hasNext()) {
+            val evicted = iter.next()
+            totalChars -= evicted.value.source.length
+            iter.remove()
+        }
+    }
+}
+
 /**
  * 解析 [content] 并在它变化时更新。
  *
- * 首次解析是同步的，保证第一帧就有内容；之后的更新在后台线程进行。
- * 更新比解析快时只解析最新的内容，中间的版本直接跳过。
+ * - 命中 LRU 缓存或中小文本（<= 12K 字符）首次同步解析，保证第一帧直接呈现富文本且切换选择态/上下滚动零重算；
+ * - 超长未缓存文本首次先返回轻量纯文本预览，随即在后台线程完成完整解析，避免卡死主线程；
+ * - 流式高频更新在后台线程合并（conflate）解析，自动跳过中间过时版本。
  */
 @Composable
 fun rememberMarkdownDocument(content: String, softBreakAsLineBreak: Boolean = true): MarkdownDocument {
     val state = remember(softBreakAsLineBreak) {
-        mutableStateOf(parseMarkdown(content, softBreakAsLineBreak))
+        val initial = MarkdownDocumentCache.get(content, softBreakAsLineBreak)
+            ?: if (content.length <= SYNC_INITIAL_PARSE_MAX_CHARS) {
+                parseMarkdown(content, softBreakAsLineBreak).also {
+                    MarkdownDocumentCache.put(it, softBreakAsLineBreak)
+                }
+            } else {
+                // 超长未缓存文本首帧不阻塞 UI 线程，source 置空触发下方后台立即完整解析
+                val previewSlice = if (content.length > 6_000) content.substring(0, 6_000) + "\n…" else content
+                MarkdownDocument(
+                    source = "",
+                    blocks = listOf(MarkdownBlock.Paragraph(listOf(MarkdownInline.Text(previewSlice)))),
+                )
+            }
+        mutableStateOf(initial)
     }
     val currentContent by rememberUpdatedState(content)
-    LaunchedEffect(state) {
+    LaunchedEffect(state, softBreakAsLineBreak) {
         snapshotFlow { currentContent }
             .conflate()
             .filter { it != state.value.source }
-            .mapNotNull { runCatching { parseMarkdown(it, softBreakAsLineBreak) }.getOrNull() }
+            .mapNotNull { latest ->
+                MarkdownDocumentCache.get(latest, softBreakAsLineBreak)
+                    ?: runCatching { parseMarkdown(latest, softBreakAsLineBreak) }.getOrNull()?.also { parsed ->
+                        MarkdownDocumentCache.put(parsed, softBreakAsLineBreak)
+                    }
+            }
             .flowOn(Dispatchers.Default)
             .collect { state.value = it }
     }

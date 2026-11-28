@@ -795,10 +795,24 @@ private fun PromptBlockRowItem(
                 } else {
                     ""
                 }
-                // 整段 JSON 按行压成一行预览：仅在 JSON 内容变化时重新计算（拖拽排序等重组时直接复用）
+                // 列表项仅展示单行摘要：只扫描前 160 个有效预览字符立即短路退出，杜绝把几十万字 JSON 全量拼接压成单行大字符串
                 val rawJsonPreview = remember(block.rawJson, block.jsonMode, isMarker) {
                     if (block.jsonMode && !isMarker) {
-                        block.rawJson.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+                        buildString(180) {
+                            for (line in block.rawJson.lineSequence()) {
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty()) continue
+                                if (isNotEmpty()) append(' ')
+                                val remain = 160 - length
+                                if (trimmed.length >= remain) {
+                                    append(trimmed, 0, remain)
+                                    append('…')
+                                    break
+                                } else {
+                                    append(trimmed)
+                                }
+                            }
+                        }
                     } else {
                         ""
                     }

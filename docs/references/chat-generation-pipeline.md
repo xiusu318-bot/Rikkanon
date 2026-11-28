@@ -10,7 +10,7 @@
 | `ConversationSession` | 单个会话的运行时状态容器（引用计数、生成 `Job`、待注入插话队列、中断收尾） |
 | `GenerationLoop` | 核心多步生成引擎（`Flow<GenerationChunk>`），驱动请求组装、流式解码与并发工具执行 |
 | `PromptInjectionTransformer` / `LorebookScanEngine` | 高级提示词预设轨道编排、JSON 块直通、`@D` 深度注入与世界书增量扫描 |
-| `SecretKeySanitizer` | 密钥代名词出入站安全阀门（外部工具明文展开、内部工具隔离、多编码与拆字节探测脱敏） |
+| `SecretKeySanitizer` / `WorkspaceSecretFileGuard` | 密钥代名词双模式（默认仅执行时替换 + 变动文件洗回与拉取文件提示 + 多形态解码归一化熔断脱敏） |
 | `PluginBridge` / `PluginInterceptor` | JS 插件工具桥接（含 `ctx.progress` / `ctx.askUser` 与暂停计时）及分层请求/响应 Hook |
 
 ---
@@ -41,7 +41,7 @@ ChatService.sendMessage()
             │
             ├─ 2. 调用 Provider（经 PluginInterceptor 原始 HTTP/SSE 中间件）
             │       ├── 流式分片 → onStream 插件流处理器 → StreamChunkHandler 合并进 UIMessage
-            │       ├── OutputTransformers.transforms() + response.visual Hook + visualTransforms()
+            │       ├── OutputTransformers.transforms() + 自适应帧率节流（<8K 原生无节流 / ≥8K 60fps / ≥24K 30fps，边界/结束立即刷新）→ response.visual Hook + visualTransforms()
             │       └── 单步输出完毕 → onGenerationFinish() + response.finish Hook
             │
             ├─ 3. 检查待执行工具调用（ToolCall）
@@ -54,9 +54,9 @@ ChatService.sendMessage()
                     ├── Step 启动边界发出 GenerationChunk.Messages(checkpoint = true) 增量写入尾部节点
                     ├── 同批工具 async 并发执行（通过 Channel.CONFLATED liveUpdates 安全转发 ctx.progress / ctx.askUser）
                     │       ├── tool.before 插件 Hook
-                    │       ├── SecretKeySanitizer 入站代名词展开（仅限外部/工作区工具，排除 conversation_* / memory_* / ask_*）
-                    │       ├── 执行工具（等待 ctx.askUser 期间通过 PluginCallPause 暂停插件调用超时计时）
-                    │       ├── SecretKeySanitizer 出站逐字段解包脱敏（含拆字节/编码探测抹除与零泄密格式诊断）
+                    │       ├── SecretKeySanitizer 入站代名词展开（排除内部工具；写文件工具仅展开 GLOBAL，EXEC_ONLY 仅替换命令入参并在变动文件洗回/拉取未传参文件时追加提示）
+                    │       ├── Tool.execute(args)
+                    │       ├── SecretKeySanitizer 出站逐字段解包脱敏（含双层解码/反转归一化、探测整块置空熔断与零泄密格式诊断）
                     │       ├── 超 32KB 输出截断并转存 filesDir/tool_outputs/{toolCallId}.txt（search_web 除外）
                     │       └── tool.after 插件 Hook
                     ├── 写回工具结果（内联在 ASSISTANT 消息 parts 中）并发出 checkpoint = true 单事务增量更新尾部节点
@@ -135,7 +135,8 @@ app/src/main/java/me/rerere/rikkahub/
 │   │       ├── MemoryTools.kt
 │   │       └── local/
 │   ├── secret/
-│   │   └── SecretKeySanitizer.kt         # 密钥代名词出入站阀门与防拆字节脱敏
+│   │   ├── SecretKeySanitizer.kt         # 密钥代名词出入站阀门与多形态解码归一化熔断脱敏
+│   │   └── WorkspaceSecretFileGuard.kt   # 仅执行时替换模式的变动文件洗回与拉取文件提示守卫
 │   ├── plugin/
 │   │   └── PluginBridge.kt               # 插件工具、Hook 与流处理器桥接
 │   └── repository/

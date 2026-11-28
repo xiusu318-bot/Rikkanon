@@ -16,9 +16,11 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkahub.data.datastore.SecretKeyEntry
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.secret.WorkspaceSecretFileGuard
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceCapabilities
@@ -62,6 +64,7 @@ suspend fun createWorkspaceTools(
     cwd: String? = null,
     disabledTools: Set<String> = emptySet(),
     terminalSessionManager: WorkspaceTerminalSessionManager? = runCatching { getKoin().get<WorkspaceTerminalSessionManager>() }.getOrNull(),
+    secretEntries: List<SecretKeyEntry> = emptyList(),
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
     val layout = workspaceRepository.layout(workspaceId) ?: return emptyList()
@@ -80,21 +83,25 @@ suspend fun createWorkspaceTools(
         }
         if (capabilities.fileWriteTools) {
             if (isEnabled("workspace_write_file")) {
-                add(createWriteFileTool(workspaceId, layout, ::needsApproval, workspaceRepository))
+                add(createWriteFileTool(workspaceId, layout, ::needsApproval, workspaceRepository, secretEntries))
             }
             if (isEnabled("workspace_edit_file")) {
-                add(createEditFileTool(workspaceId, layout, ::needsApproval, workspaceRepository))
+                add(createEditFileTool(workspaceId, layout, ::needsApproval, workspaceRepository, secretEntries))
             }
         }
         if (isEnabled("workspace_shell")) {
-            add(createShellTool(workspaceId, layout, ::needsApproval, workspaceRepository, shellCwd))
+            add(createShellTool(workspaceId, layout, ::needsApproval, workspaceRepository, shellCwd, secretEntries))
         }
         if (terminalSessionManager != null && capabilities.terminal && isEnabled("workspace_terminal")) {
             add(
                 createTerminalTool(
                     workspace = workspace,
+                    layout = layout,
+                    workspaceRepository = workspaceRepository,
+                    defaultCwd = shellCwd,
                     needsApproval = ::needsApproval,
                     terminalManager = terminalSessionManager,
+                    secretEntries = secretEntries,
                 )
             )
         }
@@ -153,6 +160,7 @@ private fun createWriteFileTool(
     layout: WorkspaceLayout,
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository,
+    secretEntries: List<SecretKeyEntry> = emptyList(),
 ) = Tool(
     name = "workspace_write_file",
     description = """
@@ -182,6 +190,7 @@ private fun createWriteFileTool(
         val text = params.string("text") ?: error("text is required")
         val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
         val entry = workspaceRepository.writeAbsoluteText(workspaceId, path, text, overwrite)
+        WorkspaceSecretFileGuard.onFileWritten(workspaceId, path, text, secretEntries)
         listOf(UIMessagePart.Text(entry.toJson().toString()))
     },
 )
@@ -191,6 +200,7 @@ private fun createEditFileTool(
     layout: WorkspaceLayout,
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository,
+    secretEntries: List<SecretKeyEntry> = emptyList(),
 ) = Tool(
     name = "workspace_edit_file",
     description = """
@@ -234,6 +244,7 @@ private fun createEditFileTool(
             error("${e.message} (path: $path)")
         }
         val entry = workspaceRepository.writeAbsoluteText(workspaceId, path, result.updated, overwrite = true)
+        WorkspaceSecretFileGuard.onFileWritten(workspaceId, path, result.updated, secretEntries)
         val diff = generateUnifiedDiff(original, result.updated, entry.path)
         listOf(
             UIMessagePart.Text(
@@ -257,6 +268,7 @@ private fun createShellTool(
     needsApproval: (String) -> Boolean,
     workspaceRepository: WorkspaceRepository,
     defaultCwd: String? = null,
+    secretEntries: List<SecretKeyEntry> = emptyList(),
 ) = Tool(
     name = "workspace_shell",
     description = buildString {
@@ -309,13 +321,34 @@ private fun createShellTool(
             ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
             ?.times(1_000L)
             ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
-        val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
+        val guarded = WorkspaceSecretFileGuard.guardExecution(
+            workspaceId = workspaceId,
+            workspaceRepository = workspaceRepository,
+            layout = layout,
+            cwdRelative = cwd,
+            expandedCommandText = command,
+            entries = secretEntries,
+        ) {
+            workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
+        }
+        val result = guarded.value
+        val stderrWithNotice = if (guarded.unexpandedFileNotice != null) {
+            if (result.stderr.isEmpty()) {
+                guarded.unexpandedFileNotice
+            } else if (result.stderr.endsWith("\n")) {
+                result.stderr + guarded.unexpandedFileNotice
+            } else {
+                result.stderr + "\n" + guarded.unexpandedFileNotice
+            }
+        } else {
+            result.stderr
+        }
         listOf(
             UIMessagePart.Text(
                 buildJsonObject {
                     put("exitCode", result.exitCode)
                     put("stdout", result.stdout)
-                    put("stderr", result.stderr)
+                    put("stderr", stderrWithNotice)
                     put("timedOut", result.timedOut)
                     if (result.truncated) {
                         put("truncated", true)
@@ -328,8 +361,12 @@ private fun createShellTool(
 
 private fun createTerminalTool(
     workspace: WorkspaceEntity,
+    layout: WorkspaceLayout,
+    workspaceRepository: WorkspaceRepository,
+    defaultCwd: String? = null,
     needsApproval: (String) -> Boolean,
     terminalManager: WorkspaceTerminalSessionManager,
+    secretEntries: List<SecretKeyEntry> = emptyList(),
 ) = Tool(
     name = "workspace_terminal",
     description = """
@@ -434,17 +471,38 @@ private fun createTerminalTool(
         val kill = params["kill"]?.jsonPrimitive?.booleanOrNull ?: false
         val killAll = params["kill_all"]?.jsonPrimitive?.booleanOrNull ?: false
 
-        val result = terminalManager.interact(
-            workspace = workspace,
-            tabId = tabId,
-            title = title,
-            input = input,
-            sendEnter = sendEnter,
-            waitMs = waitMs,
-            createNew = createNew,
-            kill = kill,
-            killAll = killAll,
-        )
+        val guarded = WorkspaceSecretFileGuard.guardExecution(
+            workspaceId = workspace.id,
+            workspaceRepository = workspaceRepository,
+            layout = layout,
+            cwdRelative = defaultCwd.orEmpty(),
+            expandedCommandText = input,
+            entries = secretEntries,
+        ) {
+            terminalManager.interact(
+                workspace = workspace,
+                tabId = tabId,
+                title = title,
+                input = input,
+                sendEnter = sendEnter,
+                waitMs = waitMs,
+                createNew = createNew,
+                kill = kill,
+                killAll = killAll,
+            )
+        }
+        val result = guarded.value
+        val incrementalWithNotice = if (guarded.unexpandedFileNotice != null) {
+            if (result.incrementalOutput.isEmpty()) {
+                guarded.unexpandedFileNotice
+            } else if (result.incrementalOutput.endsWith("\n")) {
+                result.incrementalOutput + guarded.unexpandedFileNotice
+            } else {
+                result.incrementalOutput + "\n" + guarded.unexpandedFileNotice
+            }
+        } else {
+            result.incrementalOutput
+        }
 
         listOf(
             UIMessagePart.Text(
@@ -459,7 +517,7 @@ private fun createTerminalTool(
                     result.foregroundCommand?.let { put("foregroundCommand", it) }
                     put("activeSessionsCount", result.activeSessionsCount)
                     put("timedOut", result.timedOut)
-                    put("incrementalOutput", result.incrementalOutput)
+                    put("incrementalOutput", incrementalWithNotice)
                     put("screenSnapshot", result.screenSnapshot)
                 }.toString()
             )

@@ -52,6 +52,7 @@ import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.utils.extractThinkingTitle
+import me.rerere.ui.markdown.rememberMarkdownDocument
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -80,6 +81,45 @@ private class ReasoningState(
     }
 }
 
+private const val PREVIEW_REASONING_TAIL_MAX_CHARS = 1_500
+private const val PREVIEW_REASONING_TAIL_MAX_LINES = 20
+
+/**
+ * 思考预览窗高度固定在 100.dp 且滚到底部，肉眼仅可见末尾数行：
+ * 仅截取末尾安全窗口做正则与 Markdown 排版，避免流式期间把数万字无限高全量渲染在 100.dp 小窗背后。
+ */
+private fun tailForReasoningPreview(text: String): String {
+    if (text.length <= PREVIEW_REASONING_TAIL_MAX_CHARS) {
+        var nlCount = 0
+        for (i in text.indices) {
+            if (text[i] == '\n' && ++nlCount > PREVIEW_REASONING_TAIL_MAX_LINES) break
+        }
+        if (nlCount <= PREVIEW_REASONING_TAIL_MAX_LINES) return text
+    }
+    var pos = text.length
+    var lines = 0
+    val minPos = (text.length - PREVIEW_REASONING_TAIL_MAX_CHARS).coerceAtLeast(0)
+    while (pos > minPos && lines < PREVIEW_REASONING_TAIL_MAX_LINES) {
+        val prevNl = text.lastIndexOf('\n', pos - 1)
+        if (prevNl < minPos) {
+            pos = minPos
+            break
+        }
+        pos = prevNl
+        lines++
+    }
+    // 对齐到最近的换行边界，避免切半行导致 Markdown 标记错位
+    if (pos > 0 && pos < text.length && text[pos] == '\n') {
+        pos += 1
+    } else if (pos > 0) {
+        val nextNl = text.indexOf('\n', pos)
+        if (nextNl in 1 until text.length - 1 && nextNl - pos < 160) {
+            pos = nextNl + 1
+        }
+    }
+    return text.substring(pos)
+}
+
 @Composable
 private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current
@@ -98,7 +138,8 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         if (loading) {
             if (!state.expandState.expanded && settings.displaySetting.showThinkingContent)
                 state.expandState = ReasoningCardState.Preview
-            scrollState.animateScrollTo(scrollState.maxValue)
+            // 直接贴底而非每个流式分片启动竞争协程平滑滚动动画，避免高频换行时动画积压卡顿
+            scrollState.scrollTo(scrollState.maxValue)
         } else {
             if (state.expandState.expanded) {
                 state.expandState = if (settings.displaySetting.autoCloseThinking)
@@ -113,8 +154,11 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         if (loading) {
             while (isActive) {
                 state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
-                delay(50)
+                // 界面耗时显示精度为 0.1s，100ms 刷新即可，且仅叶子标签读取 state.duration
+                delay(100)
             }
+        } else {
+            state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
         }
     }
 
@@ -144,6 +188,12 @@ private fun ReasoningContent(
         fontFamily = LocalTextStyle.current.fontFamily,
         color = if (customReasoningTextColor != Color.Unspecified) customReasoningTextColor else bodySmall.color,
     )
+    // 预览态滚到底部时确保布局变化后立即贴底
+    LaunchedEffect(isPreview, scrollState.maxValue) {
+        if (isPreview && loading) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -178,19 +228,24 @@ private fun ReasoningContent(
                 }
             }
     ) {
+        val rawForDisplay = remember(reasoning.reasoning, isPreview) {
+            if (isPreview) tailForReasoningPreview(reasoning.reasoning) else reasoning.reasoning
+        }
+        val displayReasoning = remember(rawForDisplay, assistant?.regexes, regexDepth) {
+            rawForDisplay.replaceRegexes(
+                assistant = assistant,
+                scope = AssistantAffectScope.ASSISTANT,
+                phase = AssistantRegexPhase.VISUAL,
+                depth = regexDepth,
+                // 思考过程仍在流式输出时不写入全局结果缓存
+                useCache = !loading,
+            )
+        }
+        // 将 MarkdownDocument 状态提升到 SelectionContainer 分支之外，避免 loading 结束瞬间整树重跑同步解析
+        val document = rememberMarkdownDocument(displayReasoning)
         val reasoningContent = @Composable {
-            val displayReasoning = remember(reasoning.reasoning, assistant?.regexes, regexDepth) {
-                reasoning.reasoning.replaceRegexes(
-                    assistant = assistant,
-                    scope = AssistantAffectScope.ASSISTANT,
-                    phase = AssistantRegexPhase.VISUAL,
-                    depth = regexDepth,
-                    // 思考过程仍在流式输出时不写入全局结果缓存
-                    useCache = !loading,
-                )
-            }
             MarkdownBlock(
-                content = displayReasoning,
+                document = document,
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -217,9 +272,10 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     collapsedAdaptiveWidth: Boolean = false,
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
-    val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
+    val thinkingTitle = remember(reasoning.reasoning, loading) {
+        if (loading) reasoning.reasoning.extractThinkingTitle() else null
+    }
     val showThinkingTitle = loading && thinkingTitle != null
-    val chatFontFamily = LocalTextStyle.current.fontFamily
     // 界面自定义 ui.style("reasoning") 的 color：标题与图标颜色；未设置时为原版
     val titleColor = me.rerere.rikkahub.ui.custom.uiComponentStyle("reasoning")?.color?.let {
         me.rerere.rikkahub.ui.custom.resolveUIColor(it, MaterialTheme.colorScheme, MaterialTheme.colorScheme.secondary)
@@ -249,16 +305,17 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                         ReasoningLabel(
                             showThinkingTitle = showThinkingTitle,
                             thinkingTitle = thinkingTitle,
-                            duration = state.duration,
+                            durationProvider = { state.duration },
                             loading = loading,
                             color = if (info.textColor != Color.Unspecified) info.textColor else titleColor,
                             modifier = info.modifier,
                         )
                     },
                     durationBlock = { info ->
-                        if (state.duration > 0.seconds) {
+                        val d = state.duration
+                        if (d > 0.seconds) {
                             ReasoningDuration(
-                                duration = state.duration,
+                                durationProvider = { state.duration },
                                 loading = loading,
                                 color = if (info.textColor != Color.Unspecified) info.textColor else titleColor,
                                 modifier = info.modifier,
@@ -269,7 +326,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                         ReasoningLabel(
                             showThinkingTitle = showThinkingTitle,
                             thinkingTitle = thinkingTitle,
-                            duration = state.duration,
+                            durationProvider = { state.duration },
                             loading = loading,
                             color = titleColor,
                         )
@@ -281,7 +338,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                 ReasoningLabel(
                     showThinkingTitle = showThinkingTitle,
                     thinkingTitle = thinkingTitle,
-                    duration = state.duration,
+                    durationProvider = { state.duration },
                     loading = loading,
                     color = titleColor,
                 )
@@ -289,8 +346,12 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
         },
         extra = if (headerSlotActive) null else {
             {
-                if (showThinkingTitle && state.duration > 0.seconds) {
-                    ReasoningDuration(duration = state.duration, loading = loading, color = titleColor)
+                if (showThinkingTitle) {
+                    ReasoningDurationIfPositive(
+                        durationProvider = { state.duration },
+                        loading = loading,
+                        color = titleColor,
+                    )
                 }
             }
         },
@@ -315,7 +376,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
 private fun ReasoningLabel(
     showThinkingTitle: Boolean,
     thinkingTitle: String?,
-    duration: kotlin.time.Duration,
+    durationProvider: () -> kotlin.time.Duration,
     loading: Boolean,
     color: Color,
     modifier: Modifier = Modifier,
@@ -326,6 +387,7 @@ private fun ReasoningLabel(
         if (modifier == Modifier) ReasoningTitle(title = thinkingTitle, color = color)
         else androidx.compose.foundation.layout.Box(modifier) { ReasoningTitle(title = thinkingTitle, color = color) }
     } else {
+        val duration = durationProvider()
         Text(
             text = stringResource(
                 R.string.deep_thinking_seconds,
@@ -339,12 +401,25 @@ private fun ReasoningLabel(
 }
 
 @Composable
+private fun ReasoningDurationIfPositive(
+    durationProvider: () -> kotlin.time.Duration,
+    loading: Boolean,
+    color: Color,
+) {
+    val d = durationProvider()
+    if (d > 0.seconds) {
+        ReasoningDuration(durationProvider = durationProvider, loading = loading, color = color)
+    }
+}
+
+@Composable
 private fun ReasoningDuration(
-    duration: kotlin.time.Duration,
+    durationProvider: () -> kotlin.time.Duration,
     loading: Boolean,
     color: Color,
     modifier: Modifier = Modifier,
 ) {
+    val duration = durationProvider()
     val chatFontFamily = LocalTextStyle.current.fontFamily
     Text(
         text = duration.toString(DurationUnit.SECONDS, 1),

@@ -90,7 +90,33 @@ import me.rerere.ui.webview.rememberWebViewState
 import kotlin.time.Clock
 
 private const val COLLAPSE_LINES = 10
+private const val LARGE_CODE_INITIAL_LINES = 400
+private const val LARGE_CODE_LINES_STEP = 600
+private const val MAX_HIGHLIGHT_CODE_CHARS = 4096
 private val PREVIEWABLE_LANGUAGES = setOf("html", "svg")
+
+private fun countCodeLines(code: String): Int {
+    if (code.isEmpty()) return 1
+    var count = 1
+    for (i in code.indices) {
+        if (code[i] == '\n') count++
+    }
+    return count
+}
+
+private fun takeFirstCodeLines(code: String, maxLines: Int): String {
+    if (maxLines <= 0 || code.isEmpty()) return ""
+    var seen = 0
+    for (i in code.indices) {
+        if (code[i] == '\n') {
+            seen++
+            if (seen >= maxLines) {
+                return code.substring(0, i)
+            }
+        }
+    }
+    return code
+}
 
 @Composable
 fun HighlightCodeBlock(
@@ -228,17 +254,28 @@ fun HighlightCodeBlock(
                 }
                 else -> {
                     val textStyle = LocalTextStyle.current.merge(style)
-                    val codeLines = remember(code) { code.lines() }
-                    val collapsedCode = remember(codeLines) { codeLines.take(COLLAPSE_LINES).joinToString("\n") }
-                    val displayCode = if (isExpanded) code else collapsedCode
-                    val displayLines = remember(displayCode) { displayCode.lines() }
+                    val totalLineCount = remember(code) { countCodeLines(code) }
+                    var maxVisibleLines by remember(totalLineCount > LARGE_CODE_INITIAL_LINES) {
+                        mutableStateOf(LARGE_CODE_INITIAL_LINES)
+                    }
+                    val targetLineLimit = when {
+                        !isExpanded -> COLLAPSE_LINES
+                        totalLineCount > maxVisibleLines -> maxVisibleLines
+                        else -> Int.MAX_VALUE
+                    }
+                    val displayCode = remember(code, targetLineLimit) {
+                        if (targetLineLimit == Int.MAX_VALUE) code else takeFirstCodeLines(code, targetLineLimit)
+                    }
+                    val displayLineCount = remember(displayCode) { countCodeLines(displayCode) }
 
                     // 如果显示行号且自动换行，需要逐行渲染以保持对齐
                     when {
                         showLineNumbers && autoWrap -> {
+                            val displayLines = remember(displayCode) { displayCode.lines() }
+                            val effectiveLang = if (displayCode.length <= MAX_HIGHLIGHT_CODE_CHARS) language else "plaintext"
                             CodeBlockWithLineNumbersWrapped(
                                 displayLines = displayLines,
-                                language = language,
+                                language = effectiveLang,
                                 textStyle = textStyle,
                                 colorPalette = colorPalette,
                             )
@@ -246,7 +283,7 @@ fun HighlightCodeBlock(
                         else -> {
                             CodeBlockDefault(
                                 displayCode = displayCode,
-                                displayLines = displayLines,
+                                displayLineCount = displayLineCount,
                                 language = language,
                                 textStyle = textStyle,
                                 colorPalette = colorPalette,
@@ -258,8 +295,53 @@ fun HighlightCodeBlock(
                     }
 
                     Spacer(Modifier.height(4.dp))
+                    // 超长代码块分段展开按钮（未开启自动折叠时也保护万行级代码不撑爆节点/纹理）
+                    if (isExpanded && totalLineCount > maxVisibleLines) {
+                        val remaining = totalLineCount - displayLineCount
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .onClick { maxVisibleLines += LARGE_CODE_LINES_STEP }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.ArrowDown01,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(textStyle.fontSize.toDp()),
+                                )
+                                Text(
+                                    text = "展开更多（剩余 $remaining 行）",
+                                    fontSize = textStyle.fontSize,
+                                    lineHeight = textStyle.lineHeight,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            if (remaining > LARGE_CODE_LINES_STEP) {
+                                Text(
+                                    text = "全部展开",
+                                    fontSize = textStyle.fontSize,
+                                    lineHeight = textStyle.lineHeight,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .onClick { maxVisibleLines = Int.MAX_VALUE }
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
                     // 代码折叠按钮
-                    if (settings.displaySetting.codeBlockAutoCollapse && codeLines.size > COLLAPSE_LINES) {
+                    if (settings.displaySetting.codeBlockAutoCollapse && totalLineCount > COLLAPSE_LINES) {
                         Box(
                             modifier = Modifier
                                 .onClick {
@@ -345,7 +427,7 @@ private fun CodeBlockWithLineNumbersWrapped(
 @Composable
 private fun CodeBlockDefault(
     displayCode: String,
-    displayLines: List<String>,
+    displayLineCount: Int,
     language: String,
     textStyle: TextStyle,
     colorPalette: HighlightTextColorPalette,
@@ -362,33 +444,35 @@ private fun CodeBlockDefault(
             }
         )
     ) {
-        // 行号列
+        // 行号列：合并为单个多行 Text，避免千行代码创建上千个独立 LayoutNode
         if (showLineNumbers) {
-            val lineNumberWidth = remember(displayLines.size) {
-                displayLines.size.toString().length
-            }
-            Column(
-                modifier = Modifier.padding(end = 8.dp)
-            ) {
-                displayLines.forEachIndexed { index, _ ->
-                    Text(
-                        text = (index + 1).toString().padStart(lineNumberWidth, ' '),
-                        fontSize = textStyle.fontSize,
-                        lineHeight = textStyle.lineHeight,
-                        fontFamily = JetbrainsMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                        softWrap = false,
-                    )
+            val lineNumbersText = remember(displayLineCount) {
+                val width = displayLineCount.toString().length
+                buildString((width + 1) * displayLineCount) {
+                    for (i in 1..displayLineCount) {
+                        if (i > 1) append('\n')
+                        val s = i.toString()
+                        repeat(width - s.length) { append(' ') }
+                        append(s)
+                    }
                 }
             }
+            Text(
+                text = lineNumbersText,
+                fontSize = textStyle.fontSize,
+                lineHeight = textStyle.lineHeight,
+                fontFamily = JetbrainsMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                softWrap = false,
+                modifier = Modifier.padding(end = 8.dp),
+            )
         }
 
-        // 代码列
+        // 代码列（移除 animateContentSize，避免流式生成每换一行触发 120Hz 全量弹簧重排）
         SelectionContainer {
             CodeHighlightText(
                 code = displayCode,
                 language = language,
-                modifier = Modifier.animateContentSize(),
                 fontSize = textStyle.fontSize,
                 lineHeight = textStyle.lineHeight,
                 colors = colorPalette,
@@ -592,7 +676,7 @@ private fun CodeBlockHeaderSlot(
         name = "code_block.header",
         data = if (slotActive) mapOf(
             "language" to language,
-            "lines" to code.lines().size,
+            "lines" to countCodeLines(code),
             "previewMode" to previewMode,
             "canPreview" to canInlinePreview,
         ) else emptyMap(),

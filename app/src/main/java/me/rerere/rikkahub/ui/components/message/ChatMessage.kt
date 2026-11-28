@@ -16,9 +16,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -138,6 +142,7 @@ import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.urlDecode
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
+import me.rerere.ui.markdown.rememberMarkdownDocument
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.rikkahub.ui.custom.colorOr
 import java.util.Locale
@@ -591,7 +596,6 @@ private fun MessagePartsBlock(
                     val cotBg = reasoningStyle.colorOr({ it.background }, colorScheme, colorScheme.surfaceContainerHigh)
                     val cotAlpha = reasoningStyle?.opacity ?: settings.displaySetting.bubbleOpacity
                     ChainOfThought(
-                        modifier = Modifier.animateContentSize(),
                         steps = block.steps,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
                         shape = reasoningStyle?.cornerDp?.let { me.rerere.rikkahub.ui.custom.uiCornerShape(it.dp) }
@@ -702,6 +706,8 @@ private fun MessagePartsBlock(
                                 useCache = !loading,
                             )
                         }
+                        // 提升到 SelectionContainer 分支之外，避免流式结束（loading: true -> false）时整棵树重新跑同步解析
+                        val document = rememberMarkdownDocument(displayContent)
                         val textContent = @Composable {
                             val userTextColor = if (role == MessageRole.USER && customTypo != null) {
                                 me.rerere.rikkahub.ui.custom.resolveUIColor(customTypo.userBodyTextColorHex, colorScheme)
@@ -711,21 +717,19 @@ private fun MessagePartsBlock(
                             } else LocalTextStyle.current
                             if (!wrapTextInDefaultBubble) {
                                 MarkdownBlock(
-                                    content = displayContent,
+                                    document = document,
                                     style = mdStyle,
                                     onClickCitation = handleClickCitation,
-                                    modifier = Modifier.animateContentSize(),
                                 )
                             } else if (role == MessageRole.USER) {
                                 Surface(
-                                    modifier = Modifier.animateContentSize(),
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = settings.displaySetting.bubbleOpacity),
                                     onClick = { onUserMessageClick?.invoke() },
                                 ) {
                                     Column(modifier = Modifier.padding(8.dp)) {
                                         MarkdownBlock(
-                                            content = displayContent,
+                                            document = document,
                                             style = mdStyle,
                                             onClickCitation = handleClickCitation
                                         )
@@ -734,13 +738,12 @@ private fun MessagePartsBlock(
                             } else {
                                 if (settings.displaySetting.showAssistantBubble) {
                                     Surface(
-                                        modifier = Modifier.animateContentSize(),
                                         shape = RoundedCornerShape(16.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                     ) {
                                         Column(modifier = Modifier.padding(8.dp)) {
                                             MarkdownBlock(
-                                                content = displayContent,
+                                                document = document,
                                                 style = mdStyle,
                                                 onClickCitation = handleClickCitation,
                                             )
@@ -748,11 +751,9 @@ private fun MessagePartsBlock(
                                     }
                                 } else {
                                     MarkdownBlock(
-                                        content = displayContent,
+                                        document = document,
                                         style = mdStyle,
                                         onClickCitation = handleClickCitation,
-                                        modifier = Modifier
-                                            .animateContentSize()
                                     )
                                 }
                             }
@@ -971,10 +972,138 @@ private fun ChatMessageCitations(annotations: List<UIMessageAnnotation>) {
     }
 }
 
+private class EditablePartDraft(
+    val id: kotlin.uuid.Uuid = kotlin.uuid.Uuid.random(),
+    val original: UIMessagePart,
+    val textState: TextFieldState? = null,
+    val reasoningState: TextFieldState? = null,
+    initialReasoningType: ReasoningType = ReasoningType.REASONING_TEXT,
+    val toolNameState: TextFieldState? = null,
+    val toolCallIdState: TextFieldState? = null,
+    initialApprovalState: ToolApprovalState = ToolApprovalState.Auto,
+    val toolInputState: TextFieldState? = null,
+    val toolOutputState: TextFieldState? = null,
+    val urlState: TextFieldState? = null,
+    val fileNameState: TextFieldState? = null,
+    val metaState: TextFieldState? = null,
+) {
+    var reasoningType by mutableStateOf(initialReasoningType)
+    var approvalState by mutableStateOf(initialApprovalState)
+
+    fun parseMetadataOrOriginal(fallback: JsonObject?): JsonObject? {
+        val raw = metaState?.text?.toString() ?: return fallback
+        if (raw.isBlank()) return null
+        return runCatching {
+            JsonInstantPretty.parseToJsonElement(raw).jsonObject
+        }.getOrElse { fallback }
+    }
+
+    fun isMetadataInvalid(): Boolean {
+        val raw = metaState?.text?.toString() ?: return false
+        if (raw.isBlank()) return false
+        return runCatching {
+            JsonInstantPretty.parseToJsonElement(raw).jsonObject
+        }.isFailure
+    }
+
+    fun toPart(): UIMessagePart = when (original) {
+        is UIMessagePart.Text -> original.copy(
+            text = textState?.text?.toString() ?: original.text,
+            metadata = parseMetadataOrOriginal(original.metadata),
+        )
+
+        is UIMessagePart.Reasoning -> original.copy(
+            reasoning = reasoningState?.text?.toString() ?: original.reasoning,
+            reasoningType = reasoningType,
+            metadata = parseMetadataOrOriginal(original.metadata),
+        )
+
+        is UIMessagePart.Tool -> {
+            val newOut = toolOutputState?.text?.toString().orEmpty()
+            val nonText = original.output.filterNot { it is UIMessagePart.Text }
+            val nextOutput = if (newOut.isEmpty() && nonText.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(UIMessagePart.Text(newOut)) + nonText
+            }
+            original.copy(
+                toolName = toolNameState?.text?.toString() ?: original.toolName,
+                toolCallId = toolCallIdState?.text?.toString() ?: original.toolCallId,
+                approvalState = approvalState,
+                input = toolInputState?.text?.toString() ?: original.input,
+                output = nextOutput,
+                metadata = parseMetadataOrOriginal(original.metadata),
+            )
+        }
+
+        is UIMessagePart.Image -> original.copy(
+            url = urlState?.text?.toString() ?: original.url,
+        )
+
+        is UIMessagePart.Document -> original.copy(
+            fileName = fileNameState?.text?.toString() ?: original.fileName,
+            url = urlState?.text?.toString() ?: original.url,
+        )
+
+        else -> original
+    }
+
+    companion object {
+        private fun encodeMeta(meta: JsonObject?): String =
+            meta?.let { JsonInstantPretty.encodeToString(JsonObject.serializer(), it) }.orEmpty()
+
+        fun fromPart(part: UIMessagePart): EditablePartDraft = when (part) {
+            is UIMessagePart.Text -> EditablePartDraft(
+                original = part,
+                textState = TextFieldState(part.text),
+                metaState = TextFieldState(encodeMeta(part.metadata)),
+            )
+
+            is UIMessagePart.Reasoning -> EditablePartDraft(
+                original = part,
+                reasoningState = TextFieldState(part.reasoning),
+                initialReasoningType = part.reasoningType,
+                metaState = TextFieldState(encodeMeta(part.metadata)),
+            )
+
+            is UIMessagePart.Tool -> {
+                val outText = part.output.filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                EditablePartDraft(
+                    original = part,
+                    toolNameState = TextFieldState(part.toolName),
+                    toolCallIdState = TextFieldState(part.toolCallId),
+                    initialApprovalState = part.approvalState,
+                    toolInputState = TextFieldState(part.input),
+                    toolOutputState = TextFieldState(outText),
+                    metaState = TextFieldState(encodeMeta(part.metadata)),
+                )
+            }
+
+            is UIMessagePart.Image -> EditablePartDraft(
+                original = part,
+                urlState = TextFieldState(part.url),
+            )
+
+            is UIMessagePart.Document -> EditablePartDraft(
+                original = part,
+                fileNameState = TextFieldState(part.fileName),
+                urlState = TextFieldState(part.url),
+            )
+
+            else -> EditablePartDraft(original = part)
+        }
+    }
+}
+
 /**
  * 助手消息深度结构化编辑器（融合可视化部件编辑与底层 Raw JSON 源码编辑）：
  * 1. 可视化部件模式：支持增删、上下移动、单步 Roll / 重跑工具，直接编辑 Reasoning / Tool (input, output, toolName, toolCallId, approvalState, metadata) / Text 等部件。
  * 2. 底层 JSON 源码模式：直接暴露整条 UIMessage 在数据库中的完整 JSON 结构，支持任意底层字段修改与语法校验。
+ *
+ * 所有多行输入框统一采用基于 [TextFieldState] 的新版 `OutlinedTextField` + 独立 `scrollState` + 稳定 `key(draft.id)`，
+ * 避免老版 `value: String` 在获焦/弹出键盘时按初始 `TextRange.Zero` 将视图强行拉回顶部，
+ * 且不用 `rememberTextFieldState`（防止超长消息切后台触发 TransactionTooLargeException）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -985,40 +1114,47 @@ private fun MessagePartsEditorSheet(
     onRegeneratePart: (partIndex: Int, rerunTool: Boolean) -> Unit,
 ) {
     val context = LocalContext.current
-    var baseMessage by remember(message) { mutableStateOf(message) }
-    val editableParts = remember(message) {
-        mutableStateListOf<UIMessagePart>().apply { addAll(message.parts) }
+    var baseMessage by remember(message.id) { mutableStateOf(message) }
+    val editableDrafts = remember(message.id) {
+        mutableStateListOf<EditablePartDraft>().apply {
+            message.parts.forEach { add(EditablePartDraft.fromPart(it)) }
+        }
     }
-    val expandedMetaIndices = remember(message) { mutableStateListOf<Int>() }
-    var isRawJsonMode by remember { mutableStateOf(false) }
-    var rawJsonText by remember(message) {
-        mutableStateOf(
-            runCatching {
-                JsonInstantPretty.encodeToString(UIMessage.serializer(), message)
-            }.getOrElse { "" }
-        )
+    val expandedMetaIds = remember(message.id) { mutableStateListOf<kotlin.uuid.Uuid>() }
+    var isRawJsonMode by remember(message.id) { mutableStateOf(false) }
+    val rawJsonState = remember(message.id) {
+        val initialJson = runCatching {
+            JsonInstantPretty.encodeToString(UIMessage.serializer(), message)
+        }.getOrElse { "" }
+        TextFieldState(initialJson)
     }
-    var jsonError by remember { mutableStateOf<String?>(null) }
+    val rawJsonScrollState = rememberScrollState()
+    val outerScrollState = rememberScrollState()
+    var jsonError by remember(message.id) { mutableStateOf<String?>(null) }
 
     fun buildCurrentMessageFromParts(): UIMessage =
-        baseMessage.copy(parts = editableParts.toList())
+        baseMessage.copy(parts = editableDrafts.map { it.toPart() })
 
     fun syncPartsToRawJson() {
-        rawJsonText = runCatching {
+        val encoded = runCatching {
             JsonInstantPretty.encodeToString(UIMessage.serializer(), buildCurrentMessageFromParts())
-        }.getOrElse { rawJsonText }
+        }.getOrNull()
+        if (encoded != null) {
+            rawJsonState.setTextAndPlaceCursorAtEnd(encoded)
+        }
         jsonError = null
     }
 
     fun tryApplyRawJsonToParts(): UIMessage? {
         return runCatching {
-            JsonInstantPretty.decodeFromString(UIMessage.serializer(), rawJsonText)
+            JsonInstantPretty.decodeFromString(UIMessage.serializer(), rawJsonState.text.toString())
         }.fold(
             onSuccess = { parsed ->
                 jsonError = null
                 baseMessage = parsed
-                editableParts.clear()
-                editableParts.addAll(parsed.parts)
+                editableDrafts.clear()
+                parsed.parts.forEach { editableDrafts.add(EditablePartDraft.fromPart(it)) }
+                expandedMetaIds.clear()
                 parsed
             },
             onFailure = { err ->
@@ -1030,6 +1166,7 @@ private fun MessagePartsEditorSheet(
 
     me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
         onDismissRequest = onDismissRequest,
+        sheetGesturesEnabled = false,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Expanded,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -1038,8 +1175,8 @@ private fun MessagePartsEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-                .verticalScroll(rememberScrollState()),
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1067,7 +1204,7 @@ private fun MessagePartsEditorSheet(
                                 modifier = Modifier.size(14.dp),
                             )
                         },
-                        label = { Text("可视化部件 (${editableParts.size} 步)") },
+                        label = { Text("可视化部件 (${editableDrafts.size} 步)") },
                     )
                     FilterChip(
                         selected = isRawJsonMode,
@@ -1089,84 +1226,14 @@ private fun MessagePartsEditorSheet(
                 }
             }
 
-            if (isRawJsonMode) {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "UIMessage 原始 JSON 存储结构",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(
-                                    onClick = {
-                                        val parsed = tryApplyRawJsonToParts()
-                                        if (parsed != null) {
-                                            rawJsonText = JsonInstantPretty.encodeToString(UIMessage.serializer(), parsed)
-                                        }
-                                    }
-                                ) {
-                                    Text("格式化校验", style = MaterialTheme.typography.labelSmall)
-                                }
-                                TextButton(
-                                    onClick = {
-                                        context.writeClipboardText(rawJsonText)
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = HugeIcons.Copy01,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = "复制 JSON",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(start = 4.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = rawJsonText,
-                            onValueChange = {
-                                rawJsonText = it
-                                jsonError = null
-                            },
-                            label = { Text("完整消息 JSON (parts / metadata / usage / modelSnapshot 等)") },
-                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.fillMaxWidth(),
-                            minLines = 10,
-                            maxLines = 22,
-                            isError = jsonError != null,
-                        )
-
-                        jsonError?.let { err ->
-                            Text(
-                                text = "JSON 解析错误: $err",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    }
-                }
-            } else {
-                editableParts.forEachIndexed { index, part ->
-                    val showMeta = index in expandedMetaIndices
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(outerScrollState),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (isRawJsonMode) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1178,285 +1245,385 @@ private fun MessagePartsEditorSheet(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            FlowRow(
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                itemVerticalAlignment = Alignment.CenterVertically,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val partLabel = when (part) {
-                                    is UIMessagePart.Reasoning -> "#${index + 1} 思考 (Reasoning)"
-                                    is UIMessagePart.Tool -> "#${index + 1} 工具 (${part.toolName})"
-                                    is UIMessagePart.Text -> "#${index + 1} 正文 (Text)"
-                                    else -> "#${index + 1} ${part::class.simpleName}"
-                                }
                                 Text(
-                                    text = partLabel,
+                                    text = "UIMessage 原始 JSON 存储结构",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (part is UIMessagePart.Tool) {
-                                        TextButton(onClick = { onRegeneratePart(index, true) }) {
-                                            Text("重跑工具", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                    TextButton(onClick = { onRegeneratePart(index, false) }) {
-                                        Text("从此步 Roll", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                    ChatMessageActionButton(
-                                        icon = HugeIcons.Settings03,
-                                        contentDescription = "展开/收起底层字段",
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
                                         onClick = {
-                                            if (showMeta) expandedMetaIndices.remove(index)
-                                            else expandedMetaIndices.add(index)
-                                        },
-                                    )
-                                    if (index > 0) {
-                                        ChatMessageActionButton(
-                                            icon = HugeIcons.ArrowUp01,
-                                            contentDescription = "上移此步",
-                                            onClick = {
-                                                val item = editableParts.removeAt(index)
-                                                editableParts.add(index - 1, item)
-                                            },
-                                        )
+                                            val parsed = tryApplyRawJsonToParts()
+                                            if (parsed != null) {
+                                                val formatted = JsonInstantPretty.encodeToString(
+                                                    UIMessage.serializer(),
+                                                    parsed,
+                                                )
+                                                rawJsonState.setTextAndPlaceCursorAtEnd(formatted)
+                                            }
+                                        }
+                                    ) {
+                                        Text("格式化校验", style = MaterialTheme.typography.labelSmall)
                                     }
-                                    if (index < editableParts.lastIndex) {
-                                        ChatMessageActionButton(
-                                            icon = HugeIcons.ArrowDown01,
-                                            contentDescription = "下移此步",
-                                            onClick = {
-                                                val item = editableParts.removeAt(index)
-                                                editableParts.add(index + 1, item)
-                                            },
+                                    TextButton(
+                                        onClick = {
+                                            context.writeClipboardText(rawJsonState.text.toString())
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = HugeIcons.Copy01,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
                                         )
-                                    }
-                                    if (editableParts.size > 1) {
-                                        ChatMessageActionButton(
-                                            icon = HugeIcons.Delete01,
-                                            contentDescription = "删除此部件",
-                                            onClick = { editableParts.removeAt(index) },
+                                        Text(
+                                            text = "复制 JSON",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(start = 4.dp),
                                         )
                                     }
                                 }
                             }
 
-                            when (part) {
-                                is UIMessagePart.Text -> {
-                                    OutlinedTextField(
-                                        value = part.text,
-                                        onValueChange = { editableParts[index] = part.copy(text = it) },
-                                        label = { Text("正文内容 (text)") },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        minLines = 2,
-                                        maxLines = 10,
-                                    )
-                                    if (showMeta) {
-                                        PartMetadataEditorField(
-                                            metadata = part.metadata,
-                                            onMetadataChange = { newMeta ->
-                                                editableParts[index] = part.copy(metadata = newMeta)
-                                            },
-                                        )
-                                    }
-                                }
+                            LaunchedEffect(rawJsonState.text) {
+                                if (jsonError != null) jsonError = null
+                            }
+                            OutlinedTextField(
+                                state = rawJsonState,
+                                scrollState = rawJsonScrollState,
+                                label = { Text("完整消息 JSON (parts / metadata / usage / modelSnapshot 等)") },
+                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                modifier = Modifier.fillMaxWidth(),
+                                lineLimits = TextFieldLineLimits.MultiLine(
+                                    minHeightInLines = 10,
+                                    maxHeightInLines = 22,
+                                ),
+                                isError = jsonError != null,
+                            )
 
-                                is UIMessagePart.Reasoning -> {
-                                    OutlinedTextField(
-                                        value = part.reasoning,
-                                        onValueChange = { editableParts[index] = part.copy(reasoning = it) },
-                                        label = { Text("思考过程 (reasoning)") },
+                            jsonError?.let { err ->
+                                Text(
+                                    text = "JSON 解析错误: $err",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    editableDrafts.forEachIndexed { index, draft ->
+                        key(draft.id) {
+                            val showMeta = draft.id in expandedMetaIds
+                            val part = draft.original
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
-                                        minLines = 2,
-                                        maxLines = 8,
-                                    )
-                                    if (showMeta) {
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        itemVerticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        val partLabel = when (part) {
+                                            is UIMessagePart.Reasoning -> "#${index + 1} 思考 (Reasoning)"
+                                            is UIMessagePart.Tool -> {
+                                                val currentName = draft.toolNameState?.text?.toString()?.ifBlank { part.toolName } ?: part.toolName
+                                                "#${index + 1} 工具 ($currentName)"
+                                            }
+                                            is UIMessagePart.Text -> "#${index + 1} 正文 (Text)"
+                                            else -> "#${index + 1} ${part::class.simpleName}"
+                                        }
+                                        Text(
+                                            text = partLabel,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
                                         Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(
-                                                text = "思考类型:",
-                                                style = MaterialTheme.typography.labelSmall,
+                                            if (part is UIMessagePart.Tool) {
+                                                TextButton(onClick = { onRegeneratePart(index, true) }) {
+                                                    Text("重跑工具", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            TextButton(onClick = { onRegeneratePart(index, false) }) {
+                                                Text("从此步 Roll", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            ChatMessageActionButton(
+                                                icon = HugeIcons.Settings03,
+                                                contentDescription = "展开/收起底层字段",
+                                                onClick = {
+                                                    if (showMeta) expandedMetaIds.remove(draft.id)
+                                                    else expandedMetaIds.add(draft.id)
+                                                },
                                             )
-                                            ReasoningType.entries.forEach { rType ->
-                                                FilterChip(
-                                                    selected = part.reasoningType == rType,
+                                            if (index > 0) {
+                                                ChatMessageActionButton(
+                                                    icon = HugeIcons.ArrowUp01,
+                                                    contentDescription = "上移此步",
                                                     onClick = {
-                                                        editableParts[index] = part.copy(reasoningType = rType)
+                                                        val item = editableDrafts.removeAt(index)
+                                                        editableDrafts.add(index - 1, item)
                                                     },
-                                                    label = { Text(rType.name, style = MaterialTheme.typography.labelSmall) },
                                                 )
                                             }
-                                        }
-                                        PartMetadataEditorField(
-                                            metadata = part.metadata,
-                                            onMetadataChange = { newMeta ->
-                                                editableParts[index] = part.copy(metadata = newMeta)
-                                            },
-                                        )
-                                    }
-                                }
-
-                                is UIMessagePart.Tool -> {
-                                    val outText = part.output.filterIsInstance<UIMessagePart.Text>()
-                                        .joinToString("\n") { it.text }
-                                    if (showMeta) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            OutlinedTextField(
-                                                value = part.toolName,
-                                                onValueChange = { editableParts[index] = part.copy(toolName = it) },
-                                                label = { Text("工具名 (toolName)") },
-                                                singleLine = true,
-                                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            OutlinedTextField(
-                                                value = part.toolCallId,
-                                                onValueChange = { editableParts[index] = part.copy(toolCallId = it) },
-                                                label = { Text("调用 ID (toolCallId)") },
-                                                singleLine = true,
-                                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                        }
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                            itemVerticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text("审批状态:", style = MaterialTheme.typography.labelSmall)
-                                            val states = listOf(
-                                                "Auto" to ToolApprovalState.Auto,
-                                                "Approved" to ToolApprovalState.Approved,
-                                                "Pending" to ToolApprovalState.Pending,
-                                                "Denied" to ToolApprovalState.Denied("Denied"),
-                                            )
-                                            states.forEach { (label, stateObj) ->
-                                                val selected = part.approvalState::class == stateObj::class
-                                                FilterChip(
-                                                    selected = selected,
+                                            if (index < editableDrafts.lastIndex) {
+                                                ChatMessageActionButton(
+                                                    icon = HugeIcons.ArrowDown01,
+                                                    contentDescription = "下移此步",
                                                     onClick = {
-                                                        editableParts[index] = part.copy(approvalState = stateObj)
+                                                        val item = editableDrafts.removeAt(index)
+                                                        editableDrafts.add(index + 1, item)
                                                     },
-                                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                                )
+                                            }
+                                            if (editableDrafts.size > 1) {
+                                                ChatMessageActionButton(
+                                                    icon = HugeIcons.Delete01,
+                                                    contentDescription = "删除此部件",
+                                                    onClick = {
+                                                        expandedMetaIds.remove(draft.id)
+                                                        editableDrafts.removeAt(index)
+                                                    },
                                                 )
                                             }
                                         }
                                     }
-                                    OutlinedTextField(
-                                        value = part.input,
-                                        onValueChange = { editableParts[index] = part.copy(input = it) },
-                                        label = { Text("工具调用入参 (input JSON)") },
-                                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                        modifier = Modifier.fillMaxWidth(),
-                                        minLines = 2,
-                                        maxLines = 8,
-                                    )
-                                    OutlinedTextField(
-                                        value = outText,
-                                        onValueChange = { newOut ->
-                                            val nonText = part.output.filterNot { it is UIMessagePart.Text }
-                                            val nextOutput = if (newOut.isEmpty() && nonText.isEmpty()) {
-                                                emptyList()
-                                            } else {
-                                                listOf(UIMessagePart.Text(newOut)) + nonText
+
+                                    when (part) {
+                                        is UIMessagePart.Text -> {
+                                            val textFieldState = draft.textState
+                                            if (textFieldState != null) {
+                                                OutlinedTextField(
+                                                    state = textFieldState,
+                                                    scrollState = rememberScrollState(),
+                                                    label = { Text("正文内容 (text)") },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                                        minHeightInLines = 2,
+                                                        maxHeightInLines = 10,
+                                                    ),
+                                                )
                                             }
-                                            editableParts[index] = part.copy(output = nextOutput)
-                                        },
-                                        label = { Text("工具返回结果 (output，留空视为未执行)") },
-                                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                        modifier = Modifier.fillMaxWidth(),
-                                        minLines = 2,
-                                        maxLines = 10,
-                                    )
-                                    if (showMeta) {
-                                        PartMetadataEditorField(
-                                            metadata = part.metadata,
-                                            onMetadataChange = { newMeta ->
-                                                editableParts[index] = part.copy(metadata = newMeta)
-                                            },
-                                        )
+                                            if (showMeta && draft.metaState != null) {
+                                                PartMetadataEditorField(
+                                                    metaState = draft.metaState,
+                                                    isError = draft.isMetadataInvalid(),
+                                                )
+                                            }
+                                        }
+
+                                        is UIMessagePart.Reasoning -> {
+                                            val reasoningFieldState = draft.reasoningState
+                                            if (reasoningFieldState != null) {
+                                                OutlinedTextField(
+                                                    state = reasoningFieldState,
+                                                    scrollState = rememberScrollState(),
+                                                    label = { Text("思考过程 (reasoning)") },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                                        minHeightInLines = 2,
+                                                        maxHeightInLines = 8,
+                                                    ),
+                                                )
+                                            }
+                                            if (showMeta) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = "思考类型:",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                    )
+                                                    ReasoningType.entries.forEach { rType ->
+                                                        FilterChip(
+                                                            selected = draft.reasoningType == rType,
+                                                            onClick = { draft.reasoningType = rType },
+                                                            label = { Text(rType.name, style = MaterialTheme.typography.labelSmall) },
+                                                        )
+                                                    }
+                                                }
+                                                if (draft.metaState != null) {
+                                                    PartMetadataEditorField(
+                                                        metaState = draft.metaState,
+                                                        isError = draft.isMetadataInvalid(),
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        is UIMessagePart.Tool -> {
+                                            if (showMeta) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    draft.toolNameState?.let { st ->
+                                                        OutlinedTextField(
+                                                            state = st,
+                                                            label = { Text("工具名 (toolName)") },
+                                                            lineLimits = TextFieldLineLimits.SingleLine,
+                                                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                    }
+                                                    draft.toolCallIdState?.let { st ->
+                                                        OutlinedTextField(
+                                                            state = st,
+                                                            label = { Text("调用 ID (toolCallId)") },
+                                                            lineLimits = TextFieldLineLimits.SingleLine,
+                                                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                    }
+                                                }
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text("审批状态:", style = MaterialTheme.typography.labelSmall)
+                                                    val states = listOf(
+                                                        "Auto" to ToolApprovalState.Auto,
+                                                        "Approved" to ToolApprovalState.Approved,
+                                                        "Pending" to ToolApprovalState.Pending,
+                                                        "Denied" to ToolApprovalState.Denied("Denied"),
+                                                    )
+                                                    states.forEach { (label, stateObj) ->
+                                                        val selected = draft.approvalState::class == stateObj::class
+                                                        FilterChip(
+                                                            selected = selected,
+                                                            onClick = { draft.approvalState = stateObj },
+                                                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            draft.toolInputState?.let { st ->
+                                                OutlinedTextField(
+                                                    state = st,
+                                                    scrollState = rememberScrollState(),
+                                                    label = { Text("工具调用入参 (input JSON)") },
+                                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                                        minHeightInLines = 2,
+                                                        maxHeightInLines = 8,
+                                                    ),
+                                                )
+                                            }
+                                            draft.toolOutputState?.let { st ->
+                                                OutlinedTextField(
+                                                    state = st,
+                                                    scrollState = rememberScrollState(),
+                                                    label = { Text("工具返回结果 (output，留空视为未执行)") },
+                                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                                        minHeightInLines = 2,
+                                                        maxHeightInLines = 10,
+                                                    ),
+                                                )
+                                            }
+                                            if (showMeta && draft.metaState != null) {
+                                                PartMetadataEditorField(
+                                                    metaState = draft.metaState,
+                                                    isError = draft.isMetadataInvalid(),
+                                                )
+                                            }
+                                        }
+
+                                        is UIMessagePart.Image -> {
+                                            draft.urlState?.let { st ->
+                                                OutlinedTextField(
+                                                    state = st,
+                                                    label = { Text("图片地址 (url)") },
+                                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                        }
+
+                                        is UIMessagePart.Document -> {
+                                            draft.fileNameState?.let { st ->
+                                                OutlinedTextField(
+                                                    state = st,
+                                                    label = { Text("文件名 (fileName)") },
+                                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                            draft.urlState?.let { st ->
+                                                OutlinedTextField(
+                                                    state = st,
+                                                    label = { Text("文档地址 (url)") },
+                                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                        }
+
+                                        else -> {}
                                     }
                                 }
-
-                                is UIMessagePart.Image -> {
-                                    OutlinedTextField(
-                                        value = part.url,
-                                        onValueChange = { editableParts[index] = part.copy(url = it) },
-                                        label = { Text("图片地址 (url)") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-
-                                is UIMessagePart.Document -> {
-                                    OutlinedTextField(
-                                        value = part.fileName,
-                                        onValueChange = { editableParts[index] = part.copy(fileName = it) },
-                                        label = { Text("文件名 (fileName)") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    OutlinedTextField(
-                                        value = part.url,
-                                        onValueChange = { editableParts[index] = part.copy(url = it) },
-                                        label = { Text("文档地址 (url)") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-
-                                else -> {}
                             }
                         }
                     }
-                }
 
-                // 底部快捷新增部件栏
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    TextButton(
-                        onClick = {
-                            editableParts.add(UIMessagePart.Text(text = ""))
-                        }
+                    // 底部快捷新增部件栏
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Text("新增正文 (Text)", modifier = Modifier.padding(start = 4.dp))
-                    }
-                    TextButton(
-                        onClick = {
-                            editableParts.add(UIMessagePart.Reasoning(reasoning = ""))
+                        TextButton(
+                            onClick = {
+                                editableDrafts.add(EditablePartDraft.fromPart(UIMessagePart.Text(text = "")))
+                            }
+                        ) {
+                            Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text("新增正文 (Text)", modifier = Modifier.padding(start = 4.dp))
                         }
-                    ) {
-                        Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Text("新增思考 (Reasoning)", modifier = Modifier.padding(start = 4.dp))
-                    }
-                    TextButton(
-                        onClick = {
-                            editableParts.add(
-                                UIMessagePart.Tool(
-                                    toolCallId = "call_${kotlin.uuid.Uuid.random().toString().take(8)}",
-                                    toolName = "workspace_terminal",
-                                    input = "{}",
-                                    output = listOf(UIMessagePart.Text("{}")),
-                                    approvalState = ToolApprovalState.Auto,
+                        TextButton(
+                            onClick = {
+                                editableDrafts.add(EditablePartDraft.fromPart(UIMessagePart.Reasoning(reasoning = "")))
+                            }
+                        ) {
+                            Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text("新增思考 (Reasoning)", modifier = Modifier.padding(start = 4.dp))
+                        }
+                        TextButton(
+                            onClick = {
+                                editableDrafts.add(
+                                    EditablePartDraft.fromPart(
+                                        UIMessagePart.Tool(
+                                            toolCallId = "call_${kotlin.uuid.Uuid.random().toString().take(8)}",
+                                            toolName = "workspace_terminal",
+                                            input = "{}",
+                                            output = listOf(UIMessagePart.Text("{}")),
+                                            approvalState = ToolApprovalState.Auto,
+                                        )
+                                    )
                                 )
-                            )
+                            }
+                        ) {
+                            Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text("新增工具块 (Tool)", modifier = Modifier.padding(start = 4.dp))
                         }
-                    ) {
-                        Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Text("新增工具块 (Tool)", modifier = Modifier.padding(start = 4.dp))
                     }
                 }
             }
@@ -1499,38 +1666,20 @@ private fun MessagePartsEditorSheet(
 
 @Composable
 private fun PartMetadataEditorField(
-    metadata: JsonObject?,
-    onMetadataChange: (JsonObject?) -> Unit,
+    metaState: TextFieldState,
+    isError: Boolean,
 ) {
-    var metaText by remember(metadata) {
-        mutableStateOf(metadata?.let { JsonInstantPretty.encodeToString(JsonObject.serializer(), it) }.orEmpty())
-    }
-    var hasError by remember { mutableStateOf(false) }
-
     OutlinedTextField(
-        value = metaText,
-        onValueChange = { next ->
-            metaText = next
-            if (next.isBlank()) {
-                hasError = false
-                onMetadataChange(null)
-            } else {
-                runCatching {
-                    JsonInstantPretty.parseToJsonElement(next).jsonObject
-                }.onSuccess { parsed ->
-                    hasError = false
-                    onMetadataChange(parsed)
-                }.onFailure {
-                    hasError = true
-                }
-            }
-        },
+        state = metaState,
+        scrollState = rememberScrollState(),
         label = { Text("底层元数据 (metadata JSON，可留空)") },
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
         modifier = Modifier.fillMaxWidth(),
-        minLines = 1,
-        maxLines = 6,
-        isError = hasError,
+        lineLimits = TextFieldLineLimits.MultiLine(
+            minHeightInLines = 1,
+            maxHeightInLines = 6,
+        ),
+        isError = isError,
     )
 }
 
