@@ -374,4 +374,27 @@ class ChatServiceTest {
         assertEquals(assistantA, session.state.value.assistantId)
         assertEquals("Loaded from DB", session.state.value.title)
     }
+
+    @Test
+    fun `queued messages only count as running when they can actually be dispatched`() {
+        fun busy(
+            generating: Boolean = false,
+            submitting: Boolean = false,
+            queued: Int = 0,
+            paused: Boolean = false,
+            pendingApproval: Boolean = false,
+        ) = isSubConversationBusy(generating, submitting, queued, paused, pendingApproval)
+
+        assertFalse(busy())
+        assertTrue(busy(generating = true))
+        assertTrue(busy(submitting = true))
+        // 刚入队、马上会被发出
+        assertTrue(busy(queued = 1))
+        // 被停止 / 报错后队列暂停：排队消息发不出去，不能一直算 running
+        assertFalse(busy(queued = 1, paused = true))
+        // 停在待审批：排队消息要等审批处理完才会发出
+        assertFalse(busy(queued = 1, pendingApproval = true))
+        // 真在生成时不受队列状态影响
+        assertTrue(busy(generating = true, queued = 1, paused = true, pendingApproval = true))
+    }
 }

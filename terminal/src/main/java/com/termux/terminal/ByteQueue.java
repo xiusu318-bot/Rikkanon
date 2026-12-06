@@ -52,6 +52,47 @@ final class ByteQueue {
     }
 
     /**
+     * Non-blocking variant of {@link #write}: copies the payload only if it currently fits as a whole, and never
+     * waits for the consumer. Safe to call from the main thread or from a tool call that must not be blocked by a
+     * stuck consumer. All-or-nothing on purpose: a partial write would send half a command line to the process.
+     *
+     * @return {@code lengthToWrite} when everything was written, 0 when it does not fit (nothing is written),
+     *         or -1 if the queue was closed.
+     */
+    public synchronized int tryWrite(byte[] buffer, int offset, int lengthToWrite) {
+        if (lengthToWrite + offset > buffer.length) {
+            throw new IllegalArgumentException("length + offset > buffer.length");
+        } else if (lengthToWrite <= 0) {
+            throw new IllegalArgumentException("length <= 0");
+        }
+        if (!mOpen) return -1;
+
+        final int bufferLength = mBuffer.length;
+        if (lengthToWrite > bufferLength - mStoredBytes) return 0;
+
+        final boolean wasEmpty = mStoredBytes == 0;
+        int remaining = lengthToWrite;
+        int srcOffset = offset;
+        while (remaining > 0) {
+            int tail = mHead + mStoredBytes;
+            int oneRun;
+            if (tail >= bufferLength) {
+                tail = tail - bufferLength;
+                oneRun = mHead - tail;
+            } else {
+                oneRun = bufferLength - tail;
+            }
+            int bytesToCopy = Math.min(oneRun, remaining);
+            System.arraycopy(buffer, srcOffset, mBuffer, tail, bytesToCopy);
+            srcOffset += bytesToCopy;
+            remaining -= bytesToCopy;
+            mStoredBytes += bytesToCopy;
+        }
+        if (wasEmpty) notify();
+        return lengthToWrite;
+    }
+
+    /**
      * Attempt to write the specified portion of the provided buffer to the queue.
      * <p/>
      * Returns whether the output was totally written, false if it was closed before.

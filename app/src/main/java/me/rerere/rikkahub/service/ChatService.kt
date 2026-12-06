@@ -17,6 +17,8 @@ import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -61,6 +63,7 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.canResumeToolExecution
+import me.rerere.ai.ui.displayText
 import me.rerere.ai.ui.finalizeInterruptedParts
 import me.rerere.ai.ui.finishPendingTools
 import me.rerere.ai.ui.isEmptyInputMessage
@@ -363,14 +366,40 @@ data class SubConversationSendResult(
     val title: String,
     val status: String, // "completed" | "running" | "waiting_approval" | "waiting_user_approval" | "failed" | "interrupted_by_user"
     val timedOut: Boolean,
+    /** 本轮全部正文（插件接口 `rikka.subAgents.send` 沿用） */
     val reply: String?,
-    val toolSteps: List<SubConversationStepSummary>,
+    /** 给主代理 `conversation_send` 用的回复：只含本轮最后几段正文，见 [buildSubConversationTurnDigest] */
+    val recentReply: String? = null,
+    /** 本轮总共有几段正文；多于 [recentReply] 带上的段数时，说明前面的被省略了 */
+    val totalTextSegments: Int = 0,
+    val includedTextSegments: Int = 0,
+    /** 本轮发起的工具调用总数；本条消息还没开始跑（后台运行 / 排队）时为空 */
+    val toolCallCount: Int? = null,
+    /** 本轮经文件工具成功写入 / 编辑的文件 */
+    val changedFiles: List<String> = emptyList(),
+    /** 本轮子代理留给主代理的记录 */
+    val notes: List<SubConversationNote> = emptyList(),
+    /** 本轮最后一次工具调用；本轮没有任何正文时由 `conversation_send` 带给主代理 */
+    val lastToolCall: SubConversationStep? = null,
     val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
     val processingStatus: String?,
     val assistantId: Uuid? = null,
     val assistantName: String? = null,
     val modelName: String? = null,
+    // 仅当本条消息没有开成新的一轮时非空：
+    // "queued" = 子代理正在运行，消息已排队，会在它下一个步骤边界作为插话并入；
+    // "blocked_by_approval" = 子代理停在待审批，审批处理完之前不会送达
+    val delivery: String? = null,
 )
+
+/**
+ * `conversation_send` 需要为子代理开新一轮，但主对话名下占着名额的子代理（运行中 / 排队中 / 已预占）已达并发上限。
+ * 消息没有发送也没有排队。
+ */
+class SubAgentConcurrencyLimitException(
+    val limit: Int,
+    val occupied: List<Uuid>,
+) : IllegalStateException("Concurrent sub-agent limit reached ($limit)")
 
 data class SubConversationApproveResult(
     val conversationId: Uuid,
@@ -424,25 +453,11 @@ internal fun sliceSubConversationMessages(
     roles: Set<MessageRole>? = null,
     include: Set<String> = DEFAULT_SUB_CONVERSATION_READ_INCLUDE,
     toolCallIds: Set<String>? = null,
-    maxChars: Int = 12_000,
 ): SubConversationSliceOutcome {
     val safeLimit = limit.coerceIn(1, 50)
-    val safeMaxChars = maxChars.coerceIn(500, 40_000)
 
-    fun extractToolOutputText(parts: List<UIMessagePart>, cap: Int): String? {
-        if (parts.isEmpty()) return null
-        val joined = parts.joinToString("\n") { p ->
-            when (p) {
-                is UIMessagePart.Text -> p.text
-                is UIMessagePart.Image -> "[image: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
-                is UIMessagePart.Document -> "[document: ${p.fileName} (${p.mime})]"
-                is UIMessagePart.Audio -> "[audio: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
-                is UIMessagePart.Video -> "[video: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
-                else -> p.toString()
-            }
-        }
-        return if (joined.length > cap) joined.take(cap) + "\n...[truncated, total ${joined.length} chars]" else joined
-    }
+    // 读取不做任何截断：要读多少由调用方用 limit / roles / include / tool_call_ids 自己控制
+    fun extractToolOutputText(parts: List<UIMessagePart>): String? = subConversationToolOutputText(parts)
 
     if (!toolCallIds.isNullOrEmpty()) {
         val details = buildList {
@@ -450,11 +465,6 @@ internal fun sliceSubConversationMessages(
                 msg.parts.forEach { part ->
                     when (part) {
                         is UIMessagePart.Tool -> if (part.toolCallId in toolCallIds) {
-                            val inputStr = if (part.input.length > safeMaxChars) {
-                                part.input.take(safeMaxChars) + "...[truncated, total ${part.input.length} chars]"
-                            } else {
-                                part.input
-                            }
                             add(
                                 SubConversationToolDetail(
                                     toolCallId = part.toolCallId,
@@ -463,8 +473,8 @@ internal fun sliceSubConversationMessages(
                                     isExecuted = part.isExecuted,
                                     isPendingApproval = part.isPending,
                                     approvalState = me.rerere.rikkahub.data.ai.tools.formatApprovalState(part.approvalState),
-                                    input = inputStr,
-                                    output = extractToolOutputText(part.output, safeMaxChars),
+                                    input = part.input,
+                                    output = extractToolOutputText(part.output),
                                 )
                             )
                         }
@@ -480,8 +490,8 @@ internal fun sliceSubConversationMessages(
                                     isExecuted = part.isFinished,
                                     isPendingApproval = false,
                                     approvalState = part.status.name.lowercase(),
-                                    input = inputRaw.take(safeMaxChars),
-                                    output = outputRaw?.take(safeMaxChars),
+                                    input = inputRaw,
+                                    output = outputRaw,
                                 )
                             )
                         }
@@ -521,44 +531,19 @@ internal fun sliceSubConversationMessages(
     val includeUsage = "usage" in include
 
     val snapshots = selected.map { (pos, msg) ->
-        val rawText = if (includeText) {
-            val full = msg.toText()
-            if (full.length > safeMaxChars) {
-                full.take(safeMaxChars) + "\n...[truncated, total ${full.length} chars]"
-            } else {
-                full
-            }
-        } else {
-            ""
-        }
+        val rawText = if (includeText) msg.toText() else ""
         val reasoningText = if (includeReasoning) {
             val combined = msg.parts.filterIsInstance<UIMessagePart.Reasoning>()
                 .joinToString("\n\n") { it.reasoning }
                 .trim()
-            when {
-                combined.isEmpty() -> null
-                combined.length > safeMaxChars -> combined.take(safeMaxChars) + "\n...[truncated, total ${combined.length} chars]"
-                else -> combined
-            }
+            combined.ifEmpty { null }
         } else {
             null
         }
         val toolSteps = if (includeTools) {
             msg.getTools().map { tool ->
-                val fullIn = if (includeToolInput) {
-                    if (tool.input.length > safeMaxChars) {
-                        tool.input.take(safeMaxChars) + "...[truncated, total ${tool.input.length} chars]"
-                    } else {
-                        tool.input
-                    }
-                } else {
-                    null
-                }
-                val outTxt = if (includeToolOutput) {
-                    extractToolOutputText(tool.output, safeMaxChars)
-                } else {
-                    null
-                }
+                val fullIn = if (includeToolInput) tool.input else null
+                val outTxt = if (includeToolOutput) extractToolOutputText(tool.output) else null
                 SubConversationStepSummary(
                     toolCallId = tool.toolCallId,
                     toolName = tool.toolName,
@@ -627,6 +612,605 @@ internal fun sliceSubConversationMessages(
         hasMoreAfter = hasMoreAfter,
     )
 }
+
+private fun subConversationToolOutputText(parts: List<UIMessagePart>): String? {
+    if (parts.isEmpty()) return null
+    return parts.joinToString("\n") { p ->
+        when (p) {
+            is UIMessagePart.Text -> p.text
+            is UIMessagePart.Image -> "[image: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+            is UIMessagePart.Document -> "[document: ${p.fileName} (${p.mime})]"
+            is UIMessagePart.Audio -> "[audio: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+            is UIMessagePart.Video -> "[video: ${me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(p.url)}]"
+            else -> p.toString()
+        }
+    }
+}
+
+private fun subConversationAttachmentOf(part: UIMessagePart): SubConversationAttachmentSummary? = when (part) {
+    is UIMessagePart.Image -> SubConversationAttachmentSummary(
+        type = "image",
+        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+    )
+    is UIMessagePart.Video -> SubConversationAttachmentSummary(
+        type = "video",
+        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+    )
+    is UIMessagePart.Audio -> SubConversationAttachmentSummary(
+        type = "audio",
+        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+    )
+    is UIMessagePart.Document -> SubConversationAttachmentSummary(
+        type = "document",
+        name = part.fileName,
+        url = me.rerere.rikkahub.data.ai.tools.sanitizeBlobString(part.url),
+    )
+    else -> null
+}
+
+/**
+ * 子代理对话时间线上的一步。子代理一整轮（含全部工具调用）是同一条助手消息，按消息读取选不到想要的范围，
+ * 所以 `conversation_read` 以「步」为单位：一条用户消息、一段助手正文、一次工具调用各算一步。
+ */
+data class SubConversationStep(
+    /** 从对话开头数起的固定编号（1 起）。新步骤只会加在末尾，已有编号不变，也不受筛选与 include 影响。 */
+    val step: Int,
+    /** 所属消息在对话中的位置（0 起） */
+    val messagePosition: Int,
+    val role: String,
+    /** "user" | "text" | "tool" | "reasoning" | "attachments"（后两种仅当思考 / 媒体后面还没有正文或工具时出现） */
+    val type: String,
+    val text: String? = null,
+    /** 紧挨在这一步之前的思考内容 */
+    val reasoning: String? = null,
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolInput: String? = null,
+    val toolOutput: String? = null,
+    val approvalState: String? = null,
+    val isExecuted: Boolean? = null,
+    val isPendingApproval: Boolean = false,
+    val attachments: List<SubConversationAttachmentSummary> = emptyList(),
+    /** 所属助手消息的用量，挂在该消息的最后一步上 */
+    val usage: me.rerere.ai.core.TokenUsage? = null,
+)
+
+internal data class SubConversationStepSlice(
+    val steps: List<SubConversationStep>,
+    val totalSteps: Int,
+    /** 往前翻一页时直接传给 offset 的固定编号；前面没有更多时为空 */
+    val prevOffset: Int?,
+    /** 往后翻一页时直接传给 offset 的固定编号；后面没有更多时为空 */
+    val nextOffset: Int?,
+)
+
+data class SubConversationStepReadResult(
+    val conversationId: Uuid,
+    val title: String,
+    val status: String,
+    val processingStatus: String?,
+    val totalMessages: Int,
+    val totalSteps: Int,
+    val steps: List<SubConversationStep>,
+    val prevOffset: Int?,
+    val nextOffset: Int?,
+    val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
+    val assistantId: Uuid? = null,
+    val assistantName: String? = null,
+    val modelName: String? = null,
+    /** 本轮子代理留给主代理的记录；只在默认读取（不指定 offset / tool_call_ids）时带上 */
+    val notes: List<SubConversationNote> = emptyList(),
+)
+
+/**
+ * 把对话摊成按时间排的完整步骤序列（思考、附件、用量都带上，由 [sliceSubConversationSteps] 按需裁掉）。
+ * 编号只由消息结构决定：思考与媒体不单独占号，而是挂到它后面那一步上；后面还没有正文或工具时暂时自成一步，
+ * 等后续内容到来时由后者沿用同一个编号。
+ */
+internal fun buildSubConversationSteps(dialogue: List<UIMessage>): List<SubConversationStep> {
+    val steps = ArrayList<SubConversationStep>()
+    dialogue.forEachIndexed { position, msg ->
+        val role = msg.role.name
+        if (msg.role == MessageRole.USER) {
+            val text = msg.toText()
+            val attachments = msg.parts.mapNotNull(::subConversationAttachmentOf)
+            if (text.isNotBlank() || attachments.isNotEmpty()) {
+                steps += SubConversationStep(
+                    step = steps.size + 1,
+                    messagePosition = position,
+                    role = role,
+                    type = "user",
+                    text = text,
+                    attachments = attachments,
+                )
+            }
+            return@forEachIndexed
+        }
+
+        val firstStepOfMessage = steps.size
+        val pendingText = StringBuilder()
+        val pendingReasoning = StringBuilder()
+        val pendingAttachments = ArrayList<SubConversationAttachmentSummary>()
+
+        fun takeReasoning(): String? = pendingReasoning.toString().trim().ifEmpty { null }.also { pendingReasoning.clear() }
+        fun takeAttachments(): List<SubConversationAttachmentSummary> =
+            pendingAttachments.toList().also { pendingAttachments.clear() }
+
+        fun flushText() {
+            if (pendingText.isNotBlank()) {
+                steps += SubConversationStep(
+                    step = steps.size + 1,
+                    messagePosition = position,
+                    role = role,
+                    type = "text",
+                    text = pendingText.toString(),
+                    reasoning = takeReasoning(),
+                    attachments = takeAttachments(),
+                )
+            }
+            pendingText.clear()
+        }
+
+        msg.parts.forEach { part ->
+            when (part) {
+                is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
+                    if (pendingText.isNotEmpty()) pendingText.append('\n')
+                    pendingText.append(part.text)
+                }
+
+                is UIMessagePart.Reasoning -> {
+                    flushText()
+                    if (part.reasoning.isNotBlank()) {
+                        if (pendingReasoning.isNotEmpty()) pendingReasoning.append("\n\n")
+                        pendingReasoning.append(part.reasoning)
+                    }
+                }
+
+                is UIMessagePart.Tool -> {
+                    flushText()
+                    steps += SubConversationStep(
+                        step = steps.size + 1,
+                        messagePosition = position,
+                        role = role,
+                        type = "tool",
+                        reasoning = takeReasoning(),
+                        toolCallId = part.toolCallId,
+                        toolName = part.toolName,
+                        toolInput = part.input,
+                        toolOutput = subConversationToolOutputText(part.output),
+                        approvalState = me.rerere.rikkahub.data.ai.tools.formatApprovalState(part.approvalState),
+                        isExecuted = part.isExecuted,
+                        isPendingApproval = part.isPending,
+                        attachments = takeAttachments(),
+                    )
+                }
+
+                is UIMessagePart.ServerTool -> {
+                    flushText()
+                    steps += SubConversationStep(
+                        step = steps.size + 1,
+                        messagePosition = position,
+                        role = role,
+                        type = "tool",
+                        reasoning = takeReasoning(),
+                        toolCallId = part.toolCallId,
+                        toolName = part.toolName,
+                        toolInput = part.input?.toString().orEmpty(),
+                        toolOutput = part.output?.toString(),
+                        approvalState = part.status.name.lowercase(),
+                        isExecuted = part.isFinished,
+                        attachments = takeAttachments(),
+                    )
+                }
+
+                else -> subConversationAttachmentOf(part)?.let { attachment ->
+                    flushText()
+                    pendingAttachments += attachment
+                }
+            }
+        }
+        flushText()
+        if (pendingReasoning.isNotBlank() || pendingAttachments.isNotEmpty()) {
+            val reasoning = takeReasoning()
+            steps += SubConversationStep(
+                step = steps.size + 1,
+                messagePosition = position,
+                role = role,
+                type = if (reasoning != null) "reasoning" else "attachments",
+                reasoning = reasoning,
+                attachments = takeAttachments(),
+            )
+        }
+        val usage = msg.usage
+        if (usage != null && steps.size > firstStepOfMessage) {
+            steps[steps.lastIndex] = steps.last().copy(usage = usage)
+        }
+    }
+    return steps
+}
+
+/**
+ * 从步骤时间线里取一段：
+ * - [offset] 为空：取最后 [limit] 步；正数：从该固定编号起往后取；负数：从末尾倒数第 |offset| 步起往后取；
+ * - [toolCallIds] 非空：返回这些工具调用所在的全部步骤，不再套用 [offset] / [limit]；
+ * - [include] 控制默认不带的附加内容：`reasoning` / `attachments` / `usage`。正文与工具调用的完整入参、返回始终带上。
+ */
+internal fun sliceSubConversationSteps(
+    dialogue: List<UIMessage>,
+    offset: Int? = null,
+    limit: Int = 5,
+    roles: Set<MessageRole>? = null,
+    include: Set<String> = emptySet(),
+    toolCallIds: Set<String>? = null,
+): SubConversationStepSlice {
+    val all = buildSubConversationSteps(dialogue)
+    val roleNames = roles?.mapTo(HashSet()) { it.name }
+    val filtered = all.filter { step ->
+        (roleNames.isNullOrEmpty() || step.role in roleNames) &&
+            (toolCallIds.isNullOrEmpty() || step.toolCallId in toolCallIds)
+    }
+
+    val safeLimit = limit.coerceAtLeast(1)
+    val startIdx: Int
+    val endIdx: Int
+    if (!toolCallIds.isNullOrEmpty()) {
+        startIdx = 0
+        endIdx = filtered.size
+    } else {
+        startIdx = when {
+            offset == null -> (filtered.size - safeLimit).coerceAtLeast(0)
+            offset < 0 -> (filtered.size + offset).coerceAtLeast(0)
+            else -> filtered.indexOfFirst { it.step >= offset }.let { if (it < 0) filtered.size else it }
+        }
+        endIdx = (startIdx + safeLimit).coerceAtMost(filtered.size)
+    }
+
+    val includeReasoning = "reasoning" in include
+    val includeAttachments = "attachments" in include
+    val includeUsage = "usage" in include
+    val selected = filtered.subList(startIdx, endIdx).map { step ->
+        step.copy(
+            reasoning = if (includeReasoning) step.reasoning else null,
+            attachments = if (includeAttachments) step.attachments else emptyList(),
+            usage = if (includeUsage) step.usage else null,
+        )
+    }
+
+    return SubConversationStepSlice(
+        steps = selected,
+        totalSteps = all.size,
+        prevOffset = if (startIdx > 0) filtered[(startIdx - safeLimit).coerceAtLeast(0)].step else null,
+        nextOffset = if (endIdx < filtered.size) filtered[endIdx].step else null,
+    )
+}
+
+/**
+ * 「状态 + 最后一步」里的最后一步：只在最近一条用户消息之后的助手步骤里取，避免把上一轮的内容或主代理自己发的任务当成进展。
+ * [allowToolDetails] 为假（主代理没有免审批的「查看状态」权限）时只取最后一段正文，不暴露工具调用。
+ * 思考、附件、用量不带，要看用 `conversation_read`。
+ */
+internal fun lastSubConversationStep(
+    steps: List<SubConversationStep>,
+    allowToolDetails: Boolean,
+): SubConversationStep? {
+    val turn = steps.subList(steps.indexOfLast { it.type == "user" } + 1, steps.size)
+    val picked = if (allowToolDetails) {
+        turn.lastOrNull { it.type == "text" || it.type == "tool" }
+    } else {
+        turn.lastOrNull { it.type == "text" }
+    }
+    return picked?.copy(reasoning = null, attachments = emptyList(), usage = null)
+}
+
+/** 已经有结果的工具调用次数。`conversation_wait` 的步数按它的增量算：子代理一次并行调 3 个工具算 3 步。 */
+internal fun countFinishedToolCalls(dialogue: List<UIMessage>): Int = dialogue.sumOf { msg ->
+    msg.parts.count { part ->
+        (part is UIMessagePart.Tool && part.isExecuted) || (part is UIMessagePart.ServerTool && part.isFinished)
+    }
+}
+
+/** 后台完成通知与 `conversation_send` 同步返回里带的正文段数、文件清单条数上限 */
+internal const val SUB_AGENT_DIGEST_TEXT_SEGMENTS = 3
+internal const val SUB_AGENT_DIGEST_MAX_FILES = 30
+
+/** 复制自己为子代理时，挂在第一条主代理 user 消息上的系统通知（只在派发那一次出现）。 */
+internal const val SELF_FORK_SYSTEM_NOTE =
+    "【系统通知】本次会话已停用子代理派发与指挥功能（无法再创建或操控子代理）。"
+
+/** 复制自己为子代理的会话标题统一带 [Fork] 前缀，列表里会自动再加 🤖。 */
+internal fun String.withForkPrefix(): String = if (startsWith("[Fork]")) this else "[Fork] $this"
+
+private val SUB_AGENT_FILE_WRITE_TOOLS = setOf("workspace_write_file", "workspace_edit_file")
+
+/**
+ * 只挂在子代理会话里的工具：子代理用它给主代理留一条记录（中途的发现、偏离指示的决定、需要主代理确认的事等）。
+ * 记录就是这次工具调用本身，随本轮的结果一起交给主代理（后台完成通知、`conversation_send` 同步返回、
+ * `conversation_wait`、`conversation_read` 默认读取），不会打断或唤醒主代理。
+ * 名字以 `conversation_` 开头，入参因此不会把密钥代名词展开成真值（见 SecretKeySanitizer.shouldExpandToolInput）。
+ */
+const val SUB_AGENT_REPORT_TOOL_NAME = "conversation_report"
+
+/** 子代理用 [SUB_AGENT_REPORT_TOOL_NAME] 留给主代理的一条记录。[step] 与 `conversation_read` 的步骤编号一致。 */
+data class SubConversationNote(
+    val step: Int,
+    val text: String,
+)
+
+/** 从步骤里挑出成功记下的留言（原文，不截断）。 */
+internal fun subConversationNotesOf(steps: List<SubConversationStep>): List<SubConversationNote> =
+    steps.mapNotNull { step ->
+        if (step.type != "tool" || step.toolName != SUB_AGENT_REPORT_TOOL_NAME) return@mapNotNull null
+        // 只认工具确实记下的：被拒绝、报错（如内容为空）、还没执行的调用不算
+        val recorded = runCatching {
+            me.rerere.rikkahub.utils.JsonInstant.parseToJsonElement(step.toolOutput.orEmpty())
+                .jsonObject["recorded"]?.jsonPrimitive?.contentOrNull == "true"
+        }.getOrDefault(false)
+        if (!recorded) return@mapNotNull null
+        val text = runCatching {
+            me.rerere.rikkahub.utils.JsonInstant.parseToJsonElement(step.toolInput.orEmpty())
+                .jsonObject["message"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.trim()
+        if (text.isNullOrEmpty()) null else SubConversationNote(step = step.step, text = text)
+    }
+
+/** 本轮（最近一条用户消息之后）的留言，供 `conversation_wait` 与 `conversation_read` 默认读取使用。 */
+internal fun currentTurnSubConversationNotes(dialogue: List<UIMessage>): List<SubConversationNote> {
+    val lastUser = dialogue.indexOfLast { it.role == MessageRole.USER }
+    return subConversationNotesOf(buildSubConversationSteps(dialogue).filter { it.messagePosition > lastUser })
+}
+
+/**
+ * 子代理最近一轮（最近一条用户消息之后）的概要，供后台完成通知与 `conversation_send` 同步返回使用。
+ * 过程细节不在这里，要看用 `conversation_read`。
+ */
+internal data class SubConversationTurnDigest(
+    /** 本轮最后几段正文（时间正序）。被工具调用或思考隔开的正文各算一段 */
+    val textSegments: List<String>,
+    /** 本轮总共有几段正文 */
+    val totalTextSegments: Int,
+    /** 本轮发起的工具调用总数（不含给主代理留言的 [SUB_AGENT_REPORT_TOOL_NAME]） */
+    val toolCallCount: Int,
+    /**
+     * 本轮经 `workspace_write_file` / `workspace_edit_file` 成功写入或编辑的文件，按首次出现的顺序去重。
+     * 命令行（`workspace_shell` / `workspace_terminal`）里改的文件没有记录，不在其中。
+     */
+    val changedFiles: List<String>,
+    /** 本轮子代理留给主代理的记录 */
+    val notes: List<SubConversationNote> = emptyList(),
+    /** 本轮最后一次工具调用（完整入参与返回，不含留言工具）。本轮没有任何正文时用它顶替正文 */
+    val lastToolCall: SubConversationStep? = null,
+) {
+    val text: String? get() = textSegments.joinToString("\n\n").ifBlank { null }
+}
+
+internal fun buildSubConversationTurnDigest(
+    messages: List<UIMessage>,
+    maxTextSegments: Int = SUB_AGENT_DIGEST_TEXT_SEGMENTS,
+): SubConversationTurnDigest {
+    val dialogue = messages.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+    val lastUser = dialogue.indexOfLast { it.role == MessageRole.USER }
+    val turn = dialogue.subList(lastUser + 1, dialogue.size)
+    val turnSteps = buildSubConversationSteps(dialogue).filter { it.messagePosition > lastUser }
+
+    val segments = ArrayList<String>()
+    val pending = StringBuilder()
+    fun appendText(text: String) {
+        if (text.isEmpty()) return
+        if (pending.isNotEmpty()) pending.append('\n')
+        pending.append(text)
+    }
+    fun flush() {
+        val text = pending.toString().trim()
+        if (text.isNotEmpty()) segments += text
+        pending.clear()
+    }
+
+    var toolCallCount = 0
+    val changedFiles = LinkedHashSet<String>()
+    turn.forEach { msg ->
+        msg.parts.forEach { part ->
+            when (part) {
+                is UIMessagePart.Text -> appendText(part.text)
+                is UIMessagePart.Tool -> {
+                    if (part.toolName != SUB_AGENT_REPORT_TOOL_NAME) toolCallCount++
+                    // 声明为正文显示的工具调用（插件 / MCP 显示声明）按正文算，与 UIMessage.toText 一致
+                    val shownAsText = part.displayText()?.takeIf { it.isNotBlank() }
+                    if (shownAsText != null) appendText(shownAsText) else flush()
+                    if (part.toolName in SUB_AGENT_FILE_WRITE_TOOLS) {
+                        writtenFilePathOf(part)?.let(changedFiles::add)
+                    }
+                }
+                is UIMessagePart.ServerTool -> {
+                    toolCallCount++
+                    flush()
+                }
+                else -> flush()
+            }
+        }
+        flush()
+    }
+
+    return SubConversationTurnDigest(
+        textSegments = segments.takeLast(maxTextSegments.coerceAtLeast(1)),
+        totalTextSegments = segments.size,
+        toolCallCount = toolCallCount,
+        changedFiles = changedFiles.toList(),
+        notes = subConversationNotesOf(turnSteps),
+        lastToolCall = turnSteps
+            .lastOrNull { it.type == "tool" && it.toolName != SUB_AGENT_REPORT_TOOL_NAME }
+            ?.copy(reasoning = null, attachments = emptyList(), usage = null),
+    )
+}
+
+/** 文件工具成功时返回的 JSON 里带 `path`；报错、被拒绝、被取消的调用没有，不算改过文件。 */
+private fun writtenFilePathOf(tool: UIMessagePart.Tool): String? {
+    val outputText = tool.output.firstNotNullOfOrNull { (it as? UIMessagePart.Text)?.text } ?: return null
+    return runCatching {
+        me.rerere.rikkahub.utils.JsonInstant.parseToJsonElement(outputText).jsonObject["path"]?.jsonPrimitive?.contentOrNull
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+}
+
+/** 后台完成通知里一个子代理的内容。 */
+internal data class CompletedSubAgentReport(
+    val childId: Uuid,
+    val logicalId: String,
+    val title: String,
+    val assistantName: String?,
+    val modelName: String?,
+    val status: String, // "completed" | "waiting_approval" | "failed" | "interrupted_by_user"
+    /** 本轮最后几段正文；没有正文时是对应状态的说明文字 */
+    val reply: String,
+    val totalTextSegments: Int = 0,
+    val includedTextSegments: Int = 0,
+    val toolCallCount: Int = 0,
+    val changedFiles: List<String> = emptyList(),
+    val notes: List<SubConversationNote> = emptyList(),
+    val lastToolCall: SubConversationStep? = null,
+    val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
+    val allowInspect: Boolean,
+    /** 能否带工具调用的入参与返回：与 `conversation_wait` 相同，需要免审批的「查看状态」权限 */
+    val allowToolDetails: Boolean = allowInspect,
+)
+
+/** 用比内容里最长的一串反引号更长的围栏包住原文，内容本身带代码块时也不会提前闭合。 */
+private fun StringBuilder.appendFenced(text: String) {
+    val longestRun = Regex("`+").findAll(text).maxOfOrNull { it.value.length } ?: 0
+    val fence = "`".repeat(maxOf(3, longestRun + 1))
+    appendLine(fence)
+    appendLine(text.trimEnd('\n'))
+    appendLine(fence)
+}
+
+/**
+ * 发给主代理的后台子代理通知正文。界面（`ChatMessageSubAgentNotification`）依赖其中三处写法，不要改：
+ * 开头的 [SUB_AGENT_NOTIFICATION_HEADER] / [SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER]、
+ * 每个子代理的 "### Sub-Agent `编号`" 标题、以及 "- Status: 状态" 行的开头。
+ */
+internal fun formatSubAgentNotification(reports: List<CompletedSubAgentReport>): String {
+    val hasInterruptOrError = reports.any { it.status != "completed" }
+    return buildString {
+        if (hasInterruptOrError) {
+            appendLine(SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER)
+            appendLine("The following background sub-agent task(s) spawned by this conversation have completed or paused due to an interruption/approval request:")
+        } else {
+            appendLine(SUB_AGENT_NOTIFICATION_HEADER)
+            appendLine("The following background sub-agent task(s) spawned by this conversation have finished execution:")
+        }
+        reports.forEach { r ->
+            appendLine()
+            append("### Sub-Agent `").append(r.logicalId).append("`: ").append(r.title)
+            if (!r.assistantName.isNullOrBlank()) {
+                append(" (Assistant: ").append(r.assistantName)
+                if (r.allowInspect && !r.modelName.isNullOrBlank()) {
+                    append(", Model: ").append(r.modelName)
+                }
+                append(")")
+            }
+            appendLine()
+            append("- Status: ").append(r.status)
+            // 工具调用只报总数（属于「查看状态」权限）；过程要看用 conversation_read
+            if (r.allowInspect) {
+                append(" · ").append(r.toolCallCount).append(if (r.toolCallCount == 1) " tool call" else " tool calls")
+            }
+            appendLine()
+            if (r.pendingApprovalTools.isNotEmpty()) {
+                appendLine("- Pending Tool Approval(s) (Call `conversation_approve` with `conversation_id=\"${r.logicalId}\"` and `approved=true/false` to approve or deny):")
+                r.pendingApprovalTools.forEach { pt ->
+                    appendLine("  - tool_call_id: `${pt.toolCallId}` | tool: `${pt.toolName}` | input: `${pt.input.replace("\n", " ").take(400)}`")
+                }
+            }
+            if (r.totalTextSegments > r.includedTextSegments && r.includedTextSegments > 0) {
+                appendLine("- Output / Message (last ${r.includedTextSegments} of ${r.totalTextSegments} text segments from this turn):")
+            } else {
+                appendLine("- Output / Message:")
+            }
+            appendLine(r.reply.trim())
+            // 本轮一段正文都没有：带上最后一次工具调用（完整入参与返回，不截断），让主代理知道停在哪。
+            // 等主代理审批时上面已经列出待审批的调用，不重复
+            val lastTool = r.lastToolCall
+            if (r.includedTextSegments == 0 && r.status != "waiting_approval" && r.allowToolDetails && lastTool != null) {
+                appendLine()
+                appendLine("- Last tool call (the sub-agent wrote no text this turn; step ${lastTool.step}): `${lastTool.toolName.orEmpty()}`")
+                appendLine("Input:")
+                appendFenced(lastTool.toolInput.orEmpty())
+                val output = lastTool.toolOutput
+                if (output == null) {
+                    appendLine("Output: (none, the call did not finish)")
+                } else {
+                    appendLine("Output:")
+                    appendFenced(output)
+                }
+            }
+            if (r.notes.isNotEmpty()) {
+                appendLine()
+                appendLine("- Important notes marked during this turn (${r.notes.size}):")
+                r.notes.forEach { note ->
+                    appendLine("[step ${note.step}] ${note.text}")
+                }
+            }
+            if (r.allowInspect && r.changedFiles.isNotEmpty()) {
+                appendLine()
+                appendLine("- Files written/edited via file tools (${r.changedFiles.size}):")
+                r.changedFiles.take(SUB_AGENT_DIGEST_MAX_FILES).forEach { path ->
+                    appendLine("  - `$path`")
+                }
+                val more = r.changedFiles.size - SUB_AGENT_DIGEST_MAX_FILES
+                if (more > 0) appendLine("  - ... and $more more")
+            }
+        }
+    }.trim()
+}
+
+/**
+ * `conversation_wait` 是否该返回、为什么返回；还该继续等时返回 null。等一个与等一批是同一套规则：
+ * - "all_settled"：等的子代理都不在运行了；
+ * - "needs_attention"：其中有一个需要主代理处理（等主代理审批 / 失败 / 被用户中断），不必等其他的；
+ * - "any_settled"：仅 [returnOnAny] 为真时——开始等待时还在运行的子代理里，有一个不在运行了（跑完或停下），不必等其他的。
+ *   开始等待时就已经停下的不算，否则带着一个已结束的子代理反复调用会每次都立即返回；
+ * - "steps_reached"：其中任意一个从开始等待起新完成的工具调用数达到 [steps]；
+ * - "timeout"：到时间了。
+ */
+internal fun subConversationWaitReturnReason(
+    statuses: List<String>,
+    newToolCalls: List<Int>,
+    steps: Int?,
+    timedOut: Boolean,
+    returnOnAny: Boolean = false,
+    wasRunningAtStart: List<Boolean> = emptyList(),
+): String? = when {
+    statuses.none { it == "running" } -> "all_settled"
+    statuses.any { it == "waiting_approval" || it == "failed" || it == "interrupted_by_user" } -> "needs_attention"
+    returnOnAny && statuses.indices.any { i ->
+        wasRunningAtStart.getOrElse(i) { false } && statuses[i] != "running"
+    } -> "any_settled"
+    steps != null && newToolCalls.any { it >= steps } -> "steps_reached"
+    timedOut -> "timeout"
+    else -> null
+}
+
+/** 子代理在 `conversation_wait` 返回那一刻的状态与最后一步。 */
+data class SubConversationOutcome(
+    val conversationId: Uuid,
+    val title: String,
+    /** "running" | "completed" | "waiting_approval" | "waiting_user_approval" | "failed" | "interrupted_by_user" | "paused" */
+    val status: String,
+    val processingStatus: String?,
+    val totalSteps: Int,
+    /** 从开始等待起新完成的工具调用数 */
+    val newToolCalls: Int,
+    val lastStep: SubConversationStep?,
+    val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
+    val assistantName: String? = null,
+    val modelName: String? = null,
+    /** 本轮子代理留给主代理的记录 */
+    val notes: List<SubConversationNote> = emptyList(),
+)
+
+data class SubConversationWaitResult(
+    val reason: String,
+    val elapsedMs: Long,
+    val outcomes: List<SubConversationOutcome>,
+)
 
 private val inputTransformers by lazy {
     listOf(
@@ -723,21 +1307,10 @@ class ChatService(
     private val activeWaitingSubAgentReaders = ConcurrentHashMap<Uuid, AtomicInteger>()
     private val parentSubAgentNotifyJobs = ConcurrentHashMap<Uuid, Job>()
     private val subAgentWatchJobs = ConcurrentHashMap<Uuid, Job>()
+    // stopGenerationNow 留在后台的收尾任务；该会话的下一轮开始前会先等它结束
+    private val stopCleanupJobs = ConcurrentHashMap<Uuid, Job>()
     private val subAgentTurnErrors = ConcurrentHashMap<Uuid, String>()
     private val subAgentStoppedByUser = ConcurrentHashMap.newKeySet<Uuid>()
-
-    private data class CompletedSubAgentReport(
-        val childId: Uuid,
-        val logicalId: String,
-        val title: String,
-        val assistantName: String?,
-        val modelName: String?,
-        val status: String, // "completed" | "waiting_approval" | "failed" | "interrupted_by_user"
-        val reply: String,
-        val toolSteps: List<SubConversationStepSummary>,
-        val pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
-        val allowInspect: Boolean,
-    )
 
     init {
         // 监听各助手的子代理并发上限变化：用户调高并发数时，立刻唤醒正在排队的子代理
@@ -888,6 +1461,28 @@ class ChatService(
         sessionManager.getOrCreate(conversationId).initialize { loaded }
     }
 
+    /**
+     * 批量获取子代理会话的轻量摘要（优先复用内存中已初始化的活跃 session，其余只查数据库元信息列，
+     * 不反序列化 `nodes` 也不创建常驻 `ConversationSession`）。
+     */
+    suspend fun getSubConversationSummaries(ids: Collection<Uuid>): Map<Uuid, Conversation> {
+        if (ids.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Uuid, Conversation>(ids.size)
+        val missing = ArrayList<Uuid>()
+        for (id in ids) {
+            val active = sessionManager.get(id)?.takeIf { it.isInitialized }?.state?.value
+            if (active != null) {
+                result[id] = active
+            } else {
+                missing.add(id)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            result.putAll(conversationRepo.getConversationSummariesByIds(missing))
+        }
+        return result
+    }
+
     // ---- 发送消息 ----
 
     fun getMessageQueueFlow(conversationId: Uuid): StateFlow<MessageQueueState> =
@@ -1001,6 +1596,8 @@ class ChatService(
             keepAliveInBackground = answer,
         ) {
             try {
+                // 上一轮若是被 stopGenerationNow 打断的，先等它的后台收尾结束，避免收尾与本轮互相覆写
+                stopCleanupJobs[conversationId]?.join()
                 // 必须先从数据库完成会话初始化，彻底隔离全局「当前助手」状态：
                 // 防止空闲回收后后台唤醒（如子代理跑完回调主代理）拿到占位空壳，把原会话 assistantId 与历史覆写洗白。
                 ensureInitialized(session)
@@ -1432,6 +2029,7 @@ class ChatService(
                                 logicalId = logicalId,
                                 replyDeferred = completionDeferred,
                                 allowInspect = parentAssistant?.subAgentAllowInspect ?: true,
+                                allowToolDetails = parentAssistant?.let { it.subAgentAllowInspect && !it.subAgentApproveInspect } ?: true,
                             )
                         }
                         try {
@@ -1598,9 +2196,12 @@ class ChatService(
                                 parts = listOf(UIMessagePart.Text(notifyText)),
                             )
                         }
+                        val pollContext = currentCoroutineContext()
                         while (true) {
                             val next = synchronized(session) {
-                                session.messageQueue.takeNext()
+                                // 已被停止 / 打断的这一轮不能再取走排队消息：取消与入队都在同一把锁内，
+                                // 打断之后才入队的消息属于下一轮
+                                if (pollContext.isActive) session.messageQueue.takeNext() else null
                             } ?: break
                             val processed = preprocessUserInputParts(next.parts, assistant, conversationId = conversationId)
                             steered += UIMessage(
@@ -2786,6 +3387,56 @@ class ChatService(
     // suppressedByParentAgent = true 表示由主代理主动调用 conversation_stop / delete / interrupt 停止，无需再发中断通知给主代理；
     // suppressedByParentAgent = false 表示由人类用户在 UI 手动点击停止，若为后台子代理需通知主代理“已被用户中断”。
     suspend fun stopGeneration(conversationId: Uuid, suppressedByParentAgent: Boolean = false) {
+        // 只发取消信号并把收尾丢到后台：工具可能不响应取消，join 住会让 UI 的停止按钮、悬浮窗、
+        // Web 与插件的停止全部卡死。「等任务退出 + 补写被打断工具的状态」由 stopCleanupJobs 在后台完成。
+        stopGenerationNow(conversationId, suppressedByParentAgent)
+    }
+
+    /**
+     * 阻塞版停止：取消后等生成任务真正退出再补写被打断工具的状态。
+     * [timeoutMs] 为空表示一直等；非空时超时返回 false（调用方据此决定是否继续，例如删除子代理时放弃删除）。
+     */
+    suspend fun stopGenerationAndWait(
+        conversationId: Uuid,
+        suppressedByParentAgent: Boolean = false,
+        timeoutMs: Long? = null,
+    ): Boolean {
+        val jobs = cancelGenerationJobs(conversationId, suppressedByParentAgent)
+        if (jobs.isEmpty()) return true
+        val joined = if (timeoutMs == null) {
+            jobs.forEach { it.join() }
+            true
+        } else {
+            withTimeoutOrNull(timeoutMs) {
+                jobs.forEach { it.join() }
+                true
+            } ?: false
+        }
+        if (!joined) return false
+        finishInterruptedPendingTools(conversationId)
+        return true
+    }
+
+    /**
+     * 立即停止：发出取消信号后马上返回，不等生成任务真正退出（任务可能卡在不响应取消的工具或落库收尾上）。
+     * 「等任务退出 + 补写被打断工具的状态」留在后台完成，该会话的下一轮开始前会先等它结束。
+     * 供主代理的 `conversation_stop` 与 `conversation_send(interrupt=true)` 使用。
+     */
+    fun stopGenerationNow(conversationId: Uuid, suppressedByParentAgent: Boolean = false) {
+        val jobs = cancelGenerationJobs(conversationId, suppressedByParentAgent)
+        if (jobs.isEmpty()) return
+        val previousCleanup = stopCleanupJobs[conversationId]
+        val cleanup = appScope.launch(start = CoroutineStart.LAZY) {
+            previousCleanup?.join()
+            jobs.joinAll()
+            finishInterruptedPendingTools(conversationId)
+        }
+        stopCleanupJobs[conversationId] = cleanup
+        cleanup.invokeOnCompletion { stopCleanupJobs.remove(conversationId, cleanup) }
+        cleanup.start()
+    }
+
+    private fun cancelGenerationJobs(conversationId: Uuid, suppressedByParentAgent: Boolean): List<Job> {
         synchronized(subAgentNotificationLock) {
             parentSubAgentNotifyJobs.remove(conversationId)?.cancel()
             if (suppressedByParentAgent) {
@@ -2795,14 +3446,11 @@ class ChatService(
                 subAgentStoppedByUser.add(conversationId)
             }
         }
-        val session = sessionManager.get(conversationId) ?: return
-        val jobs = synchronized(session) {
+        val session = sessionManager.get(conversationId) ?: return emptyList()
+        return synchronized(session) {
             session.messageQueue.pause()
             session.cancelJobs()
         }
-        if (jobs.isEmpty()) return
-        jobs.forEach { it.join() }
-        finishInterruptedPendingTools(conversationId)
     }
 
     // ---- 子对话（Sub-Agent）操控与实时状态 ----
@@ -2830,13 +3478,25 @@ class ChatService(
             }
     }
 
-    fun getConversationRuntimeStatus(conversationId: Uuid): Pair<String, String?> {
-        val session = sessionManager.get(conversationId) ?: return "idle" to null
-        val isGen = session.isGenerating ||
-            session.submittingMessage != null ||
-            session.messageQueue.state.value.messages.isNotEmpty()
-        val conv = session.state.value
+    /**
+     * @param persisted 调用方已从数据库读出的会话。会话停止生成约 5 秒后会被移出内存（或只剩未初始化的占位壳），
+     * 这时内存里没有消息可看；不传它的话，停在待审批 / 失败 / 被中断的子代理都会被报成 idle。
+     */
+    fun getConversationRuntimeStatus(conversationId: Uuid, persisted: Conversation? = null): Pair<String, String?> {
+        val session = sessionManager.get(conversationId)
+        val conv = session?.takeIf { it.isInitialized }?.state?.value
+            ?: persisted
+            ?: session?.state?.value
+            ?: return "idle" to null
         val pendingTools = extractPendingApprovalTools(conv)
+        val queueState = session?.messageQueue?.state?.value
+        val isGen = isSubConversationBusy(
+            isGenerating = session?.isGenerating == true,
+            isSubmitting = session?.submittingMessage != null,
+            queuedCount = queueState?.messages?.size ?: 0,
+            queuePaused = queueState?.paused == true,
+            hasPendingApproval = pendingTools.isNotEmpty(),
+        )
         val lastMsg = conv.currentMessages.lastOrNull()
         val hasFailedError = subAgentTurnErrors.containsKey(conversationId) ||
             (lastMsg?.role == MessageRole.ASSISTANT && lastMsg.toText().startsWith("⚠️ 子代理执行失败:"))
@@ -2851,10 +3511,65 @@ class ChatService(
             }
             hasFailedError -> "failed"
             wasInterruptedByUser -> "interrupted_by_user"
-            session.messageQueue.state.value.paused -> "paused"
+            queueState?.paused == true -> "paused"
             else -> "idle"
         }
-        return status to session.processingStatus.value
+        return status to session?.processingStatus?.value
+    }
+
+    /** 带着 [reply] 的排队消息是否因会话停在待审批工具上而发不出去（与 [dispatchNextQueuedMessage] 的判断一致）。 */
+    private fun isQueuedReplyBlockedByApproval(
+        session: ConversationSession,
+        reply: CompletableDeferred<String?>,
+    ): Boolean {
+        if (session.getJob() != null || session.submittingMessage != null) return false
+        if (session.messageQueue.state.value.messages.none { it.reply === reply }) return false
+        return session.state.value.currentMessages.any { message ->
+            message.parts.any { it is UIMessagePart.Tool && it.isPending }
+        }
+    }
+
+    /**
+     * 复制自己为子代理时，用父对话当前的消息树生成子代理的初始消息节点：
+     * - `task`：砍掉最后一条 user 节点及其后的所有节点（历史止于上一条助手消息）；
+     * - `full`：保留全部，但末尾助手消息里**未执行**的工具部件（含本次派发调用本身与其他并行调用）一律删掉，
+     *   删到没有内容时整条砍掉。
+     * 每个节点只取当前选中的分支，节点 id 重新生成，附件深拷贝（避免父对话删除时连带删掉子代理还在用的文件）。
+     */
+    private fun buildSelfForkNodes(parent: Conversation, mode: String): List<MessageNode> {
+        val nodes = parent.messageNodes
+        val kept: List<MessageNode> = if (mode == "full") {
+            val last = nodes.lastOrNull()
+            if (last == null) {
+                emptyList()
+            } else {
+                val current = last.currentMessage
+                val keptParts = current.parts.filterNot { part ->
+                    part is UIMessagePart.Tool && !part.isExecuted
+                }
+                val hasContent = keptParts.any { part ->
+                    part !is UIMessagePart.Text || part.text.isNotBlank()
+                }
+                if (hasContent) {
+                    nodes.dropLast(1) + last.copy(messages = listOf(current.copy(parts = keptParts)))
+                } else {
+                    nodes.dropLast(1)
+                }
+            }
+        } else {
+            val lastUserIndex = nodes.indexOfLast { it.role == MessageRole.USER }
+            if (lastUserIndex <= 0) emptyList() else nodes.subList(0, lastUserIndex)
+        }
+        return kept.map { node ->
+            val current = node.currentMessage
+            MessageNode(
+                id = Uuid.random(),
+                messages = listOf(
+                    current.copy(parts = current.parts.map { part -> part.copyWithForkedFileUrl() })
+                ),
+                selectIndex = 0,
+            )
+        }
     }
 
     /**
@@ -2872,6 +3587,11 @@ class ChatService(
         timeoutMs: Long = 60_000L,
         interrupt: Boolean = false,
         maxStepsOverride: Int? = null,
+        // "task" / "full"：复制主对话上下文作为新子代理的初始历史（复制自己为子代理）；null 表示普通新建
+        forkContext: String? = null,
+        // 为真时（主代理的 conversation_send）：需要开新一轮而并发名额已满就抛 SubAgentConcurrencyLimitException，不排队。
+        // 为假时（插件接口）保持原行为：照常发送，名额满了在并发池里排队
+        rejectWhenAtCapacity: Boolean = false,
     ): SubConversationSendResult {
         require(message.isNotBlank()) { "message must not be blank" }
         require(targetConversationId != parentConversationId) {
@@ -2930,6 +3650,27 @@ class ChatService(
         }
         val subEnabledSkills = resolvedSubAssistant.enabledSkills
 
+        // 并发上限：本条消息需要开新一轮（新建子代理，或目标既没在运行也没停在待审批）时先占名额，占不到直接拒绝。
+        // 给运行中的子代理插话 / 打断改派不需要新名额；停在待审批的子代理消息只会排队，等审批处理完再说
+        if (rejectWhenAtCapacity) {
+            val existingSession = sessionManager.get(targetId)
+            val alreadyBusy = existingSession?.getJob() != null || existingSession?.submittingMessage != null
+            val blockedByApproval = !isCreatingNew &&
+                getOrLoadConversation(targetId)?.currentMessages?.any { msg ->
+                    msg.parts.any { it is UIMessagePart.Tool && it.isPending }
+                } == true
+            if (!alreadyBusy && !blockedByApproval) {
+                val admission = subAgentConcurrencyPool.tryAdmit(
+                    parentId = parentConversationId,
+                    childId = targetId,
+                    limit = parentStoredAssistant.subAgentMaxConcurrency,
+                )
+                if (!admission.admitted) {
+                    throw SubAgentConcurrencyLimitException(admission.limit, admission.occupied)
+                }
+            }
+        }
+
         val targetSession = sessionManager.getOrCreate(targetId)
         // 持有引用计数，防止 5 秒空闲定时器在排队或刚创建期间将子代理会话从内存卸载
         targetSession.acquire()
@@ -2964,8 +3705,10 @@ class ChatService(
                         Conversation(
                             id = targetId,
                             assistantId = resolvedSubAssistant.id,
-                            title = title?.trim()?.ifBlank { null } ?: fallbackTitle,
-                            messageNodes = emptyList(),
+                            title = (title?.trim()?.ifBlank { null } ?: fallbackTitle).let {
+                                if (forkContext != null) it.withForkPrefix() else it
+                            },
+                            messageNodes = forkContext?.let { buildSelfForkNodes(parentConversation, it) } ?: emptyList(),
                             customSystemPrompt = if (resolvedSubAssistant.id == parentConversation.assistantId) {
                                 parentConversation.customSystemPrompt
                             } else {
@@ -2986,9 +3729,11 @@ class ChatService(
 
                 // 确保子对话配置了最新工具/步数限制状态，并立即落库防止成为未持久化空壳
                 val existingChild = targetSession.state.value
-                val updatedChildTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+                val updatedChildTitle = (title?.trim()?.takeIf { it.isNotEmpty() }
                     ?: existingChild.title.takeIf { it.isNotBlank() && !it.startsWith("Sub-", ignoreCase = true) }
-                    ?: "子代理-$resolvedLogicalId"
+                    ?: "子代理-$resolvedLogicalId").let {
+                    if (forkContext != null) it.withForkPrefix() else it
+                }
                 val baseChildConfig = existingChild.config ?: me.rerere.rikkahub.data.model.ConversationConfig(
                     chatModelId = resolvedSubModel?.id ?: resolvedSubAssistant.chatModelId,
                     reasoningLevel = resolvedSubAssistant.reasoningLevel,
@@ -3023,6 +3768,10 @@ class ChatService(
                     targetSession.initialize { updatedChild.copy(newConversation = false) }
                 }
                 childPersistedOrExisting = true
+                if (forkContext != null) {
+                    // 复制过来的历史在父对话里已经整理过，避免在子代理里被重复整理进同一个记忆库
+                    runCatching { memoryConsolidationScheduler.onConversationForked(targetSession.state.value) }
+                }
                 resolvedLogicalId
             }
 
@@ -3036,28 +3785,70 @@ class ChatService(
             subAgentTurnErrors.remove(targetId)
             subAgentStoppedByUser.remove(targetId)
 
-            if (interrupt && targetSession.isGenerating) {
-                stopGeneration(targetId, suppressedByParentAgent = true)
+            // 打断只发取消信号，不等旧一轮退出；新消息会在旧一轮退出后作为新一轮发出
+            val didInterrupt = interrupt && targetSession.isGenerating
+            if (didInterrupt) {
+                stopGenerationNow(targetId, suppressedByParentAgent = true)
             }
 
-            val slotAcquiredDeferred = subAgentConcurrencyPool.registerSlotAcquiredSignal(targetId)
             val replyDeferred = CompletableDeferred<String?>()
             replyDeferred.invokeOnCompletion {
-                subAgentConcurrencyPool.unregisterSlotAcquiredSignal(targetId, slotAcquiredDeferred)
-                slotAcquiredDeferred.complete(Unit)
+                subAgentConcurrencyPool.releaseReservation(parentConversationId, targetId)
                 targetSession.release()
                 Unit
             }
             releaseHandledByReply = true
 
-            synchronized(targetSession) {
+            // 入队后立即尝试开新一轮。本条消息仍留在队列里，说明没能开成：
+            // 目标正在运行（会在它下一个步骤边界作为插话并入）、停在待审批，或打断后旧一轮尚未退出
+            val startedOwnTurn = synchronized(targetSession) {
                 targetSession.messageQueue.resume()
                 targetSession.messageQueue.enqueue(
-                    parts = listOf(UIMessagePart.Text(message)),
+                    parts = if (forkContext != null) {
+                        // 只在派发自己那一次挂系统通知；后续追问走正常路径，不带
+                        listOf(UIMessagePart.Text(SELF_FORK_SYSTEM_NOTE), UIMessagePart.Text(message))
+                    } else {
+                        listOf(UIMessagePart.Text(message))
+                    },
                     answer = true,
                     reply = replyDeferred,
                 )
                 dispatchNextQueuedMessage(targetId)
+                targetSession.messageQueue.state.value.messages.none { it.reply === replyDeferred }
+            }
+
+            // 本条消息没有（或尚未）作为独立一轮跑完时的返回：登记后台通知后立即带当前状态返回，不阻塞主代理
+            fun backgroundResult(): SubConversationSendResult {
+                val delivery = when {
+                    // 打断后本条消息会开新一轮；旧一轮收尾前的瞬时状态（残留的待审批 / 已取消）不代表本条消息
+                    didInterrupt -> null
+                    isQueuedReplyBlockedByApproval(targetSession, replyDeferred) -> "blocked_by_approval"
+                    targetSession.messageQueue.state.value.messages.any { it.reply === replyDeferred } -> "queued"
+                    else -> null
+                }
+                registerBackgroundSubAgentWatch(
+                    parentConversationId = parentConversationId,
+                    targetId = targetId,
+                    logicalId = logicalId,
+                    replyDeferred = replyDeferred,
+                    allowInspect = parentEffectiveAssistant.subAgentAllowInspect,
+                    allowToolDetails = parentEffectiveAssistant.subAgentAllowInspect && !parentEffectiveAssistant.subAgentApproveInspect,
+                )
+                val (status, procStatus) = getConversationRuntimeStatus(targetId)
+                return SubConversationSendResult(
+                    conversationId = targetId,
+                    logicalId = logicalId,
+                    title = targetSession.state.value.title,
+                    status = if (status == "idle" || didInterrupt) "running" else status,
+                    timedOut = false,
+                    reply = null,
+                    pendingApprovalTools = extractPendingApprovalTools(targetSession.state.value, settings),
+                    processingStatus = procStatus,
+                    assistantId = childAssistant.id,
+                    assistantName = childAssistantName,
+                    modelName = childModelName,
+                    delivery = delivery,
+                )
             }
 
             // 等待几毫秒确保后台协程已将 USER 消息写入会话并落库，杜绝异步返回瞬间 total_messages == 0
@@ -3071,37 +3862,14 @@ class ChatService(
                 }
             }
 
-            if (!wait) {
-                registerBackgroundSubAgentWatch(
-                    parentConversationId = parentConversationId,
-                    targetId = targetId,
-                    logicalId = logicalId,
-                    replyDeferred = replyDeferred,
-                    allowInspect = parentEffectiveAssistant.subAgentAllowInspect,
-                )
-                val (status, procStatus) = getConversationRuntimeStatus(targetId)
-                return SubConversationSendResult(
-                    conversationId = targetId,
-                    logicalId = logicalId,
-                    title = targetSession.state.value.title,
-                    status = if (status == "idle") "running" else status,
-                    timedOut = false,
-                    reply = null,
-                    toolSteps = extractRecentToolSteps(targetSession.state.value),
-                    pendingApprovalTools = extractPendingApprovalTools(targetSession.state.value, settings),
-                    processingStatus = procStatus,
-                    assistantId = childAssistant.id,
-                    assistantName = childAssistantName,
-                    modelName = childModelName,
-                )
+            // 不等待；或本条消息没有开成新一轮（给运行中的子代理插话、停在待审批）：排上队就返回，绝不陪等。
+            // 打断也一样立即返回：旧一轮退出后本条消息会作为新一轮在后台发出，完成后由后台通知主代理。
+            if (!wait || !startedOwnTurn || didInterrupt) {
+                return backgroundResult()
             }
 
-            // 当存在并发排队限制时，排队等待槽位的时间不计入子代理自身的执行超时时间
-            while (!slotAcquiredDeferred.isCompleted && !replyDeferred.isCompleted) {
-                delay(50)
-            }
-
-            val boundedTimeout = timeoutMs.coerceIn(1_000L, 600_000L)
+            // 等待时长完全由模型给出的 timeout_sec 决定：没有默认值，宿主也不设上限
+            val boundedTimeout = timeoutMs.coerceAtLeast(1_000L)
             var wasCancelled = false
             var turnError: String? = null
             val completedReply = withTimeoutOrNull(boundedTimeout) {
@@ -3147,6 +3915,7 @@ class ChatService(
                     logicalId = logicalId,
                     replyDeferred = replyDeferred,
                     allowInspect = parentEffectiveAssistant.subAgentAllowInspect,
+                    allowToolDetails = parentEffectiveAssistant.subAgentAllowInspect && !parentEffectiveAssistant.subAgentApproveInspect,
                 )
             }
 
@@ -3163,17 +3932,21 @@ class ChatService(
                 .lastOrNull { it.role == MessageRole.ASSISTANT }
                 ?.toText()
 
-            val finalReply = when (finalStatus) {
-                "failed" -> latestAssistantText?.takeIf { it.isNotBlank() } ?: "⚠️ 子代理执行失败: ${realError ?: "未知错误"}"
+            // 同一套状态说明套两份正文：整轮全部正文（插件接口沿用）与只含最后几段的（给主代理的 conversation_send）
+            fun replyWith(text: String?, completedText: String?): String? = when (finalStatus) {
+                "failed" -> text?.takeIf { it.isNotBlank() } ?: "⚠️ 子代理执行失败: ${realError ?: "未知错误"}"
                 "interrupted_by_user" -> buildString {
                     appendLine("⚠️ 子代理已被用户手动中断停止。")
-                    if (!latestAssistantText.isNullOrBlank()) {
+                    if (!text.isNullOrBlank()) {
                         appendLine("中断前已生成内容：")
-                        append(latestAssistantText)
+                        append(text)
                     }
                 }.trim()
-                else -> completedReply?.takeIf { it.isNotBlank() } ?: latestAssistantText
+                else -> completedText?.takeIf { it.isNotBlank() } ?: text
             }
+            val digest = buildSubConversationTurnDigest(latestChild.currentMessages)
+            val finalReply = replyWith(latestAssistantText, completedReply)
+            val recentReply = replyWith(digest.text, digest.text ?: completedReply)
 
             pluginBridge.emit("subagent.status", buildJsonObject {
                 put("conversationId", targetId.toString())
@@ -3190,7 +3963,13 @@ class ChatService(
                 status = finalStatus,
                 timedOut = isRunningOrUserApprovalTimeout,
                 reply = finalReply,
-                toolSteps = extractRecentToolSteps(latestChild),
+                recentReply = recentReply,
+                totalTextSegments = digest.totalTextSegments,
+                includedTextSegments = digest.textSegments.size,
+                toolCallCount = digest.toolCallCount,
+                changedFiles = digest.changedFiles,
+                notes = digest.notes,
+                lastToolCall = digest.lastToolCall,
                 pendingApprovalTools = pendingApprovals,
                 processingStatus = procStatus,
                 assistantId = childAssistant.id,
@@ -3204,6 +3983,8 @@ class ChatService(
             throw t
         }
         } catch (t: Throwable) {
+            // 这次发送没能走完：归还可能还没转为正式占用的预占名额（已经开跑的不受影响）
+            subAgentConcurrencyPool.releaseReservation(parentConversationId, targetId)
             if (!childPersistedOrExisting && isCreatingNew) {
                 rollbackReservedChildConversationId(parentConversationId, targetId)
             }
@@ -3381,6 +4162,7 @@ class ChatService(
                 logicalId = logicalId,
                 replyDeferred = completionDeferred,
                 allowInspect = parentAssistant.subAgentAllowInspect,
+                allowToolDetails = parentAssistant.subAgentAllowInspect && !parentAssistant.subAgentApproveInspect,
             )
             return SubConversationApproveResult(
                 conversationId = targetConversationId,
@@ -3392,7 +4174,8 @@ class ChatService(
             )
         }
 
-        val boundedTimeout = timeoutMs.coerceIn(1_000L, 600_000L)
+        // 等待时长完全由模型给出的 timeout_sec 决定：没有默认值，宿主也不设上限
+        val boundedTimeout = timeoutMs.coerceAtLeast(1_000L)
         val completedText = withTimeoutOrNull(boundedTimeout) {
             runCatching { completionDeferred.await() }.getOrNull()
         }
@@ -3406,6 +4189,7 @@ class ChatService(
                 logicalId = logicalId,
                 replyDeferred = completionDeferred,
                 allowInspect = parentAssistant.subAgentAllowInspect,
+                allowToolDetails = parentAssistant.subAgentAllowInspect && !parentAssistant.subAgentApproveInspect,
             )
         }
         val finalReply = completedText ?: latestAfterWait.currentMessages
@@ -3475,7 +4259,6 @@ class ChatService(
         roles: Set<MessageRole>? = null,
         include: Set<String> = DEFAULT_SUB_CONVERSATION_READ_INCLUDE,
         toolCallIds: Set<String>? = null,
-        maxChars: Int = 12_000,
     ): SubConversationReadResult {
         if (waitMs > 0L) {
             waitForSubConversations(listOf(targetConversationId), waitMs, waitAll = true)
@@ -3488,7 +4271,7 @@ class ChatService(
         val childAssistant = settings.getAssistantOf(conversation)
         val childModel = settings.getChatModelOf(conversation)
 
-        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId)
+        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId, conversation)
         val dialogue = conversation.currentMessages.filter {
             it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT
         }
@@ -3499,7 +4282,6 @@ class ChatService(
             roles = roles,
             include = include,
             toolCallIds = toolCallIds,
-            maxChars = maxChars,
         )
 
         return SubConversationReadResult(
@@ -3520,22 +4302,163 @@ class ChatService(
     }
 
     /**
-     * 为 `conversation_read_json` 兜底工具拉取子代理的完整对话区对象与实时状态快照。
+     * 供 `conversation_wait` 工具等待一个或一批子代理，返回原因见 [subConversationWaitReturnReason]。
+     * 无论因为什么返回，都给出每个子代理那一刻的状态与最后一步；[timeoutMs] 为 0 时只看一眼、不等待。
+     */
+    suspend fun waitForSubConversationProgress(
+        targetIds: List<Uuid>,
+        timeoutMs: Long,
+        steps: Int? = null,
+        allowToolDetails: Boolean = true,
+        // 为真时：开始等待时还在运行的子代理里有一个停下就返回，不等其他的
+        returnOnAny: Boolean = false,
+    ): SubConversationWaitResult {
+        val startedAt = System.currentTimeMillis()
+        // 子代理停止生成约 5 秒后会被移出内存，这之后只能从数据库看它；定期重读，避免拿着过时的内容判断状态
+        val persisted = HashMap<Uuid, Conversation?>()
+        val persistedAt = HashMap<Uuid, Long>()
+        suspend fun current(id: Uuid): Conversation? {
+            sessionManager.get(id)?.takeIf { it.isInitialized }?.state?.value?.let { return it }
+            val now = System.currentTimeMillis()
+            if (id !in persistedAt || now - persistedAt.getValue(id) > 3_000L) {
+                persisted[id] = getOrLoadConversation(id)
+                persistedAt[id] = now
+            }
+            return persisted[id]
+        }
+        fun dialogueOf(conversation: Conversation?): List<UIMessage> = conversation?.currentMessages
+            ?.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+            .orEmpty()
+        // 已结束的会话运行状态是 idle，对主代理来说就是这一轮跑完了
+        fun statusOf(id: Uuid, conversation: Conversation?): Pair<String, String?> =
+            getConversationRuntimeStatus(id, conversation).let { (status, proc) ->
+                (if (status == "idle") "completed" else status) to proc
+            }
+
+        val baseline = HashMap<Uuid, Int>()
+        val wasRunningAtStart = targetIds.map { id ->
+            val conversation = current(id)
+            baseline[id] = countFinishedToolCalls(dialogueOf(conversation))
+            statusOf(id, conversation).first == "running"
+        }
+
+        val safeTimeout = timeoutMs.coerceAtLeast(0L)
+        var reason = "timeout"
+        while (true) {
+            val snapshots = targetIds.map { id -> id to current(id) }
+            val elapsed = System.currentTimeMillis() - startedAt
+            val decided = subConversationWaitReturnReason(
+                statuses = snapshots.map { (id, conv) -> statusOf(id, conv).first },
+                newToolCalls = snapshots.map { (id, conv) ->
+                    countFinishedToolCalls(dialogueOf(conv)) - baseline.getValue(id)
+                },
+                steps = steps,
+                timedOut = elapsed >= safeTimeout,
+                returnOnAny = returnOnAny,
+                wasRunningAtStart = wasRunningAtStart,
+            )
+            if (decided != null) {
+                reason = decided
+                break
+            }
+            delay((safeTimeout - elapsed).coerceIn(1L, 200L))
+        }
+
+        val settings = settingsStore.awaitLoaded()
+        val outcomes = targetIds.mapNotNull { id ->
+            // 返回前重新取一次最新内容，不用等待期间的缓存
+            val conversation = getOrLoadConversation(id) ?: return@mapNotNull null
+            val dialogue = dialogueOf(conversation)
+            val stepList = buildSubConversationSteps(dialogue)
+            val (status, procStatus) = statusOf(id, conversation)
+            SubConversationOutcome(
+                conversationId = id,
+                title = conversation.title.ifBlank { "Untitled" },
+                status = status,
+                processingStatus = procStatus,
+                totalSteps = stepList.size,
+                newToolCalls = (countFinishedToolCalls(dialogue) - baseline.getValue(id)).coerceAtLeast(0),
+                lastStep = lastSubConversationStep(stepList, allowToolDetails),
+                notes = currentTurnSubConversationNotes(dialogue),
+                pendingApprovalTools = extractPendingApprovalTools(conversation, settings),
+                assistantName = settings.getAssistantOf(conversation).name.ifBlank {
+                    context.getString(R.string.assistant_page_default_assistant)
+                },
+                modelName = settings.getChatModelOf(conversation)?.displayName,
+            )
+        }
+        return SubConversationWaitResult(
+            reason = reason,
+            elapsedMs = System.currentTimeMillis() - startedAt,
+            outcomes = outcomes,
+        )
+    }
+
+    /**
+     * 供 `conversation_read` 工具按「步」读取子代理当前的状态与内容，立即返回、不等待子代理。
+     * 取哪一段见 [sliceSubConversationSteps]。
+     */
+    suspend fun readSubConversationSteps(
+        targetConversationId: Uuid,
+        offset: Int? = null,
+        limit: Int = 5,
+        roles: Set<MessageRole>? = null,
+        include: Set<String> = emptySet(),
+        toolCallIds: Set<String>? = null,
+    ): SubConversationStepReadResult {
+        val conversation = getOrLoadConversation(targetConversationId)
+            ?: error("Conversation not found: $targetConversationId")
+
+        val settings = settingsStore.awaitLoaded()
+        val childAssistant = settings.getAssistantOf(conversation)
+        val childModel = settings.getChatModelOf(conversation)
+        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId, conversation)
+        val dialogue = conversation.currentMessages.filter {
+            it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT
+        }
+        val sliced = sliceSubConversationSteps(
+            dialogue = dialogue,
+            offset = offset,
+            limit = limit,
+            roles = roles,
+            include = include,
+            toolCallIds = toolCallIds,
+        )
+
+        return SubConversationStepReadResult(
+            conversationId = conversation.id,
+            title = conversation.title.ifBlank { "Untitled" },
+            status = status,
+            processingStatus = procStatus,
+            totalMessages = dialogue.size,
+            totalSteps = sliced.totalSteps,
+            steps = sliced.steps,
+            prevOffset = sliced.prevOffset,
+            nextOffset = sliced.nextOffset,
+            pendingApprovalTools = extractPendingApprovalTools(conversation, settings),
+            assistantId = childAssistant.id,
+            assistantName = childAssistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) },
+            modelName = childModel?.displayName,
+            notes = if (offset == null && toolCallIds.isNullOrEmpty()) {
+                currentTurnSubConversationNotes(dialogue)
+            } else {
+                emptyList()
+            },
+        )
+    }
+
+    /**
+     * 为 `conversation_read_json` 兜底工具拉取子代理的完整对话区对象与实时状态快照（立即返回、不等待子代理）。
      */
     suspend fun loadSubConversationJsonSnapshot(
         targetConversationId: Uuid,
-        waitMs: Long = 0L,
     ): SubConversationJsonSnapshot {
-        if (waitMs > 0L) {
-            waitForSubConversations(listOf(targetConversationId), waitMs, waitAll = true)
-        }
-
         val conversation = getOrLoadConversation(targetConversationId)
             ?: error("Conversation not found: $targetConversationId")
         val settings = settingsStore.awaitLoaded()
         val childAssistant = settings.getAssistantOf(conversation)
         val childModel = settings.getChatModelOf(conversation)
-        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId)
+        val (status, procStatus) = getConversationRuntimeStatus(targetConversationId, conversation)
 
         return SubConversationJsonSnapshot(
             conversation = conversation,
@@ -3741,6 +4664,8 @@ class ChatService(
         logicalId: String,
         replyDeferred: CompletableDeferred<String?>,
         allowInspect: Boolean,
+        // 通知里能否带工具调用的入参与返回（本轮没有正文时的最后一次工具调用）
+        allowToolDetails: Boolean,
     ) {
         synchronized(subAgentNotificationLock) {
             pendingBackgroundSubAgents.getOrPut(parentConversationId) { linkedSetOf() }.add(targetId)
@@ -3835,25 +4760,22 @@ class ChatService(
                     else -> "completed"
                 }
 
+                // 通知里只带本轮最后几段正文；中途的过渡话、工具调用过程由主代理按需用 conversation_read 看
+                val digest = buildSubConversationTurnDigest(latestChild.currentMessages)
+                val recentText = digest.text
                 val finalReply = when (reportStatus) {
-                    "waiting_approval" -> {
-                        latestAssistantText?.takeIf { it.isNotEmpty() }
-                            ?: "(子代理正在等待主代理审批工具调用)"
-                    }
-                    "failed" -> {
-                        latestAssistantText?.takeIf { it.isNotEmpty() }
-                            ?: "⚠️ 子代理执行失败: ${recordedError ?: "未知错误"}"
-                    }
+                    "waiting_approval" -> recentText ?: "(子代理正在等待主代理审批工具调用)"
+                    "failed" -> recentText ?: "⚠️ 子代理执行失败: ${recordedError ?: "未知错误"}"
                     "interrupted_by_user" -> buildString {
                         appendLine("⚠️ 子代理运行已被人类用户手动中断停止。")
-                        if (!latestAssistantText.isNullOrEmpty()) {
+                        if (recentText != null) {
                             appendLine("中断前已生成内容：")
-                            append(latestAssistantText)
+                            append(recentText)
                         }
                     }.trim()
                     else -> {
-                        completedReply?.takeIf { it.isNotBlank() }
-                            ?: latestAssistantText?.takeIf { it.isNotEmpty() }
+                        recentText
+                            ?: completedReply?.takeIf { it.isNotBlank() }
                             ?: "(无文本回复)"
                     }
                 }
@@ -3876,9 +4798,15 @@ class ChatService(
                     modelName = childModel?.displayName,
                     status = reportStatus,
                     reply = finalReply,
-                    toolSteps = if (allowInspect) extractRecentToolSteps(latestChild) else emptyList(),
+                    totalTextSegments = digest.totalTextSegments,
+                    includedTextSegments = digest.textSegments.size,
+                    toolCallCount = digest.toolCallCount,
+                    changedFiles = digest.changedFiles,
+                    notes = digest.notes,
+                    lastToolCall = digest.lastToolCall,
                     pendingApprovalTools = pendingApprovalTools,
                     allowInspect = allowInspect,
+                    allowToolDetails = allowToolDetails,
                 )
 
                 val shouldSchedule = synchronized(subAgentNotificationLock) {
@@ -3918,48 +4846,7 @@ class ChatService(
         }
         if (reports.isEmpty()) return null
 
-        val hasInterruptOrError = reports.any { it.status != "completed" }
-        val header = if (hasInterruptOrError) {
-            SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER
-        } else {
-            SUB_AGENT_NOTIFICATION_HEADER
-        }
-
-        return buildString {
-            appendLine(header)
-            if (hasInterruptOrError) {
-                appendLine("The following background sub-agent task(s) spawned by this conversation have completed or paused due to an interruption/approval request:")
-            } else {
-                appendLine("The following background sub-agent task(s) spawned by this conversation have finished execution:")
-            }
-            reports.forEach { r ->
-                appendLine()
-                append("### Sub-Agent `").append(r.logicalId).append("`: ").append(r.title)
-                if (!r.assistantName.isNullOrBlank()) {
-                    append(" (Assistant: ").append(r.assistantName)
-                    if (r.allowInspect && !r.modelName.isNullOrBlank()) {
-                        append(", Model: ").append(r.modelName)
-                    }
-                    append(")")
-                }
-                appendLine()
-                appendLine("- Status: ${r.status}")
-                if (r.pendingApprovalTools.isNotEmpty()) {
-                    appendLine("- Pending Tool Approval(s) (Call `conversation_approve` with `conversation_id=\"${r.logicalId}\"` and `approved=true/false` to approve or deny):")
-                    r.pendingApprovalTools.forEach { pt ->
-                        appendLine("  - tool_call_id: `${pt.toolCallId}` | tool: `${pt.toolName}` | input: `${pt.input.replace("\n", " ").take(400)}`")
-                    }
-                }
-                if (r.allowInspect && r.toolSteps.isNotEmpty()) {
-                    val toolSummary = r.toolSteps.joinToString(", ") {
-                        "${it.toolName}${if (it.isPendingApproval) "(pending_approval)" else if (it.isExecuted) "" else "(cancelled)"}"
-                    }
-                    appendLine("- Tool Steps (${r.toolSteps.size}): $toolSummary")
-                }
-                appendLine("- Output / Message:")
-                appendLine(r.reply.trim())
-            }
-        }.trim()
+        return formatSubAgentNotification(reports)
     }
 
     private fun scheduleParentSubAgentNotification(parentId: Uuid) {
@@ -4030,11 +4917,17 @@ class ChatService(
     suspend fun deleteSubConversation(
         parentConversationId: Uuid?,
         targetConversationId: Uuid,
-    ) {
+        // 为空表示一直等到该子代理真正停止（UI 手动删除，行为不变）；
+        // 非空时超时就不删并返回 false，避免删库后旧轮的收尾又把会话写回来变成幽灵会话。
+        stopTimeoutMs: Long? = null,
+    ): Boolean {
         require(targetConversationId != parentConversationId) {
             "Cannot delete the current parent conversation itself"
         }
-        stopGeneration(targetConversationId, suppressedByParentAgent = true)
+        if (!stopGenerationAndWait(targetConversationId, suppressedByParentAgent = true, timeoutMs = stopTimeoutMs)) {
+            Log.w(TAG, "deleteSubConversation: $targetConversationId still finishing its cancelled turn, skipping delete")
+            return false
+        }
 
         val targetConv = getOrLoadConversation(targetConversationId)
         val effectiveParentId = parentConversationId ?: targetConv?.config?.parentConversationId
@@ -4077,22 +4970,22 @@ class ChatService(
         sessionManager.get(targetConversationId)?.updateConversation(
             Conversation.ofId(targetConversationId, newConversation = true)
         )
+        return true
     }
 
-    private fun extractRecentToolSteps(conversation: Conversation): List<SubConversationStepSummary> {
-        val lastAssistant = conversation.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
-            ?: return emptyList()
-        return lastAssistant.getTools().map { tool ->
-            SubConversationStepSummary(
-                toolCallId = tool.toolCallId,
-                toolName = tool.toolName,
-                inputPreview = tool.input.replace("\n", " ").take(120),
-                isExecuted = tool.isExecuted,
-                isPendingApproval = tool.isPending,
-            )
-        }
-    }
 }
+
+/**
+ * 子对话是否算「正在运行」。排队中的消息只有真的能被发出时才算：
+ * 队列已暂停（被停止 / 报错后）或会话停在待审批工具上时，排队消息发不出去，不能让状态一直显示 running。
+ */
+internal fun isSubConversationBusy(
+    isGenerating: Boolean,
+    isSubmitting: Boolean,
+    queuedCount: Int,
+    queuePaused: Boolean,
+    hasPendingApproval: Boolean,
+): Boolean = isGenerating || isSubmitting || (queuedCount > 0 && !queuePaused && !hasPendingApproval)
 
 const val SUB_AGENT_NOTIFICATION_HEADER = "[System Notification: Background Sub-Agent Completed]"
 const val SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER = "[System Notification: Background Sub-Agent Interrupted]"

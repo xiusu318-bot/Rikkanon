@@ -16,7 +16,9 @@ import kotlin.uuid.Uuid
  * - 排队等待者在取消/异常路径上在 [NonCancellable] 下清理队列与可能刚分配的槽位，并立即取消自身 [CompletableDeferred]，
  *   防止后续 release 唤醒已死协程造成永久槽位泄漏；
  * - 严格 FIFO：队列非空时新任务不可插队；当并发上限被动态调高时，优先唤醒队列头部等待者，并支持外部主动触发 [refreshAllWaitQueues]；
- * - 支持同一子代理多次/并发注册槽位获取通知，旧请求完成时仅清理自己的信号，不误删新请求信号。
+ * - 支持同一子代理多次/并发注册槽位获取通知，旧请求完成时仅清理自己的信号，不误删新请求信号；
+ * - [tryAdmit] 供主代理的 `conversation_send` 在发送前原子地检查并预占名额：名额已满时直接拒绝而不是排队。
+ *   等待队列只为不经过 `conversation_send` 的入口兜底（用户在界面上直接给子代理发消息、待审批的子代理被批准后恢复执行）。
  */
 internal class SubAgentConcurrencyPool {
     private data class Waiter(
@@ -29,6 +31,47 @@ internal class SubAgentConcurrencyPool {
     private val activeChildren = HashMap<Uuid, LinkedHashSet<Uuid>>()
     private val waitQueues = HashMap<Uuid, ArrayDeque<Waiter>>()
     private val slotAcquiredSignals = ConcurrentHashMap<Uuid, CopyOnWriteArrayList<CompletableDeferred<Unit>>>()
+
+    // 已被 tryAdmit 放行、但对应的那一轮还没进入 withSlot 的子代理。单独用一把普通锁保护，
+    // 这样释放预占（协程完成回调里调用）不需要挂起。
+    private val reservationLock = Any()
+    private val reservedChildren = HashMap<Uuid, LinkedHashSet<Uuid>>()
+
+    /** [tryAdmit] 的结果：[admitted] 为假时 [occupied] 是当前占着名额的子代理（运行中、排队中、已预占）。 */
+    data class Admission(val admitted: Boolean, val limit: Int, val occupied: List<Uuid>)
+
+    /**
+     * 为 [childId] 即将开始的新一轮检查并预占一个名额。
+     * - 它已经占着名额（运行中 / 排队中 / 已预占）时直接放行，不重复计数；
+     * - 运行中 + 排队中 + 已预占的数量达到 [limit] 时拒绝；
+     * - 放行后名额处于「预占」状态，直到该子代理进入 [withSlot]（转为正式占用）或调用 [releaseReservation]。
+     */
+    suspend fun tryAdmit(parentId: Uuid, childId: Uuid, limit: Int): Admission = mutex.withLock {
+        val safeLimit = limit.coerceAtLeast(1)
+        synchronized(reservationLock) {
+            val occupied = LinkedHashSet<Uuid>()
+            activeChildren[parentId]?.let(occupied::addAll)
+            waitQueues[parentId]?.forEach { occupied.add(it.childId) }
+            reservedChildren[parentId]?.let(occupied::addAll)
+            when {
+                childId in occupied -> Admission(true, safeLimit, occupied.toList())
+                occupied.size >= safeLimit -> Admission(false, safeLimit, occupied.toList())
+                else -> {
+                    reservedChildren.getOrPut(parentId) { LinkedHashSet() }.add(childId)
+                    Admission(true, safeLimit, occupied.toList() + childId)
+                }
+            }
+        }
+    }
+
+    /** 归还尚未转为正式占用的预占名额（那一轮没能开始，或已经结束）；没有预占时什么都不做。 */
+    fun releaseReservation(parentId: Uuid, childId: Uuid) {
+        synchronized(reservationLock) {
+            val set = reservedChildren[parentId] ?: return
+            set.remove(childId)
+            if (set.isEmpty()) reservedChildren.remove(parentId)
+        }
+    }
 
     fun registerSlotAcquiredSignal(childId: Uuid): CompletableDeferred<Unit> {
         val deferred = CompletableDeferred<Unit>()
@@ -60,6 +103,8 @@ internal class SubAgentConcurrencyPool {
     ): T {
         var alreadyHeld = false
         val waiter: Waiter? = mutex.withLock {
+            // 这一轮真的开始了：预占转为下面的正式占用（或排队）
+            releaseReservation(parentId, childId)
             val limit = getMaxConcurrency().coerceAtLeast(1)
             // 先按最新上限尽可能唤醒已在排队的旧任务，防止新任务插队，也让调大上限立即生效
             drainWaitersLocked(parentId, limit)

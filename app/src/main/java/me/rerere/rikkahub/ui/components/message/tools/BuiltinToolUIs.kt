@@ -484,7 +484,11 @@ object ConversationSendToolUI : ToolUIRenderer {
         val assistantName = content.getStringContent("assistant_name")
         val modelName = content.getStringContent("model")
         val reply = content.getStringContent("reply")
-        val stepsCount = content.jsonObjectOrNull?.get("tool_steps")?.let { it as? JsonArray }?.size ?: 0
+        // 新格式只带总数 tool_calls；旧消息里是逐条列出的 tool_steps
+        val stepsCount = content.jsonObjectOrNull?.get("tool_calls")
+            ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull?.toInt() }
+            ?: content.jsonObjectOrNull?.get("tool_steps")?.let { it as? JsonArray }?.size
+            ?: 0
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = buildString {
@@ -583,6 +587,75 @@ object ConversationReadJsonToolUI : ToolUIRenderer {
         }
         Text(
             text = summaryText,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+        )
+    }
+}
+
+/**
+ * 等待子代理 (`conversation_wait`): 标题展示等待对象, 摘要展示返回原因与各子代理状态
+ */
+object ConversationWaitToolUI : ToolUIRenderer {
+    override val toolName: String = "conversation_wait"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Message02
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val ids = (context.arguments.jsonObjectOrNull?.get("conversation_ids") as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+            .orEmpty()
+        return if (ids.isEmpty()) "等待子代理 [全部运行中]" else "等待子代理 [${ids.joinToString(", ")}]"
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = context.content != null
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val content = context.content ?: return
+        val reason = when (content.getStringContent("reason")) {
+            "all_settled" -> "全部结束"
+            "needs_attention" -> "需要处理"
+            "any_settled" -> "有子代理停下"
+            "steps_reached" -> "步数到了"
+            "timeout" -> "到时间"
+            "no_running_sub_agents" -> "没有在运行的子代理"
+            else -> null
+        }
+        val statuses = (content.jsonObjectOrNull?.get("conversations") as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { item ->
+                val id = item.getStringContent("conversation_id") ?: return@mapNotNull null
+                "$id: ${item.getStringContent("status") ?: "?"}"
+            }
+            .orEmpty()
+        Text(
+            text = (listOfNotNull(reason) + statuses).joinToString(" · "),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+        )
+    }
+}
+
+/**
+ * 子代理标记重点 (`conversation_report`): 只出现在子代理会话里, 摘要展示标记内容
+ */
+object ConversationReportToolUI : ToolUIRenderer {
+    override val toolName: String = "conversation_report"
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Message02
+
+    @Composable
+    override fun title(context: ToolUIContext): String = "标记重点"
+
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        !context.arguments.getStringContent("message").isNullOrBlank()
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val message = context.arguments.getStringContent("message") ?: return
+        Text(
+            text = message,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
         )

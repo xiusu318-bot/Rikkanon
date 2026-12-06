@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -83,6 +85,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
@@ -1132,11 +1135,6 @@ private fun TopBarFollowerActions(
             vm.reconcileSubAgents()
         }
     }
-    LaunchedEffect(childIds) {
-        childIds.forEach { childId ->
-            vm.ensureSubConversationLoaded(childId)
-        }
-    }
     val conversationJobs by vm.conversationJobs.collectAsStateWithLifecycle(initialValue = emptyMap())
     var showSubAgentPanel by remember(conversation.id) { mutableStateOf(false) }
     var showTerminalPanel by remember(conversation.id) { mutableStateOf(false) }
@@ -1160,45 +1158,79 @@ private fun TopBarFollowerActions(
         settings.mcpServers.associate { it.commonOptions.name to it.id }
     }
 
-    val subAgentItems = childIds.map { childId ->
-        val childFlow = remember(childId) { vm.getSubConversationFlow(childId) }
-        val childConv by childFlow.collectAsStateWithLifecycle()
-        val isRunning = childId in conversationJobs
-        val childAssistant = remember(settings, childConv.assistantId, childConv.config) {
-            settings.getAssistantOf(childConv)
+    // 仅对正在运行中的子代理建立实时流订阅，避免 50+ 个空闲 [Fork] 副本全量常驻堆内存并在切回前台时集体重新订阅
+    val runningChildIds = remember(childIds, conversationJobs) {
+        childIds.filter { it in conversationJobs }
+    }
+    val liveRunningConvs = buildMap<Uuid, Conversation>(runningChildIds.size) {
+        runningChildIds.forEach { childId ->
+            androidx.compose.runtime.key(childId) {
+                val childFlow = remember(childId) { vm.getSubConversationFlow(childId) }
+                val childConv by childFlow.collectAsStateWithLifecycle()
+                put(childId, childConv)
+            }
         }
-        val childModel = remember(settings, childConv.assistantId, childConv.config) {
-            settings.getChatModelOf(childConv)
+    }
+    var subAgentSummaries by remember(conversation.id) {
+        mutableStateOf<Map<Uuid, Conversation>>(emptyMap())
+    }
+    LaunchedEffect(childIds, runningChildIds, showSubAgentPanel, peekingChildId) {
+        if (childIds.isEmpty()) {
+            if (subAgentSummaries.isNotEmpty()) subAgentSummaries = emptyMap()
+        } else {
+            subAgentSummaries = vm.getSubConversationSummaries(childIds)
         }
-        val pendingUserApprovalCount = remember(childConv.messageNodes, childAssistant, mcpServerNameToId) {
-            childConv.currentMessages
-                .flatMap { it.parts }
-                .filterIsInstance<UIMessagePart.Tool>()
-                .count { tool ->
-                    tool.isPending && (
-                        childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
-                            !childAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
-                        )
-                }
+    }
+
+    val subAgentItems = remember(
+        childIds,
+        liveRunningConvs,
+        subAgentSummaries,
+        conversationJobs,
+        settings,
+        mcpServerNameToId,
+        conversation.config,
+        assistant,
+    ) {
+        childIds.map { childId ->
+            val childConv = liveRunningConvs[childId] ?: subAgentSummaries[childId]
+            val isRunning = childId in conversationJobs
+            val childAssistant = if (childConv != null) {
+                settings.getAssistantOf(childConv)
+            } else {
+                assistant
+            }
+            val childModel = childConv?.let { settings.getChatModelOf(it) }
+            val pendingUserApprovalCount = if (childConv != null && childConv.messageNodes.isNotEmpty()) {
+                childConv.currentMessages
+                    .flatMap { it.parts }
+                    .filterIsInstance<UIMessagePart.Tool>()
+                    .count { tool ->
+                        tool.isPending && (
+                            childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
+                                !childAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
+                            )
+                    }
+            } else {
+                0
+            }
+            val rawTitle = childConv?.title?.trim().orEmpty()
+            val baseTitle = when {
+                rawTitle.isBlank() || rawTitle.startsWith("Sub-", ignoreCase = true) ->
+                    "子代理-${childId.toString().take(4)}"
+                else -> rawTitle
+            }
+            val logicalId = conversation.resolveLogicalSubAgentId(childId).takeIf { it.startsWith("sub_") }
+            SubAgentItemStatus(
+                childId = childId,
+                logicalId = logicalId,
+                title = baseTitle,
+                assistantName = childAssistant.name.ifBlank { "默认助手" },
+                modelName = childModel?.displayName,
+                isRunning = isRunning,
+                pendingUserApprovalCount = pendingUserApprovalCount,
+            )
         }
-        val rawTitle = childConv.title.trim()
-        val baseTitle = when {
-            rawTitle.isBlank() || rawTitle.startsWith("Sub-", ignoreCase = true) ->
-                "子代理-${childId.toString().take(4)}"
-            else -> rawTitle
-        }
-        val logicalId = remember(conversation.config, childId) {
-            conversation.resolveLogicalSubAgentId(childId).takeIf { it.startsWith("sub_") }
-        }
-        SubAgentItemStatus(
-            childId = childId,
-            logicalId = logicalId,
-            title = baseTitle,
-            assistantName = childAssistant.name.ifBlank { "默认助手" },
-            modelName = childModel?.displayName,
-            isRunning = isRunning,
-            pendingUserApprovalCount = pendingUserApprovalCount,
-        )
     }
 
     LaunchedEffect(childIds.size) {
@@ -1912,6 +1944,8 @@ private fun WorkspaceTerminalsPeekSheet(
     }
 }
 
+private const val SUB_AGENT_PEEK_TEXT_PREVIEW_CHARS = 3_000
+
 @Composable
 private fun SubAgentPeekSheet(
     childId: Uuid,
@@ -1921,6 +1955,18 @@ private fun SubAgentPeekSheet(
     onBackToList: (() -> Unit)? = null,
     onOpenFullPage: () -> Unit,
 ) {
+    androidx.compose.runtime.DisposableEffect(childId) {
+        vm.addSubConversationReference(childId)
+        onDispose {
+            vm.removeSubConversationReference(childId)
+        }
+    }
+    var isLoaded by remember(childId) { mutableStateOf(false) }
+    LaunchedEffect(childId) {
+        vm.ensureSubConversationLoaded(childId)
+        isLoaded = true
+    }
+
     val childFlow = remember(childId) { vm.getSubConversationFlow(childId) }
     val childConv by childFlow.collectAsStateWithLifecycle()
     val statusFlow = remember(childId) { vm.getSubConversationProcessingStatusFlow(childId) }
@@ -1937,9 +1983,12 @@ private fun SubAgentPeekSheet(
     val mcpServerNameToId = remember(settings.mcpServers) {
         settings.mcpServers.associate { it.commonOptions.name to it.id }
     }
-    // 仅筛选出允许【用户审批】的待审批工具（只开主代理审批的工具不对用户弹出审批卡片）
-    val userApprovablePendingTools = remember(childConv.messageNodes, childAssistant, mcpServerNameToId) {
+    val messages = remember(childConv.messageNodes) {
         childConv.currentMessages
+    }
+    // 仅筛选出允许【用户审批】的待审批工具（只开主代理审批的工具不对用户弹出审批卡片）
+    val userApprovablePendingTools = remember(messages, childAssistant, mcpServerNameToId) {
+        messages
             .flatMap { it.parts }
             .filterIsInstance<UIMessagePart.Tool>()
             .filter { tool ->
@@ -1949,6 +1998,7 @@ private fun SubAgentPeekSheet(
                     )
             }
     }
+    val peekListState = rememberLazyListState()
 
     me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2024,59 +2074,31 @@ private fun SubAgentPeekSheet(
                 }
             }
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val messages = childConv.currentMessages
-                if (messages.isEmpty()) {
+            if (messages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
                     Text(
-                        text = "暂无消息",
+                        text = if (!isLoaded) "正在加载子代理消息…" else "暂无消息",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else {
-                    messages.forEach { msg ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (msg.role == MessageRole.USER) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = if (msg.role == MessageRole.USER) "主代理/用户指令" else "子代理回复",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                val tools = msg.getTools()
-                                if (tools.isNotEmpty()) {
-                                    Text(
-                                        text = "调用工具 (${tools.size}): " + tools.joinToString(", ") {
-                                            "${it.toolName}${if (it.isExecuted) "✓" else "…"}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.secondary,
-                                    )
-                                }
-                                val body = msg.toText().trim()
-                                if (body.isNotEmpty()) {
-                                    Text(
-                                        text = body,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                            }
-                        }
+                }
+            } else {
+                LazyColumn(
+                    state = peekListState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = messages,
+                        key = { it.id },
+                    ) { msg ->
+                        SubAgentPeekMessageCard(msg = msg)
                     }
                 }
             }
@@ -2180,6 +2202,68 @@ private fun SubAgentPeekSheet(
                 ) {
                     Text(if (isRunning) "打断并发送" else "发送")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubAgentPeekMessageCard(msg: UIMessage) {
+    val tools = remember(msg) { msg.getTools() }
+    val body = remember(msg) { msg.toText().trim() }
+    var expanded by remember(msg.id) { mutableStateOf(false) }
+    val isTruncated = body.length > SUB_AGENT_PEEK_TEXT_PREVIEW_CHARS
+    val displayedBody = remember(body, expanded, isTruncated) {
+        if (!isTruncated || expanded) {
+            body
+        } else {
+            body.substring(0, SUB_AGENT_PEEK_TEXT_PREVIEW_CHARS) + "…"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (msg.role == MessageRole.USER) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = if (msg.role == MessageRole.USER) "主代理/用户指令" else "子代理回复",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (tools.isNotEmpty()) {
+                Text(
+                    text = "调用工具 (${tools.size}): " + tools.joinToString(", ") {
+                        "${it.toolName}${if (it.isExecuted) "✓" else "…"}"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            if (displayedBody.isNotEmpty()) {
+                Text(
+                    text = displayedBody,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (isTruncated) {
+                Text(
+                    text = if (expanded) "收起长文本" else "展开全文（共 ${body.length} 字）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 2.dp),
+                )
             }
         }
     }

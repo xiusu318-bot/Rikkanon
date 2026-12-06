@@ -519,6 +519,12 @@ private fun createTerminalTool(
                     put("timedOut", result.timedOut)
                     put("incrementalOutput", incrementalWithNotice)
                     put("screenSnapshot", result.screenSnapshot)
+                    if (result.timedOut || result.status == "input_not_accepted") {
+                        put(
+                            "note",
+                            "已放弃本次等待，终端本身仍在运行；可用 list_only=true 或不带 input 的调用查看输出，或 kill=true 关闭。"
+                        )
+                    }
                 }.toString()
             )
         )

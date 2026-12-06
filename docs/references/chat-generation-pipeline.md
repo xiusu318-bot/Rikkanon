@@ -57,7 +57,7 @@ ChatService.sendMessage()
                     │       ├── SecretKeySanitizer 入站代名词展开（排除内部工具；写文件工具仅展开 GLOBAL，EXEC_ONLY 仅替换命令入参并在变动文件洗回/拉取未传参文件时追加提示）
                     │       ├── Tool.execute(args)
                     │       ├── SecretKeySanitizer 出站逐字段解包脱敏（含双层解码/反转归一化、探测整块置空熔断与零泄密格式诊断）
-                    │       ├── 超 32KB 输出截断并转存 filesDir/tool_outputs/{toolCallId}.txt（search_web 除外）
+                    │       ├── 超 32KB 输出截断并转存 filesDir/tool_outputs/{toolCallId}.txt（search_web、conversation_read、conversation_read_json、conversation_wait 除外）
                     │       └── tool.after 插件 Hook
                     ├── 写回工具结果（内联在 ASSISTANT 消息 parts 中）并发出 checkpoint = true 单事务增量更新尾部节点
                     ├── 若工具均声明 endTurn = true 且无 Steer 插话 → 结束本轮循环
@@ -108,6 +108,21 @@ onCompletion（正常完成 / 手动停止 / 异常中断）
 ### 双轨审批与增量持久化
 - 主对话工具支持免审批或人类用户 UI 审批；子代理工具支持逐工具配置 **`[用户]`** 与 **`[主代理]`** 双轨审批（主代理可通过 `conversation_approve` 审批子代理挂起工具）。
 - **单步增量落库（`ConversationRepository.checkpointConversation`）**：每次工具启动与完成时在单事务内仅 `REPLACE` 尾部脏 `MessageNode` 并更新会话 `update_at`；配合 `MessageNodeDAO` 针对超 2MB 节点的 256K `substr` 分片流式读取，确保超长多步工具链既不触发 `SQLiteBlobTooBigException`，也不会因进程被杀丢失已跑完的步骤。
+
+### 子代理结果回传
+
+子代理的结果有三条路回到主代理，都在 `ChatService` 里：
+
+| 途径 | 何时发生 | 内容 |
+|---|---|---|
+| `conversation_send` 同步返回 | `wait=true` 且子代理在 `timeout_sec` 内跑完 | 状态 + 本轮概要（`reply` / `tool_calls` / `files_changed`） |
+| 后台完成通知 | 同步等待超时、`wait=false`、给运行中的子代理插话之后，子代理跑完或需要处理时 | 作为一条 USER 消息发给主代理并唤醒它（`formatSubAgentNotification`），内容同上，另含待主代理审批的工具列表 |
+| `conversation_wait` | 主代理主动调用 | 每个子代理当前的状态与最后一步（`lastSubConversationStep`） |
+
+- **本轮概要（`buildSubConversationTurnDigest`）**：「本轮」指子代理收到最近一条用户消息之后。包含本轮最后 3 段正文（被工具调用或思考隔开的正文各算一段）、工具调用总数、经 `workspace_write_file` / `workspace_edit_file` 成功写入或编辑的文件（按路径去重，输出时最多列 30 个）。不逐个列出工具调用，过程由主代理用 `conversation_read` 按步查看；命令行里改的文件没有记录。工具调用总数与文件清单属于「查看状态」权限。
+- **通知的发送时机（`scheduleParentSubAgentNotification`）**：主代理空闲、且同一主对话下没有其他后台子代理还在运行时，把已完成的子代理合并成一条通知；有子代理需要主代理处理（等主代理审批 / 失败 / 被用户中断）时不等其他的。已被 `conversation_read` / `conversation_wait` 读到的结果视为已送达，不再通知。
+- **通知的固定写法**：界面（`ChatMessageSubAgentNotification`）靠开头的 `[System Notification: Background Sub-Agent …]`、每个子代理的 `### Sub-Agent` 加反引号编号、以及 `- Status: 状态` 行来识别与着色，改通知文本时这三处要保持不变。
+- **`conversation_wait` 的返回条件（`subConversationWaitReturnReason`）**：等的子代理全部停下、其中一个需要主代理处理、到时间、任意一个新完成的工具调用数达到 `steps`；`return_on_first=true` 时，开始等待时还在运行的任意一个停下也返回（`any_settled`）。
 
 ---
 

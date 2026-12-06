@@ -451,7 +451,7 @@ fun AssistantSubAgentPage(id: String) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "设置同一时间最多允许多少个子代理并发请求模型（最低为 1，默认为 2）。超出此数量的子代理任务会自动排队等待。",
+                        text = "设置同一时间最多允许多少个子代理并发请求模型（最低为 1，默认为 2）。已达上限时，主代理再派发或追问空闲的子代理会被直接拒绝并收到提示；在界面上直接发给子代理的消息、审批后恢复的任务仍会排队等待。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -646,6 +646,32 @@ private fun MainAgentPermissionsSheet(
                     headlineContent = { Text("删除子代理对话") },
                     supportingContent = {
                         Text("允许彻底删除已创建的子代理对话记录")
+                    },
+                )
+
+                switchItem(
+                    checked = assistant.subAgentAllowSelfFork,
+                    onCheckedChange = { enabled ->
+                        onUpdateAssistant(assistant.copy(subAgentAllowSelfFork = enabled))
+                    },
+                    leadingContent = {
+                        CardGroupIcon(
+                            icon = HugeIcons.Message02,
+                            containerColor = if (assistant.subAgentAllowSelfFork) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            contentColor = if (assistant.subAgentAllowSelfFork) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                    headlineContent = { Text("允许把自己作为子代理派发") },
+                    supportingContent = {
+                        Text("主代理可把当前对话的上下文复制成一个分身并直接指挥它；分身与主代理共用同一助手配置（模型 / 工具 / 技能 / 工作区 / 记忆库），token 按整段上下文计费")
                     },
                 )
             }
@@ -865,6 +891,38 @@ private fun SubAgentToolsSheet(
                                 Text("+", fontWeight = FontWeight.Bold)
                             }
                         }
+                    },
+                )
+            }
+
+            // 给主代理留言的工具：默认开启，只在该助手作为子代理运行时出现，始终免审批
+            CardGroup(
+                title = { Text("与主代理协作") }
+            ) {
+                val reportEnabled = targetAssistant.subAgentEnableReportTool
+                switchItem(
+                    checked = reportEnabled,
+                    onCheckedChange = { next ->
+                        onUpdateAssistant(targetAssistant.copy(subAgentEnableReportTool = next))
+                    },
+                    leadingContent = {
+                        CardGroupIcon(
+                            icon = HugeIcons.Message02,
+                            containerColor = if (reportEnabled) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            contentColor = if (reportEnabled) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                    headlineContent = { Text("给主代理留言") },
+                    supportingContent = {
+                        Text("子代理可随时记下需要主代理知道的事，随结果一起交给主代理")
                     },
                 )
             }

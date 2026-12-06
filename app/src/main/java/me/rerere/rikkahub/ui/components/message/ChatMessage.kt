@@ -706,8 +706,9 @@ private fun MessagePartsBlock(
                                 useCache = !loading,
                             )
                         }
-                        // 提升到 SelectionContainer 分支之外，避免流式结束（loading: true -> false）时整棵树重新跑同步解析
-                        val document = rememberMarkdownDocument(displayContent)
+                        // 提升到 SelectionContainer 分支之外，避免流式结束（loading: true -> false）时整棵树重新跑同步解析；
+                        // 流式期间不把每个中间前缀塞进全局缓存，防止冲掉历史消息的 AST 缓存
+                        val document = rememberMarkdownDocument(displayContent, useCache = !loading)
                         val textContent = @Composable {
                             val userTextColor = if (role == MessageRole.USER && customTypo != null) {
                                 me.rerere.rikkahub.ui.custom.resolveUIColor(customTypo.userBodyTextColorHex, colorScheme)

@@ -108,6 +108,8 @@ object ToolUIRegistry {
         ConversationSendToolUI,
         ConversationReadToolUI,
         ConversationReadJsonToolUI,
+        ConversationWaitToolUI,
+        ConversationReportToolUI,
         ConversationStopToolUI,
         ConversationApproveToolUI,
         EditFileToolUI,

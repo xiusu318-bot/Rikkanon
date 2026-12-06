@@ -530,11 +530,25 @@ class ConversationRepository(
     suspend fun getSubConversationsOfParent(parentId: Uuid): List<Conversation> {
         return conversationDAO.getConversationsReferencingParent(parentId.toString())
             .mapNotNull { entity ->
-                runCatching { conversationEntityToConversation(entity, emptyList()) }.getOrNull()
+                runCatching { conversationSummaryToConversation(entity) }.getOrNull()
             }
             .filter { conv ->
                 conv.id != parentId && conv.config?.parentConversationId == parentId
             }
+    }
+
+    /** 批量按 ID 查询轻量会话摘要（跳过 nodes 消息体），用于顶栏子代理列表与侧边栏树状展示，避免把大量 [Fork] 副本全量加载进内存。 */
+    suspend fun getConversationSummariesByIds(ids: Collection<Uuid>): Map<Uuid, Conversation> {
+        if (ids.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Uuid, Conversation>(ids.size)
+        ids.map { it.toString() }.distinct().chunked(500).forEach { chunk ->
+            conversationDAO.getLightConversationsByIds(chunk).forEach { entity ->
+                runCatching { conversationSummaryToConversation(entity) }
+                    .getOrNull()
+                    ?.let { conv -> result[conv.id] = conv }
+            }
+        }
+        return result
     }
 
     suspend fun updateConversationAssistant(conversationId: Uuid, assistantId: Uuid) {

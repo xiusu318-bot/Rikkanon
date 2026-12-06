@@ -19,8 +19,8 @@ import me.rerere.rikkahub.utils.JsonInstantPretty
 
 internal const val JSON_VIEW_DEFAULT_LINES = 150
 internal const val JSON_VIEW_MAX_LINES = 400
-internal const val JSON_VIEW_MAX_LINE_CHARS = 3_000
-internal const val JSON_VIEW_MAX_RESPONSE_CHARS = 24_000
+// 超过这个长度的行折成多个带行号的行，保证任何内容都能靠翻页读到（不截断）
+internal const val JSON_VIEW_WRAP_CHARS = 500
 internal const val JSON_VIEW_DEFAULT_CONTEXT_LINES = 2
 internal const val JSON_VIEW_MAX_CONTEXT_LINES = 10
 internal const val JSON_VIEW_DEFAULT_MAX_MATCHES = 20
@@ -350,21 +350,19 @@ internal fun resolveSubConversationJsonPath(root: JsonElement, rawPath: String?)
     return current
 }
 
-private fun formatJsonFileLine(lineNo: Int, rawLine: String): String {
-    val clipped = if (rawLine.length > JSON_VIEW_MAX_LINE_CHARS) {
-        rawLine.substring(0, JSON_VIEW_MAX_LINE_CHARS) +
-            "... [line truncated, total ${rawLine.length} chars]"
-    } else {
-        rawLine
-    }
-    return "$lineNo: $clipped"
-}
+/** 虚拟文件的一行。[continuation] 为真表示它是上一行折出来的续行。 */
+private class VirtualLine(val text: String, val continuation: Boolean)
+
+private fun formatJsonFileLine(lineNo: Int, line: VirtualLine): String =
+    if (line.continuation) "$lineNo+ ${line.text}" else "$lineNo: ${line.text}"
 
 /**
- * 将 JSON 对象视作带行号的格式化虚拟文本文件，支持：
- * - `jsonPath` 切出子树再阅读；
+ * 将 JSON 对象视作带行号的虚拟文本文件，支持：
+ * - `jsonPath` 切出子树再阅读；指到字符串时按其真实换行展开成文本行（而不是一整行带转义的 JSON 字符串）；
  * - `query` 关键字搜索（返回命中行号与上下文）；
- * - `startLine`（支持负数从末尾倒数）+ `lineCount` 行范围分页阅读，并带单行与总字符防爆保护。
+ * - `startLine`（支持负数从末尾倒数）+ `lineCount` 行范围分页阅读。
+ *
+ * 不做任何截断：超过 [JSON_VIEW_WRAP_CHARS] 的行折成多行并各自编号，一次返回多少完全由 `lineCount` 决定。
  */
 internal fun readVirtualJsonFile(
     root: JsonElement,
@@ -376,19 +374,43 @@ internal fun readVirtualJsonFile(
     maxMatches: Int = JSON_VIEW_DEFAULT_MAX_MATCHES,
 ): JsonObject {
     val target = resolveSubConversationJsonPath(root, jsonPath)
-    val prettyText = JsonInstantPretty.encodeToString(JsonElement.serializer(), target)
-    val lines = prettyText.split('\n')
+    val isStringTarget = target is JsonPrimitive && target.isString
+    val physicalLines = if (isStringTarget) {
+        (target as JsonPrimitive).content.split('\n')
+    } else {
+        JsonInstantPretty.encodeToString(JsonElement.serializer(), target).split('\n')
+    }
+    // physicalFirstLineNo[i] = 第 i 个原始行折行后的首个行号（1 起）
+    val physicalFirstLineNo = IntArray(physicalLines.size)
+    val lines = ArrayList<VirtualLine>(physicalLines.size)
+    physicalLines.forEachIndexed { idx, raw ->
+        physicalFirstLineNo[idx] = lines.size + 1
+        if (raw.length <= JSON_VIEW_WRAP_CHARS) {
+            lines.add(VirtualLine(raw, continuation = false))
+        } else {
+            var offset = 0
+            while (offset < raw.length) {
+                val end = minOf(offset + JSON_VIEW_WRAP_CHARS, raw.length)
+                lines.add(VirtualLine(raw.substring(offset, end), continuation = offset > 0))
+                offset = end
+            }
+        }
+    }
     val totalLines = lines.size
     val normalizedPath = jsonPath?.trim()?.takeIf { it.isNotEmpty() && it != "$" && it != "." } ?: "$"
+    val valueType = if (isStringTarget) "text" else "json"
 
     val trimmedQuery = query?.trim().orEmpty()
     if (trimmedQuery.isNotEmpty()) {
         val ctx = contextLines.coerceIn(0, JSON_VIEW_MAX_CONTEXT_LINES)
         val matchCap = maxMatches.coerceIn(1, JSON_VIEW_MAX_MATCHES)
-        val matchedLineNumbers = mutableListOf<Int>()
-        for (idx in lines.indices) {
-            if (lines[idx].contains(trimmedQuery, ignoreCase = true)) {
-                matchedLineNumbers.add(idx + 1)
+        // 在原始行上匹配再换算到折行后的行号，关键字跨在折行处也能搜到
+        val matchedLineNumbers = sortedSetOf<Int>()
+        physicalLines.forEachIndexed { idx, raw ->
+            var from = raw.indexOf(trimmedQuery, ignoreCase = true)
+            while (from >= 0) {
+                matchedLineNumbers.add(physicalFirstLineNo[idx] + from / JSON_VIEW_WRAP_CHARS)
+                from = raw.indexOf(trimmedQuery, from + 1, ignoreCase = true)
             }
         }
         val selectedMatches = matchedLineNumbers.take(matchCap)
@@ -405,38 +427,23 @@ internal fun readVirtualJsonFile(
         }
 
         val out = StringBuilder()
-        var truncated = matchedLineNumbers.size > selectedMatches.size
-        var shownMatchSetCount = 0
-        val matchedSet = selectedMatches.toHashSet()
-        outer@ for ((rangeIdx, range) in mergedRanges.withIndex()) {
-            if (rangeIdx > 0) {
-                if (out.length + 5 > JSON_VIEW_MAX_RESPONSE_CHARS) {
-                    truncated = true
-                    break@outer
-                }
-                out.append("---\n")
-            }
+        for ((rangeIdx, range) in mergedRanges.withIndex()) {
+            if (rangeIdx > 0) out.append("---\n")
             for (lineNo in range) {
-                val formatted = formatJsonFileLine(lineNo, lines[lineNo - 1])
-                if (out.isNotEmpty() && out.length + formatted.length + 1 > JSON_VIEW_MAX_RESPONSE_CHARS) {
-                    truncated = true
-                    break@outer
-                }
-                out.append(formatted).append('\n')
-                if (lineNo in matchedSet) {
-                    shownMatchSetCount++
-                }
+                out.append(formatJsonFileLine(lineNo, lines[lineNo - 1])).append('\n')
             }
         }
 
         return buildJsonObject {
             put("mode", "search")
             put("json_path", normalizedPath)
+            put("value_type", valueType)
             put("query", trimmedQuery)
             put("total_lines", totalLines)
             put("total_matches", matchedLineNumbers.size)
-            put("shown_matches", shownMatchSetCount)
-            put("truncated", truncated)
+            put("shown_matches", selectedMatches.size)
+            // 仅表示命中数超过了 max_matches，内容本身不截断
+            put("truncated", matchedLineNumbers.size > selectedMatches.size)
             put("content", out.toString().trimEnd('\n'))
         }
     }
@@ -452,6 +459,7 @@ internal fun readVirtualJsonFile(
         return buildJsonObject {
             put("mode", "lines")
             put("json_path", normalizedPath)
+            put("value_type", valueType)
             put("total_lines", totalLines)
             put("returned_start_line", resolvedStart)
             put("returned_end_line", totalLines)
@@ -460,34 +468,23 @@ internal fun readVirtualJsonFile(
         }
     }
 
-    val targetEnd = (resolvedStart + safeLineCount - 1).coerceAtMost(totalLines)
+    val actualEnd = (resolvedStart + safeLineCount - 1).coerceAtMost(totalLines)
     val out = StringBuilder()
-    var actualEnd = resolvedStart - 1
-    var truncatedByCharLimit = false
-
-    for (lineNo in resolvedStart..targetEnd) {
-        val formatted = formatJsonFileLine(lineNo, lines[lineNo - 1])
-        if (out.isNotEmpty() && out.length + formatted.length + 1 > JSON_VIEW_MAX_RESPONSE_CHARS) {
-            truncatedByCharLimit = true
-            break
-        }
-        out.append(formatted).append('\n')
-        actualEnd = lineNo
+    for (lineNo in resolvedStart..actualEnd) {
+        out.append(formatJsonFileLine(lineNo, lines[lineNo - 1])).append('\n')
     }
 
     val hasMore = actualEnd < totalLines
     return buildJsonObject {
         put("mode", "lines")
         put("json_path", normalizedPath)
+        put("value_type", valueType)
         put("total_lines", totalLines)
         put("returned_start_line", resolvedStart)
         put("returned_end_line", actualEnd)
         put("has_more", hasMore)
         if (hasMore) {
             put("next_start_line", actualEnd + 1)
-        }
-        if (truncatedByCharLimit) {
-            put("truncated_by_char_limit", true)
         }
         put("content", out.toString().trimEnd('\n'))
     }

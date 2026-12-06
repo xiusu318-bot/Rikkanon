@@ -67,7 +67,8 @@ class WorkspaceReminderTransformer(
                 distro = environment.distro,
                 cwd = ctx.workspaceCwd,
                 enabledTools = enabledTools,
-                subAgentEnabled = ctx.assistant.isSubAgentEnabled,
+                // 子代理会话（含复制出来的分身）拿不到子代理控制工具，不要在这里宣传
+                subAgentEnabled = ctx.assistant.isSubAgentEnabled && !ctx.pluginCtx.isSubAgent,
             )
         } else {
             buildWorkspacePrompt(
@@ -76,7 +77,8 @@ class WorkspaceReminderTransformer(
                 distro = readDistroName(workspaceId),
                 cwd = ctx.workspaceCwd,
                 enabledTools = enabledTools,
-                subAgentEnabled = ctx.assistant.isSubAgentEnabled,
+                // 子代理会话（含复制出来的分身）拿不到子代理控制工具，不要在这里宣传
+                subAgentEnabled = ctx.assistant.isSubAgentEnabled && !ctx.pluginCtx.isSubAgent,
             ) + buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
         }
         if (ctx.settings.enableAdvancedPrompt) {

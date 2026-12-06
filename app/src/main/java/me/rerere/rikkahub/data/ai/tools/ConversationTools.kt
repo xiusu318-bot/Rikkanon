@@ -29,10 +29,18 @@ import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.SUB_AGENT_DIGEST_MAX_FILES
+import me.rerere.rikkahub.service.SUB_AGENT_REPORT_TOOL_NAME
+import me.rerere.rikkahub.service.SubConversationNote
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalDate
-import me.rerere.workspace.WorkspaceShellStatus
 import kotlin.uuid.Uuid
+
+/**
+ * `conversation_delete` 等待子代理真正停止的最长时间。超时就不删：删库后旧轮的收尾仍可能把会话写回来，
+ * 变成幽灵会话。UI 手动删除不传这个值，行为不变（一直等到它真的停）。
+ */
+private const val SUB_AGENT_DELETE_STOP_TIMEOUT_MS = 5_000L
 
 /**
  * Tools that let the main assistant query past conversations AND spawn/communicate with bound sub-agent
@@ -52,6 +60,9 @@ fun createConversationTools(
     boundSubAgentIds: Set<Uuid> = emptySet(),
     settings: Settings? = null,
     assistant: me.rerere.rikkahub.data.model.Assistant? = null,
+    // TODO: 幽灵参数，目前没有任何地方使用（原先只用于在总览里拼每个子代理助手的可用工具列表，该列表已移除）。
+    //  暂时保留以免改动调用方，后续清理时连同 ChatToolFactory 的传参一起删掉。
+    @Suppress("UNUSED_PARAMETER")
     workspaceRepository: WorkspaceRepository? = null,
 ): List<Tool> = buildList {
     val boundSubAssistants = settings?.assistants?.filter { it.id in boundSubAgentIds }.orEmpty()
@@ -62,6 +73,7 @@ fun createConversationTools(
     val allowMultiTurnAndAsync = assistant?.subAgentAllowMultiTurnAndAsync ?: true
     val allowInterruptAndStop = assistant?.subAgentAllowInterruptAndStop ?: true
     val allowDelete = assistant?.subAgentAllowDelete ?: false
+    val allowSelfFork = assistant?.subAgentAllowSelfFork == true
 
     val approveSpawn = assistant?.subAgentApproveSpawn ?: false
     val approveFollowUp = assistant?.subAgentApproveFollowUp ?: false
@@ -124,46 +136,6 @@ fun createConversationTools(
             } else {
                 subAssistant.workspaceId
             }
-            val workspaceEntity = effectiveWorkspaceId?.toString()?.let { wid ->
-                workspaceRepository?.getById(wid)
-            }
-            val workspaceReady = workspaceEntity != null &&
-                workspaceEntity.shellStatus == WorkspaceShellStatus.READY.name
-            val enabledOverrides = workspaceEntity?.toolEnabledOverrides().orEmpty()
-
-            val availableTools = buildList {
-                if (workspaceReady) {
-                    AllWorkspaceToolNames.forEach { toolName ->
-                        if (resolveWorkspaceToolEnabled(toolName, enabledOverrides) &&
-                            toolName !in subAssistant.disabledWorkspaceTools
-                        ) {
-                            add(toolName)
-                        }
-                    }
-                }
-                if (subAssistant.enableWebSearch) {
-                    add("search_web")
-                    add("scrape_web")
-                }
-                if (subAssistant.enableMemory) {
-                    add("memory_query")
-                    add("memory_create")
-                    add("memory_str_replace")
-                    add("memory_append")
-                    add("memory_delete")
-                }
-                if (subAssistant.enabledSkills.isNotEmpty()) {
-                    add("use_skill")
-                }
-                val activeMcpServers = settings?.mcpServers
-                    ?.filter { it.commonOptions.enable && it.id in subAssistant.mcpServers }
-                    .orEmpty()
-                activeMcpServers.forEach { server ->
-                    server.commonOptions.tools
-                        .filter { it.enable }
-                        .forEach { t -> add("mcp__${server.commonOptions.name}__${t.name}") }
-                }
-            }
             val activeMcpServerNames = settings?.mcpServers
                 ?.filter { it.commonOptions.enable && it.id in subAssistant.mcpServers }
                 ?.map { it.commonOptions.name }
@@ -186,9 +158,6 @@ fun createConversationTools(
                 put("enable_web_search", subAssistant.enableWebSearch)
                 put("default_max_steps", subAssistant.subAgentMaxSteps.coerceAtLeast(0))
                 put("share_workspace", shareWorkspace && effectiveWorkspaceId != null)
-                put("tools", buildJsonArray {
-                    availableTools.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
-                })
                 if (subAssistant.enabledSkills.isNotEmpty()) {
                     put("skills", buildJsonArray {
                         subAssistant.enabledSkills.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
@@ -262,20 +231,17 @@ fun createConversationTools(
         add(
             Tool(
                 name = "conversation_read",
-                description = if (enableRecentChats) {
-                    """
-                        Inspect sub-agent status or read a conversation/sub-agent by `conversation_id`.
-                        - Omit `conversation_id` (and `conversation_ids`) to inspect all bound sub-agent assistants' current status and all spawned sub-agent conversations (pass `wait_sec` > 0 to wait for running sub-agents).
-                        - Pass `conversation_id` or `conversation_ids` for sub-agents: defaults to the latest $SUB_AGENT_READ_DEFAULT_LIMIT messages when `offset` is omitted (chronological order, with `omitted_earlier_messages` hint), or pages forward from `offset` when `offset` is explicitly specified.
-                        - Filter precisely with `roles` (e.g. `["ASSISTANT"]` to exclude your own USER prompts), `include` (choose any subset of `text`, `reasoning`, `tool_summary`, `tool_input`, `tool_output`, `attachments`, `usage`; default `["text", "tool_summary"]`), or drill into specific tool calls with `tool_call_ids`.
-                    """.trimIndent().replace("\n", " ")
-                } else {
-                    """
-                        Inspect bound sub-agent assistants and sub-agent conversations spawned by the current chat.
-                        - Omit `conversation_id` (and `conversation_ids`) to inspect all bound sub-agent assistants' current status and all spawned sub-agent conversations (pass `wait_sec` > 0 to wait for all running sub-agents to finish).
-                        - Pass `conversation_id` or `conversation_ids` to read their real-time status, assistant/model info, and messages: defaults to the latest $SUB_AGENT_READ_DEFAULT_LIMIT messages when `offset` is omitted (chronological order), or pages forward from `offset` when `offset` is explicitly specified.
-                        - Filter precisely with `roles` (e.g. `["ASSISTANT"]`), `include` (subset of `text`, `reasoning`, `tool_summary`, `tool_input`, `tool_output`, `attachments`, `usage`; default `["text", "tool_summary"]`), or inspect specific tool calls directly with `tool_call_ids`.
-                    """.trimIndent().replace("\n", " ")
+                description = buildString {
+                    if (enableRecentChats) {
+                        append("Inspect sub-agent status or read a conversation/sub-agent by `conversation_id`. ")
+                    } else {
+                        append("Inspect bound sub-agent assistants and sub-agent conversations spawned by the current chat. ")
+                    }
+                    append("Always returns immediately with the current state; it never waits for a sub-agent. ")
+                    append("- Omit `conversation_id` (and `conversation_ids`) to get an overview of all bound sub-agent assistants and all spawned sub-agent conversations. ")
+                    append("- Pass `conversation_id` or `conversation_ids` to read sub-agents as a timeline of steps: each user message, each assistant text segment and each tool call (with its full input and output) is one step, numbered from the start of the conversation with fixed numbers. ")
+                    append("- By default the latest $SUB_AGENT_READ_DEFAULT_LIMIT steps are returned. To page backwards pass the returned `prev_offset` as `offset`; to page forwards pass `next_offset`. A negative `offset` counts from the end (e.g. `offset=-20, limit=20`). ")
+                    append("- Narrow down with `roles`, add `reasoning` / `attachments` / `usage` via `include`, or fetch specific tool calls with `tool_call_ids`.")
                 },
                 parameters = {
                     InputSchema.Obj(
@@ -285,9 +251,9 @@ fun createConversationTools(
                                 put(
                                     "description",
                                     if (enableRecentChats) {
-                                        "ID of the target conversation or sub-agent. Omit to inspect bound sub-agent assistants status and active sub-agent conversations."
+                                        "ID of the target conversation or sub-agent. Omit to get the overview of bound sub-agent assistants and spawned sub-agent conversations."
                                     } else {
-                                        "ID of the target sub-agent conversation spawned by this chat. Omit to inspect bound sub-agent assistants status and active sub-agent conversations."
+                                        "ID of the target sub-agent conversation spawned by this chat. Omit to get the overview of bound sub-agent assistants and spawned sub-agent conversations."
                                     }
                                 )
                             })
@@ -296,25 +262,29 @@ fun createConversationTools(
                                 put("items", buildJsonObject { put("type", "string") })
                                 put(
                                     "description",
-                                    "Optional list of multiple sub-agent conversation IDs to inspect (and wait for when wait_sec > 0) in a single batch call."
+                                    "Optional list of multiple sub-agent conversation IDs to read in a single batch call."
                                 )
-                            })
-                            put("wait_sec", buildJsonObject {
-                                put("type", "integer")
-                                put("description", "Optional seconds to wait if the target sub-agent conversation(s) are currently running (default: 0, max: 600)")
                             })
                             put("offset", buildJsonObject {
                                 put("type", "integer")
                                 put(
                                     "description",
-                                    "Optional 0-based starting message position for forward pagination. For sub-agents, omit `offset` to fetch the latest `limit` messages automatically; pass `offset` explicitly (e.g. 0) to page through earlier messages."
+                                    if (enableRecentChats) {
+                                        "For sub-agents: fixed step number to start from (use the returned `prev_offset` / `next_offset`), or a negative number to count from the end; omit to get the latest `limit` steps. For past chats: 0-based message position (default: 0)."
+                                    } else {
+                                        "Fixed step number to start from (use the returned `prev_offset` / `next_offset`), or a negative number to count from the end. Omit to get the latest `limit` steps."
+                                    }
                                 )
                             })
                             put("limit", buildJsonObject {
                                 put("type", "integer")
                                 put(
                                     "description",
-                                    "Maximum number of messages to return (sub-agent default: $SUB_AGENT_READ_DEFAULT_LIMIT, past-chat default: $READ_DEFAULT_LIMIT, max: $READ_MAX_LIMIT)"
+                                    if (enableRecentChats) {
+                                        "For sub-agents: number of steps to return (default: $SUB_AGENT_READ_DEFAULT_LIMIT, no maximum). For past chats: number of messages (default: $READ_DEFAULT_LIMIT, max: $READ_MAX_LIMIT)."
+                                    } else {
+                                        "Number of steps to return (default: $SUB_AGENT_READ_DEFAULT_LIMIT, no maximum)."
+                                    }
                                 )
                             })
                             put("roles", buildJsonObject {
@@ -322,7 +292,7 @@ fun createConversationTools(
                                 put("items", buildJsonObject { put("type", "string") })
                                 put(
                                     "description",
-                                    "Optional role filter for sub-agent messages: subset of [\"USER\", \"ASSISTANT\"]. Pass [\"ASSISTANT\"] to read only sub-agent replies and exclude USER prompts."
+                                    "Optional role filter for sub-agent steps: subset of [\"USER\", \"ASSISTANT\"]. Pass [\"ASSISTANT\"] to skip your own USER prompts. Step numbers stay unchanged."
                                 )
                             })
                             put("include", buildJsonObject {
@@ -330,7 +300,7 @@ fun createConversationTools(
                                 put("items", buildJsonObject { put("type", "string") })
                                 put(
                                     "description",
-                                    "Optional list of message fields to include for sub-agents (fields not listed are excluded): any subset of [\"text\", \"reasoning\", \"tool_summary\", \"tool_input\", \"tool_output\", \"attachments\", \"usage\"]. Defaults to [\"text\", \"tool_summary\"]."
+                                    "Optional extras for sub-agent steps, off by default: any subset of [\"reasoning\", \"attachments\", \"usage\"]. Text and full tool inputs/outputs are always included."
                                 )
                             })
                             put("tool_call_ids", buildJsonObject {
@@ -338,14 +308,7 @@ fun createConversationTools(
                                 put("items", buildJsonObject { put("type", "string") })
                                 put(
                                     "description",
-                                    "Optional list of tool_call_id values to inspect directly (returns full input & output in `tool_details` without dumping unrelated messages)."
-                                )
-                            })
-                            put("max_chars", buildJsonObject {
-                                put("type", "integer")
-                                put(
-                                    "description",
-                                    "Optional per-field truncation limit in characters for text, reasoning, and tool inputs/outputs (default: $READ_MESSAGE_LENGTH, range: 500..40000)."
+                                    "Optional list of tool_call_id values: returns exactly the steps of those tool calls (`offset` / `limit` are ignored)."
                                 )
                             })
                         },
@@ -354,16 +317,12 @@ fun createConversationTools(
                 needsApproval = { enableSubAgent && approveInspect },
                 execute = {
                 val args = it.jsonObject
-                val waitSec = (args["wait_sec"]?.jsonPrimitive?.intOrNull ?: 0).coerceIn(0, 600)
                 val rawOffset = args["offset"]?.jsonPrimitive?.intOrNull
-                val subAgentOffset = rawOffset?.coerceAtLeast(0)
                 val subAgentLimit = (args["limit"]?.jsonPrimitive?.intOrNull ?: SUB_AGENT_READ_DEFAULT_LIMIT)
-                    .coerceIn(1, READ_MAX_LIMIT)
+                    .coerceAtLeast(1)
                 val historyOffset = (rawOffset ?: 0).coerceAtLeast(0)
                 val historyLimit = (args["limit"]?.jsonPrimitive?.intOrNull ?: READ_DEFAULT_LIMIT)
                     .coerceIn(1, READ_MAX_LIMIT)
-                val maxChars = (args["max_chars"]?.jsonPrimitive?.intOrNull ?: READ_MESSAGE_LENGTH)
-                    .coerceIn(500, 40_000)
                 val rolesFilter = args["roles"]
                     ?.let { elem -> runCatching { elem.jsonArray }.getOrNull() }
                     ?.mapNotNull { elem ->
@@ -379,7 +338,7 @@ fun createConversationTools(
                     ?.let { elem -> runCatching { elem.jsonArray }.getOrNull() }
                     ?.mapNotNull { elem -> elem.jsonPrimitive.contentOrNull?.trim()?.lowercase()?.takeIf { s -> s.isNotEmpty() } }
                     ?.toSet()
-                    ?: me.rerere.rikkahub.service.DEFAULT_SUB_CONVERSATION_READ_INCLUDE
+                    .orEmpty()
                 val toolCallIdsFilter = args["tool_call_ids"]
                     ?.let { elem -> runCatching { elem.jsonArray }.getOrNull() }
                     ?.mapNotNull { elem -> elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
@@ -397,23 +356,18 @@ fun createConversationTools(
                             ?: error("Sub-agent '$idStr' not found in the current conversation")
                     }.distinct()
                     targetIds.forEach { tid -> requireOwnedSubAgentConversation(tid) }
-                    if (chatService != null && waitSec > 0) {
-                        chatService.waitForSubConversations(targetIds, waitSec * 1_000L, waitAll = true)
-                    }
                     val parentConv = getParentConversation()
                     val batchPayload = buildJsonObject {
                         put("conversations", buildJsonArray {
                             for (tid in targetIds) {
                                 if (chatService != null) {
-                                    val result = chatService.readSubConversation(
+                                    val result = chatService.readSubConversationSteps(
                                         targetConversationId = tid,
-                                        offset = subAgentOffset,
+                                        offset = rawOffset,
                                         limit = subAgentLimit,
-                                        waitMs = 0L,
                                         roles = rolesFilter,
                                         include = includeFields,
                                         toolCallIds = toolCallIdsFilter,
-                                        maxChars = maxChars,
                                     )
                                     // 仅当读取结束时子代理确实已完成或停在需主代理介入的状态（非 running 且非 waiting_user_approval），才标记为已消费
                                     if (result.status !in setOf("running", "waiting_user_approval") && currentConversationId != null) {
@@ -425,7 +379,6 @@ fun createConversationTools(
                                         buildSubConversationReadPayload(
                                             logicalId = logicalId,
                                             result = result,
-                                            hasToolCallIdsFilter = toolCallIdsFilter != null,
                                         )
                                     )
                                 }
@@ -442,9 +395,6 @@ fun createConversationTools(
                     } else {
                         parentConv?.allChildConversationIds.orEmpty().toList()
                     }
-                    if (chatService != null && waitSec > 0 && childIds.isNotEmpty()) {
-                        chatService.waitForSubConversations(childIds, waitSec * 1_000L, waitAll = true)
-                    }
                     val refreshedParent = getParentConversation() ?: parentConv
                     val childConversations = childIds.mapNotNull { childId ->
                         resolveTargetConversation(childId)?.takeIf { conv ->
@@ -456,7 +406,7 @@ fun createConversationTools(
                         put("bound_sub_agents", buildBoundSubAgentsStatusJson())
                         put("active_sub_conversations", buildJsonArray {
                             childConversations.forEach { conv ->
-                                val (status, procStatus) = chatService?.getConversationRuntimeStatus(conv.id)
+                                val (status, procStatus) = chatService?.getConversationRuntimeStatus(conv.id, conv)
                                     ?: ("idle" to null)
                                 val convAssistant = settings?.getAssistantOf(conv)
                                 val convModel = settings?.getChatModelOf(conv)
@@ -465,7 +415,6 @@ fun createConversationTools(
                                 }
                                 val latestReply = dialogue.lastOrNull { it.role == MessageRole.ASSISTANT }
                                     ?.toText()
-                                    ?.take(4_000)
                                 val pendingTools = chatService?.extractPendingApprovalTools(conv).orEmpty()
                                 // 仅当子代理已结束或停在主代理可审批状态时，才标记通知已消费；waiting_user_approval 与 running 不标记
                                 if (status !in setOf("running", "waiting_user_approval") && (!latestReply.isNullOrBlank() || pendingTools.isNotEmpty()) && currentConversationId != null) {
@@ -526,15 +475,13 @@ fun createConversationTools(
                 }
 
                 if (chatService != null && isSubAgentTarget) {
-                    val result = chatService.readSubConversation(
+                    val result = chatService.readSubConversationSteps(
                         targetConversationId = targetId,
-                        offset = subAgentOffset,
+                        offset = rawOffset,
                         limit = subAgentLimit,
-                        waitMs = waitSec * 1_000L,
                         roles = rolesFilter,
                         include = includeFields,
                         toolCallIds = toolCallIdsFilter,
-                        maxChars = maxChars,
                     )
                     // 仅当读取结束时子代理确实已完成或停在主代理可审批态（非 running 且非 waiting_user_approval），才标记为已消费
                     if (result.status !in setOf("running", "waiting_user_approval") && currentConversationId != null) {
@@ -544,7 +491,6 @@ fun createConversationTools(
                     val payload = buildSubConversationReadPayload(
                         logicalId = logicalId,
                         result = result,
-                        hasToolCallIdsFilter = toolCallIdsFilter != null,
                     )
                     listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
                 } else {
@@ -561,7 +507,7 @@ fun createConversationTools(
                                     put("position", historyOffset + index)
                                     put("role", message.role.name)
                                     put("date", message.createdAt.date.toString())
-                                    put("text", message.toText().take(maxChars))
+                                    put("text", message.toText())
                                 })
                             }
                         })
@@ -582,6 +528,7 @@ fun createConversationTools(
                     Fallback virtual JSON file reader for a sub-agent conversation's underlying dialogue storage (messages, full reasoning, full tool inputs/outputs, usage, annotations; excludes presets, tool schemas, and opaque provider signatures).
                     NOT recommended for routine polling — prefer `conversation_read` first and only use this fallback when you need low-level storage inspection.
                     Reads the formatted JSON like a file by line range (`start_line` / `line_count`, negative `start_line` counts from the end), `json_path` (e.g. `messages[-1].parts[1]`), or keyword `query`.
+                    Nothing is truncated: you control the amount read with `line_count`. When `json_path` points to a string (e.g. `messages[-1].parts[1].output[0].text`), it is shown as plain text lines (`value_type="text"`). Lines longer than $JSON_VIEW_WRAP_CHARS chars are wrapped onto following numbered lines marked `N+` instead of `N:`.
                 """.trimIndent().replace("\n", " "),
                 parameters = {
                     InputSchema.Obj(
@@ -632,10 +579,6 @@ fun createConversationTools(
                                     "Optional maximum number of search matches to show when `query` is set (default: $JSON_VIEW_DEFAULT_MAX_MATCHES, max: $JSON_VIEW_MAX_MATCHES)."
                                 )
                             })
-                            put("wait_sec", buildJsonObject {
-                                put("type", "integer")
-                                put("description", "Optional seconds to wait if the sub-agent is currently running (default: 0, max: 600).")
-                            })
                         },
                         required = listOf("conversation_id"),
                     )
@@ -649,7 +592,6 @@ fun createConversationTools(
                         ?: error("Sub-agent '$rawId' not found in current conversation")
                     requireOwnedSubAgentConversation(targetId)
 
-                    val waitSec = (args["wait_sec"]?.jsonPrimitive?.intOrNull ?: 0).coerceIn(0, 600)
                     val jsonPath = args["json_path"]?.jsonPrimitive?.contentOrNull
                     val startLine = args["start_line"]?.jsonPrimitive?.intOrNull ?: 1
                     val lineCount = args["line_count"]?.jsonPrimitive?.intOrNull ?: JSON_VIEW_DEFAULT_LINES
@@ -659,7 +601,6 @@ fun createConversationTools(
 
                     val snapshot = chatService.loadSubConversationJsonSnapshot(
                         targetConversationId = targetId,
-                        waitMs = waitSec * 1_000L,
                     )
                     if (snapshot.status !in setOf("running", "waiting_user_approval")) {
                         chatService.markSubAgentResultConsumed(currentConversationId, targetId)
@@ -697,7 +638,10 @@ fun createConversationTools(
 
     // 主对话专属：仅在已启用且勾选绑定了至少一个子代理助手时暴露子代理控制工具
     // 根据主代理对子代理的 4 项权限开关动态裁剪参数、输出与工具列表
-    if (enableSubAgent && boundSubAssistants.isNotEmpty() && !isSubConversation && chatService != null && currentConversationId != null) {
+    // 额外：开启「允许把自己作为子代理派发」后，即使没有绑定任何子代理助手也暴露（只能复制自己）
+    if ((enableSubAgent && boundSubAssistants.isNotEmpty() || allowSelfFork) &&
+        !isSubConversation && chatService != null && currentConversationId != null
+    ) {
         val boundListPrompt = boundSubAssistants.joinToString("; ") { sub ->
             val name = sub.name.ifBlank { "Sub-Agent" }
             val tagDescs = sub.resolveTagDescriptions()
@@ -723,10 +667,20 @@ fun createConversationTools(
                     if (allowMultiTurnAndAsync) {
                         append("- To message an existing sub-agent conversation: pass its `conversation_id` and `message`. ")
                         append("- Set `wait=true` (default) to wait for the sub-agent's reply, or `wait=false` to run it asynchronously in the background and immediately get its `conversation_id`. ")
+                        append("With `wait=true` you must also pass `timeout_sec`: there is no default and no upper limit, you decide how long to wait. ")
+                        append("- If the target sub-agent is already running, your `message` is queued and injected into its current turn at its next step boundary; the call returns immediately (`delivery=\"queued\"`) regardless of `wait`. ")
                     }
                     if (allowInterruptAndStop) {
-                        append("- Set `interrupt=true` to cancel the sub-agent's currently running turn and immediately redirect it with your new `message`.")
+                        append("- Set `interrupt=true` to cancel the sub-agent's currently running turn and immediately redirect it with your new `message`; the call returns immediately and the sub-agent keeps running in the background. ")
                     }
+                    append("- The number of sub-agents running at the same time is limited. When the limit is reached, a call that would start a new sub-agent turn is rejected (`status=\"rejected\"`): nothing is sent or queued, so wait for a running sub-agent to finish and send again. ")
+                    append("- Use `conversation_wait` to wait for sub-agents and check on their progress. ")
+                    if (allowSelfFork) {
+                        append("- Pass `fork_context` to spawn a copy of YOURSELF as the sub-agent: it starts with a copy of this conversation's context (same assistant, model, tools, skills and workspace) and then receives your `message`. ")
+                        append("`fork_context=\"task\"` (default) copies everything up to the last user message before this turn; `fork_context=\"full\"` also keeps what you already did in this turn. ")
+                        append("Use it when the work needs the full background but should run in parallel or be interruptible; it costs the whole context again. ")
+                    }
+                    append("- `reply` holds the last few text segments of the sub-agent's turn; `notes`, when present, are things the sub-agent explicitly recorded for you during the turn.")
                 }.trim(),
                 parameters = {
                     InputSchema.Obj(
@@ -752,11 +706,11 @@ fun createConversationTools(
                             if (allowMultiTurnAndAsync) {
                                 put("wait", buildJsonObject {
                                     put("type", "boolean")
-                                    put("description", "Whether to wait for the sub-agent to finish its turn and return its reply directly. Defaults to true. Set false for async parallel execution.")
+                                    put("description", "Whether to wait for the sub-agent to finish its turn and return its reply directly. Defaults to true. When true you MUST also pass `timeout_sec`. Set false for async parallel execution.")
                                 })
                                 put("timeout_sec", buildJsonObject {
                                     put("type", "integer")
-                                    put("description", "Max seconds to wait when wait=true (default: 60, max: 600).")
+                                    put("description", "Required when `wait=true`. How many seconds to wait for the sub-agent's reply. No default and no upper limit: you decide how long you are willing to wait.")
                                 })
                             }
                             if (allowInterruptAndStop) {
@@ -772,6 +726,22 @@ fun createConversationTools(
                                     "Optional max tool-calling steps allowed for the sub-agent in this turn (0 = unlimited, >0 = max tool steps before forcing final response; omit to use the sub-agent's configured default)."
                                 )
                             })
+                            if (allowSelfFork) {
+                                put("fork_context", buildJsonObject {
+                                    put("type", "string")
+                                    put("enum", buildJsonArray {
+                                        add(kotlinx.serialization.json.JsonPrimitive("task"))
+                                        add(kotlinx.serialization.json.JsonPrimitive("full"))
+                                    })
+                                    put(
+                                        "description",
+                                        "Spawn a copy of yourself as the sub-agent, seeded with a copy of this conversation's context. " +
+                                            "\"task\" (default): copy everything up to the last user message before this turn. " +
+                                            "\"full\": also keep what you already did in this turn (unfinished tool calls are dropped). " +
+                                            "Only valid when creating a new sub-agent (no `conversation_id`)."
+                                    )
+                                })
+                            }
                         },
                         required = listOf("message")
                     )
@@ -804,11 +774,32 @@ fun createConversationTools(
                     val wait = if (allowMultiTurnAndAsync) {
                         args["wait"]?.jsonPrimitive?.booleanOrNull ?: true
                     } else true
-                    val timeoutSec = (args["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(1, 600)
                     val interrupt = if (allowInterruptAndStop) {
                         args["interrupt"]?.jsonPrimitive?.booleanOrNull ?: false
                     } else false
+                    // wait=true 必须由模型自己给出等待时长：没有默认值、宿主也不设上限，但绝不无下限干等。
+                    // interrupt=true 现在也立即返回（打断后的新一轮在后台跑），所以不需要等待时长。
+                    val timeoutSec = args["timeout_sec"]?.jsonPrimitive?.intOrNull
+                    if (wait && !interrupt && timeoutSec == null) {
+                        error(
+                            "timeout_sec is required when wait=true: tell me how many seconds to wait " +
+                                "(there is no default and no upper limit). Use wait=false to run it in the background instead."
+                        )
+                    }
                     val maxStepsOverride = args["max_steps"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(0)
+
+                    // 复制自己为子代理：只能在新建时用，目标助手强制为主代理自己
+                    val forkContext = if (allowSelfFork) {
+                        args["fork_context"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    } else null
+                    if (forkContext != null) {
+                        require(forkContext == "task" || forkContext == "full") {
+                            "Invalid fork_context '$forkContext': use \"task\" or \"full\"."
+                        }
+                        require(rawTargetId.isNullOrBlank()) {
+                            "fork_context can only be used when creating a new sub-agent (omit `conversation_id`)."
+                        }
+                    }
 
                     // 当创建新子代理 (rawTargetId 为空) 时，在任何挂起操作前同步预订 sub_N 编号，
                     // 配合 GenerationLoop 的 CoroutineStart.UNDISPATCHED 确保同一批并发调用严格按顺序分配 sub_1, sub_2
@@ -826,18 +817,44 @@ fun createConversationTools(
                         requireOwnedSubAgentConversation(targetId)
                     }
 
-                    val result = chatService.sendToSubConversation(
-                        parentConversationId = currentConversationId,
-                        targetConversationId = targetId,
-                        preallocatedNewTargetId = preallocatedNewTargetId,
-                        targetAssistantId = targetAssistantId,
-                        title = title,
-                        message = message,
-                        wait = wait,
-                        timeoutMs = timeoutSec * 1_000L,
-                        interrupt = interrupt,
-                        maxStepsOverride = maxStepsOverride,
-                    )
+                    val result = try {
+                        chatService.sendToSubConversation(
+                            parentConversationId = currentConversationId,
+                            targetConversationId = targetId,
+                            preallocatedNewTargetId = preallocatedNewTargetId,
+                            targetAssistantId = if (forkContext != null) assistant?.id else targetAssistantId,
+                            title = title,
+                            message = message,
+                            wait = wait,
+                            timeoutMs = (timeoutSec ?: 0).coerceAtLeast(1) * 1_000L,
+                            interrupt = interrupt,
+                            maxStepsOverride = maxStepsOverride,
+                            forkContext = forkContext,
+                            rejectWhenAtCapacity = true,
+                        )
+                    } catch (e: me.rerere.rikkahub.service.SubAgentConcurrencyLimitException) {
+                        // 名额已满：消息没有发送也没有排队。返回结构化结果而不是抛错，避免把堆栈丢给模型
+                        val rejected = buildJsonObject {
+                            put("status", "rejected")
+                            put("error", "concurrency_limit_reached")
+                            put("limit", e.limit)
+                            put("running", buildJsonArray {
+                                e.occupied.forEach { id ->
+                                    add(kotlinx.serialization.json.JsonPrimitive(toLogicalSubAgentId(id)))
+                                }
+                            })
+                            put(
+                                "hint",
+                                buildString {
+                                    append("The concurrent sub-agent limit (${e.limit}) is reached. Your message was NOT sent and NOT queued. ")
+                                    append("Wait for one of the running sub-agents to finish (e.g. with `conversation_wait`)")
+                                    if (allowInterruptAndStop) append(", or stop one with `conversation_stop`,")
+                                    append(" then call `conversation_send` again.")
+                                }
+                            )
+                        }
+                        return@Tool listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(rejected)))
+                    }
 
                     val payload = buildJsonObject {
                         put("conversation_id", result.logicalId)
@@ -852,8 +869,16 @@ fun createConversationTools(
                                 put("processing_status", result.processingStatus)
                             }
                         }
-                        if (result.reply != null) {
-                            put("reply", result.reply)
+                        // reply 只带本轮最后几段正文；中途的过渡话与工具调用过程用 conversation_read 看
+                        val replyText = (result.recentReply ?: result.reply)?.takeIf { text -> text.isNotBlank() }
+                        if (replyText != null) {
+                            put("reply", replyText)
+                            if (result.includedTextSegments in 1 until result.totalTextSegments) {
+                                put(
+                                    "reply_note",
+                                    "Last ${result.includedTextSegments} of ${result.totalTextSegments} text segments from this turn."
+                                )
+                            }
                         }
                         if (result.pendingApprovalTools.isNotEmpty()) {
                             put("pending_approval_tools", buildJsonArray {
@@ -868,34 +893,196 @@ fun createConversationTools(
                                 }
                             })
                         }
-                        // 仅当开启了「窥屏与查看工具轨迹」权限时才向主代理返回 tool_steps；最低权限下只返回最终 reply
-                        if (allowInspect && result.toolSteps.isNotEmpty()) {
-                            put("tool_steps", buildJsonArray {
-                                result.toolSteps.forEach { step ->
-                                    add(buildJsonObject {
-                                        if (step.toolCallId.isNotEmpty()) put("tool_call_id", step.toolCallId)
-                                        put("tool", step.toolName)
-                                        put("input", step.inputPreview)
-                                        put("executed", step.isExecuted)
-                                        if (step.isPendingApproval) put("pending_approval", true)
-                                    })
-                                }
+                        // 本轮一段正文都没有：带上最后一次工具调用（完整入参与返回），让主代理知道停在哪。
+                        // 等审批时 pending_approval_tools 已经列出，不重复；工具细节需要免审批的「查看状态」权限
+                        if (result.includedTextSegments == 0 &&
+                            result.status !in setOf("waiting_approval", "waiting_user_approval") &&
+                            allowInspect && !approveInspect
+                        ) {
+                            result.lastToolCall?.let { step -> put("last_tool_call", subConversationStepJson(step)) }
+                        }
+                        // 子代理用 conversation_report 留给主代理的记录，与正文一样始终带上
+                        if (result.notes.isNotEmpty()) {
+                            put("notes", subConversationNotesJson(result.notes))
+                        }
+                        // 仅当开启了「查看状态」权限时才带工具调用总数与改过的文件；最低权限下只返回 reply。
+                        // 不再逐条列出工具调用：过程用 conversation_read 按步看
+                        if (allowInspect) {
+                            result.toolCallCount?.let { count -> put("tool_calls", count) }
+                            if (result.changedFiles.isNotEmpty()) {
+                                put("files_changed", buildJsonArray {
+                                    result.changedFiles.take(SUB_AGENT_DIGEST_MAX_FILES).forEach { path ->
+                                        add(kotlinx.serialization.json.JsonPrimitive(path))
+                                    }
+                                })
+                                val more = result.changedFiles.size - SUB_AGENT_DIGEST_MAX_FILES
+                                if (more > 0) put("files_changed_more", more)
+                            }
+                        }
+                        result.delivery?.let { d -> put("delivery", d) }
+                        val deliveryHint = when (result.delivery) {
+                            "queued" -> "The sub-agent is running: your message is queued and will be injected into its current turn at its next step boundary."
+                            "blocked_by_approval" -> "Your message is queued but NOT delivered yet: it will only be delivered after the pending tool approval(s) are resolved."
+                            else -> null
+                        }
+                        val statusHint = when (result.status) {
+                            "running" -> "Sub-agent '${result.logicalId}' is running in the background. You will be automatically notified when it finishes or pauses. To check on it earlier, call `conversation_wait` (wait up to a time or step budget and get its status and last step) or `conversation_read` (browse its steps)."
+                            "waiting_approval" -> "Sub-agent '${result.logicalId}' is paused waiting for tool approval. Inspect `pending_approval_tools` and call `conversation_approve` with conversation_id='${result.logicalId}' and approved=true/false."
+                            "waiting_user_approval" -> "Sub-agent '${result.logicalId}' is paused waiting for the human user to approve its tool call in the UI. You will be automatically notified once it finishes."
+                            else -> null
+                        }
+                        listOfNotNull(deliveryHint, statusHint).takeIf { h -> h.isNotEmpty() }?.let { h ->
+                            put("hint", h.joinToString(" "))
+                        }
+                    }
+                    listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
+                }
+            )
+        )
+
+        add(
+            Tool(
+                name = "conversation_wait",
+                description = buildString {
+                    append("Wait for sub-agents and get the current status and last step of each. ")
+                    append("This is optional: you are notified automatically when a background sub-agent finishes or pauses. Use it when you want to check on progress, or need the results before you can continue. ")
+                    append("- Returns as soon as ONE of these happens: all the sub-agents you wait for have stopped running; one of them needs you (waiting for your approval, failed, or interrupted by the user); `timeout_sec` has passed; if `steps` is set, any one of them has finished that many new tool calls since the wait began; or, if `return_on_first` is true, any one of them has stopped running. ")
+                    append("- Whatever the reason (see `reason`), every sub-agent is reported with its status at that moment and its last step: for a running sub-agent that is usually the tool call it is executing right now, for a finished one its final text. `notes`, when present, are things the sub-agent explicitly recorded for you during its current turn. ")
+                    append("- `step` numbers are the same as in `conversation_read`, so you can page back from there. Do not call this in the same step as `conversation_send`: sub-agents started in that step may not be running yet.")
+                },
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("conversation_ids", buildJsonObject {
+                                put("type", "array")
+                                put("items", buildJsonObject { put("type", "string") })
+                                put(
+                                    "description",
+                                    "Sub-agent local IDs to wait for (e.g. [\"sub_1\"] or [\"sub_1\", \"sub_2\"]). Omit to wait for all sub-agents that are running right now."
+                                )
                             })
+                            put("timeout_sec", buildJsonObject {
+                                put("type", "integer")
+                                put(
+                                    "description",
+                                    "Required. Maximum seconds to wait. 0 returns the current status and last step immediately without waiting."
+                                )
+                            })
+                            put("steps", buildJsonObject {
+                                put("type", "integer")
+                                put(
+                                    "description",
+                                    "Optional. Also return once any one of the sub-agents has finished this many new tool calls since the wait began (parallel tool calls count individually)."
+                                )
+                            })
+                            put("return_on_first", buildJsonObject {
+                                put("type", "boolean")
+                                put(
+                                    "description",
+                                    "Optional, defaults to false (wait until all of them have stopped). When true, return as soon as any one sub-agent that was running when the wait began has stopped running, without waiting for the others. Call again to wait for the rest."
+                                )
+                            })
+                        },
+                        required = listOf("timeout_sec")
+                    )
+                },
+                needsApproval = { false },
+                execute = {
+                    val args = it.jsonObject
+                    val timeoutSec = args["timeout_sec"]?.jsonPrimitive?.intOrNull
+                        ?: error("timeout_sec is required: maximum seconds to wait (0 = return the current state without waiting)")
+                    val steps = args["steps"]?.jsonPrimitive?.intOrNull?.takeIf { n -> n > 0 }
+                    val returnOnFirst = args["return_on_first"]?.jsonPrimitive?.booleanOrNull ?: false
+                    // 等一个就是只有一个成员的一批；模型顺手传单数形式的 conversation_id 也认
+                    val rawIds = buildList {
+                        args["conversation_ids"]
+                            ?.let { elem -> runCatching { elem.jsonArray }.getOrNull() }
+                            ?.forEach { elem -> elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }?.let(::add) }
+                        args["conversation_id"]
+                            ?.let { elem -> runCatching { elem.jsonPrimitive.contentOrNull }.getOrNull() }
+                            ?.trim()?.takeIf { s -> s.isNotEmpty() }?.let(::add)
+                    }
+                    val targetIds = if (rawIds.isNotEmpty()) {
+                        rawIds.map { idStr ->
+                            resolveSubAgentRealId(idStr)
+                                ?: error("Sub-agent '$idStr' not found in the current conversation")
+                        }.distinct().onEach { tid -> requireOwnedSubAgentConversation(tid) }
+                    } else {
+                        chatService.discoverAllChildConversationIds(currentConversationId).filter { cid ->
+                            chatService.getConversationRuntimeStatus(cid).first == "running"
                         }
-                        when (result.status) {
-                            "running" -> put(
-                                "hint",
-                                "Sub-agent '${result.logicalId}' is running in the background. You will be automatically notified when it finishes or pauses, or you can call `conversation_read` with conversation_id='${result.logicalId}' (or wait_sec > 0) at any time."
+                    }
+                    if (targetIds.isEmpty()) {
+                        return@Tool listOf(
+                            UIMessagePart.Text(
+                                JsonInstantPretty.encodeToString(buildJsonObject {
+                                    put("reason", "no_running_sub_agents")
+                                    put("elapsed_sec", 0)
+                                    put("conversations", buildJsonArray { })
+                                    put(
+                                        "hint",
+                                        "No sub-agent of this conversation is running right now. Pass `conversation_ids` to get the status and last step of specific sub-agents, or call `conversation_read` without arguments for an overview."
+                                    )
+                                })
                             )
-                            "waiting_approval" -> put(
-                                "hint",
-                                "Sub-agent '${result.logicalId}' is paused waiting for tool approval. Inspect `pending_approval_tools` and call `conversation_approve` with conversation_id='${result.logicalId}' and approved=true/false."
-                            )
-                            "waiting_user_approval" -> put(
-                                "hint",
-                                "Sub-agent '${result.logicalId}' is paused waiting for the human user to approve its tool call in the UI. You will be automatically notified once it finishes."
-                            )
-                        }
+                        )
+                    }
+
+                    val result = chatService.waitForSubConversationProgress(
+                        targetIds = targetIds,
+                        timeoutMs = timeoutSec.coerceAtLeast(0) * 1_000L,
+                        steps = steps,
+                        // 工具调用的细节属于「查看状态」权限；未开启、或查看需要用户审批时只给最后一段正文
+                        allowToolDetails = allowInspect && !approveInspect,
+                        returnOnAny = returnOnFirst,
+                    )
+                    val parentConv = getParentConversation()
+                    val payload = buildJsonObject {
+                        put("reason", result.reason)
+                        put("elapsed_sec", result.elapsedMs / 1_000L)
+                        put("conversations", buildJsonArray {
+                            result.outcomes.forEach { outcome ->
+                                // 与 conversation_read 相同：已经停下的子代理（非 running、非等用户审批）视为结果已送达，不再另发完成通知
+                                if (outcome.status !in setOf("running", "waiting_user_approval")) {
+                                    chatService.markSubAgentResultConsumed(currentConversationId, outcome.conversationId)
+                                }
+                                add(buildJsonObject {
+                                    put(
+                                        "conversation_id",
+                                        parentConv?.resolveLogicalSubAgentId(outcome.conversationId)
+                                            ?: outcome.conversationId.toString()
+                                    )
+                                    put("title", outcome.title)
+                                    put("status", outcome.status)
+                                    if (!outcome.processingStatus.isNullOrBlank()) {
+                                        put("processing_status", outcome.processingStatus)
+                                    }
+                                    outcome.assistantName?.let { name -> put("assistant_name", name) }
+                                    if (allowInspect) {
+                                        outcome.modelName?.let { model -> put("model", model) }
+                                    }
+                                    put("total_steps", outcome.totalSteps)
+                                    put("new_tool_calls", outcome.newToolCalls)
+                                    if (outcome.pendingApprovalTools.isNotEmpty()) {
+                                        put("pending_approval_tools", buildJsonArray {
+                                            outcome.pendingApprovalTools.forEach { pt ->
+                                                add(buildJsonObject {
+                                                    put("tool_call_id", pt.toolCallId)
+                                                    put("tool", pt.toolName)
+                                                    put("input", pt.input)
+                                                    put("allow_agent_approval", pt.allowAgentApproval)
+                                                    put("allow_user_approval", pt.allowUserApproval)
+                                                })
+                                            }
+                                        })
+                                    }
+                                    outcome.lastStep?.let { step -> put("last_step", subConversationStepJson(step)) }
+                                    if (outcome.notes.isNotEmpty()) {
+                                        put("notes", subConversationNotesJson(outcome.notes))
+                                    }
+                                })
+                            }
+                        })
                     }
                     listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
                 }
@@ -930,11 +1117,11 @@ fun createConversationTools(
                             })
                             put("wait", buildJsonObject {
                                 put("type", "boolean")
-                                put("description", "Whether to wait synchronously for the sub-agent to finish its resumed turn (default: false; when false, it resumes in the background and notifies you automatically upon completion).")
+                                put("description", "Whether to wait synchronously for the sub-agent to finish its resumed turn (default: false; when false, it resumes in the background and notifies you automatically upon completion). When true you MUST also pass `timeout_sec`.")
                             })
                             put("timeout_sec", buildJsonObject {
                                 put("type", "integer")
-                                put("description", "Max seconds to wait when wait=true (default: 60, max: 600).")
+                                put("description", "Required when `wait=true`. How many seconds to wait for the resumed turn. No default and no upper limit: you decide how long you are willing to wait.")
                             })
                         },
                         required = listOf("conversation_id", "approved")
@@ -953,7 +1140,14 @@ fun createConversationTools(
                     val toolCallId = args["tool_call_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
                     val reason = args["reason"]?.jsonPrimitive?.contentOrNull ?: ""
                     val wait = args["wait"]?.jsonPrimitive?.booleanOrNull ?: false
-                    val timeoutSec = (args["timeout_sec"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(1, 600)
+                    // wait=true 必须由模型自己给出等待时长：没有默认值、宿主也不设上限
+                    val timeoutSec = args["timeout_sec"]?.jsonPrimitive?.intOrNull
+                    if (wait && timeoutSec == null) {
+                        error(
+                            "timeout_sec is required when wait=true: tell me how many seconds to wait " +
+                                "(there is no default and no upper limit). Use wait=false to resume it in the background instead."
+                        )
+                    }
 
                     val result = chatService.approveSubConversationTool(
                         parentConversationId = currentConversationId,
@@ -962,7 +1156,7 @@ fun createConversationTools(
                         approved = approved,
                         reason = reason,
                         wait = wait,
-                        timeoutMs = timeoutSec * 1_000L,
+                        timeoutMs = (timeoutSec ?: 0).coerceAtLeast(1) * 1_000L,
                     )
 
                     val payload = buildJsonObject {
@@ -1022,7 +1216,7 @@ fun createConversationTools(
                         requireOwnedSubAgentConversation(targetId)
                         val logicalId = toLogicalSubAgentId(targetId)
                         chatService.markSubAgentResultConsumed(currentConversationId, targetId)
-                        chatService.stopGeneration(targetId, suppressedByParentAgent = true)
+                        chatService.stopGenerationNow(targetId, suppressedByParentAgent = true)
                         listOf(
                             UIMessagePart.Text(
                                 buildJsonObject {
@@ -1064,15 +1258,25 @@ fun createConversationTools(
                         requireOwnedSubAgentConversation(targetId)
                         val logicalId = toLogicalSubAgentId(targetId)
 
-                        chatService.deleteSubConversation(
+                        val deleted = chatService.deleteSubConversation(
                             parentConversationId = currentConversationId,
                             targetConversationId = targetId,
+                            stopTimeoutMs = SUB_AGENT_DELETE_STOP_TIMEOUT_MS,
                         )
                         listOf(
                             UIMessagePart.Text(
                                 buildJsonObject {
                                     put("conversation_id", logicalId)
-                                    put("status", "deleted")
+                                    if (deleted) {
+                                        put("status", "deleted")
+                                    } else {
+                                        put("status", "not_deleted")
+                                        put(
+                                            "error",
+                                            "The sub-agent is still finishing its cancelled turn (waited ${SUB_AGENT_DELETE_STOP_TIMEOUT_MS / 1000}s). " +
+                                                "Nothing was deleted, so the late save cannot write the conversation back. Retry later, or check that it has stopped."
+                                        )
+                                    }
                                 }.toString()
                             )
                         )
@@ -1134,8 +1338,7 @@ private const val READ_MESSAGE_LENGTH = 12_000
 
 private fun buildSubConversationReadPayload(
     logicalId: String,
-    result: me.rerere.rikkahub.service.SubConversationReadResult,
-    hasToolCallIdsFilter: Boolean,
+    result: me.rerere.rikkahub.service.SubConversationStepReadResult,
 ): kotlinx.serialization.json.JsonObject = buildJsonObject {
     put("conversation_id", logicalId)
     put("title", result.title)
@@ -1160,84 +1363,103 @@ private fun buildSubConversationReadPayload(
         })
     }
     put("total_messages", result.totalMessages)
+    put("total_steps", result.totalSteps)
+    put("returned_steps", result.steps.size)
+    result.steps.firstOrNull()?.let { put("first_step", it.step) }
+    result.steps.lastOrNull()?.let { put("last_step", it.step) }
+    result.prevOffset?.let { put("prev_offset", it) }
+    result.nextOffset?.let { put("next_offset", it) }
+    put("steps", buildJsonArray {
+        result.steps.forEach { step -> add(subConversationStepJson(step)) }
+    })
+    if (result.notes.isNotEmpty()) {
+        put("notes", subConversationNotesJson(result.notes))
+    }
+}
 
-    if (hasToolCallIdsFilter) {
-        put("tool_details", buildJsonArray {
-            result.toolDetails.forEach { detail ->
+/** 子代理用 `conversation_report` 留给主代理的记录；`step` 与 `conversation_read` 的步骤编号一致。 */
+private fun subConversationNotesJson(notes: List<SubConversationNote>) = buildJsonArray {
+    notes.forEach { note ->
+        add(buildJsonObject {
+            put("step", note.step)
+            put("message", note.text)
+        })
+    }
+}
+
+/**
+ * 只挂在子代理会话里的留言工具，见 [SUB_AGENT_REPORT_TOOL_NAME]。
+ * 子代理并不知道自己是被另一个代理派来的，所以说明里把这层关系讲清楚。
+ */
+fun createSubAgentReportTool(): Tool = Tool(
+    name = SUB_AGENT_REPORT_TOOL_NAME,
+    description = buildString {
+        append("Use this tool to mark something important so it is not lost. ")
+        append("The user reading this conversation — and whoever continues after you — normally sees only your final answer, ")
+        append("so anything important you say mid-turn can be lost unless you mark it here. ")
+        append("Good uses: a decision that deviates from the instructions and why; an important finding or problem; ")
+        append("an assumption you had to make; something the user needs to verify or do themselves. ")
+        append("The mark is delivered together with your result and whenever your progress is checked. ")
+        append("It does not interrupt anyone and you will not get an answer, so continue your work after calling it. ")
+        append("Do not use it for routine progress updates, and still finish with your normal final answer as text.")
+    },
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("message", buildJsonObject {
+                    put("type", "string")
+                    put("description", "The note. Write it so the user can understand it on its own.")
+                })
+            },
+            required = listOf("message"),
+        )
+    },
+    needsApproval = { false },
+    execute = {
+        val message = it.jsonObject["message"]?.jsonPrimitive?.contentOrNull
+        require(!message.isNullOrBlank()) { "message is required" }
+        listOf(UIMessagePart.Text(buildJsonObject { put("recorded", true) }.toString()))
+    },
+)
+
+/** 时间线上的一步，`conversation_read` 与 `conversation_wait` 用同一种格式。 */
+private fun subConversationStepJson(
+    step: me.rerere.rikkahub.service.SubConversationStep,
+): kotlinx.serialization.json.JsonObject = buildJsonObject {
+    put("step", step.step)
+    put("message", step.messagePosition)
+    put("role", step.role)
+    put("type", step.type)
+    step.reasoning?.let { put("reasoning", it) }
+    step.text?.let { put("text", it) }
+    if (step.type == "tool") {
+        step.toolCallId?.takeIf { it.isNotEmpty() }?.let { put("tool_call_id", it) }
+        put("tool", step.toolName.orEmpty())
+        put("input", parseJsonOrSanitizedString(step.toolInput.orEmpty()))
+        step.toolOutput?.let { put("output", it) }
+        step.approvalState?.let { put("approval_state", it) }
+        put("executed", step.isExecuted == true)
+        if (step.isPendingApproval) put("pending_approval", true)
+    }
+    if (step.attachments.isNotEmpty()) {
+        put("attachments", buildJsonArray {
+            step.attachments.forEach { att ->
                 add(buildJsonObject {
-                    put("tool_call_id", detail.toolCallId)
-                    put("message_position", detail.messagePosition)
-                    put("tool", detail.toolName)
-                    put("approval_state", detail.approvalState)
-                    put("executed", detail.isExecuted)
-                    if (detail.isPendingApproval) put("pending_approval", true)
-                    put("input", parseJsonOrSanitizedString(detail.input))
-                    detail.output?.let { put("output", it) }
+                    put("type", att.type)
+                    att.name?.let { put("name", it) }
+                    att.url?.let { put("url", it) }
                 })
             }
         })
-        return@buildJsonObject
     }
-
-    put("returned_messages", result.messages.size)
-    result.messages.firstOrNull()?.let { put("first_position", it.position) }
-    result.messages.lastOrNull()?.let { put("last_position", it.position) }
-    if (result.omittedEarlierMessages > 0) {
-        put("omitted_earlier_messages", result.omittedEarlierMessages)
+    step.usage?.let { u ->
+        put("usage", buildJsonObject {
+            put("prompt_tokens", u.promptTokens)
+            put("completion_tokens", u.completionTokens)
+            put("cached_tokens", u.cachedTokens)
+            put("total_tokens", u.totalTokens)
+        })
     }
-    if (result.hasMoreAfter) {
-        put("has_more_after", true)
-    }
-    put("messages", buildJsonArray {
-        result.messages.forEach { msg ->
-            add(buildJsonObject {
-                put("position", msg.position)
-                put("role", msg.role)
-                if (msg.hasText) {
-                    put("text", msg.text)
-                }
-                msg.reasoning?.let { put("reasoning", it) }
-                if (msg.toolSteps.isNotEmpty()) {
-                    put("tool_steps", buildJsonArray {
-                        msg.toolSteps.forEach { step ->
-                            add(buildJsonObject {
-                                if (step.toolCallId.isNotEmpty()) put("tool_call_id", step.toolCallId)
-                                put("tool", step.toolName)
-                                if (step.fullInput != null) {
-                                    put("input", parseJsonOrSanitizedString(step.fullInput))
-                                } else {
-                                    put("input", step.inputPreview)
-                                }
-                                step.outputText?.let { put("output", it) }
-                                step.approvalState?.let { put("approval_state", it) }
-                                put("executed", step.isExecuted)
-                                if (step.isPendingApproval) put("pending_approval", true)
-                            })
-                        }
-                    })
-                }
-                if (msg.attachments.isNotEmpty()) {
-                    put("attachments", buildJsonArray {
-                        msg.attachments.forEach { att ->
-                            add(buildJsonObject {
-                                put("type", att.type)
-                                att.name?.let { put("name", it) }
-                                att.url?.let { put("url", it) }
-                            })
-                        }
-                    })
-                }
-                msg.usage?.let { u ->
-                    put("usage", buildJsonObject {
-                        put("prompt_tokens", u.promptTokens)
-                        put("completion_tokens", u.completionTokens)
-                        put("cached_tokens", u.cachedTokens)
-                        put("total_tokens", u.totalTokens)
-                    })
-                }
-            })
-        }
-    })
 }
 
 /**

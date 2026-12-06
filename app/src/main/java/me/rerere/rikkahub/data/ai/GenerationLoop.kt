@@ -86,7 +86,10 @@ private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
 private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
 
 // 搜索结果的体积由用户设置的结果数决定，且结果列表 UI 与引用跳转都依赖完整的 JSON 结构，不参与截断
-private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web")
+// 子代理读取工具返回多少由调用方用 limit / include / line_count 自己控制，不再被这里二次截断；
+// conversation_wait 返回的最后一步与 conversation_read 是同一种内容，同样不截断
+private val TOOLS_WITHOUT_OUTPUT_TRUNCATION =
+    setOf("search_web", "conversation_read", "conversation_read_json", "conversation_wait")
 private const val MAX_PROVIDER_NETWORK_RETRIES = 4
 private const val INITIAL_PROVIDER_RETRY_DELAY_MS = 1_200L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 2_500L

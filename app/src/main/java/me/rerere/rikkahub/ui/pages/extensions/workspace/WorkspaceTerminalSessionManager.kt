@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -247,9 +248,8 @@ class WorkspaceTerminalSessionManager internal constructor(
         val root = workspace.root
         if (killAll) {
             val existingTabs = currentState(root).tabs
-            withContext(Dispatchers.Main.immediate) {
-                existingTabs.forEach { tab -> closeTab(root, tab.id) }
-            }
+            // 先在 IO 线程把进程全杀掉，再带超时跳主线程移除标签：主线程卡死时 kill 依然生效
+            existingTabs.forEach { tab -> closeTabBounded(root, tab) }
             return WorkspaceTerminalInteractResult(
                 id = tabId ?: existingTabs.lastOrNull()?.id ?: 0L,
                 number = existingTabs.size,
@@ -262,7 +262,7 @@ class WorkspaceTerminalSessionManager internal constructor(
                 incrementalOutput = "Closed ${existingTabs.size} terminal session(s).",
                 screenSnapshot = "",
                 timedOut = false,
-                activeSessionsCount = 0,
+                activeSessionsCount = currentState(root).tabs.count { !it.finished },
             )
         }
 
@@ -273,9 +273,7 @@ class WorkspaceTerminalSessionManager internal constructor(
                 ?: error("No active terminal session to kill in workspace")
             val existing = state.tabs.firstOrNull { it.id == targetId }
                 ?: error("Terminal session #$targetId not found")
-            withContext(Dispatchers.Main.immediate) {
-                closeTab(root, targetId)
-            }
+            closeTabBounded(root, existing)
             val remainingCount = currentState(root).tabs.size
             return WorkspaceTerminalInteractResult(
                 id = existing.id,
@@ -322,11 +320,24 @@ class WorkspaceTerminalSessionManager internal constructor(
                 input
             }
             val bytes = payload.toByteArray(Charsets.UTF_8)
-            withContext(Dispatchers.Main.immediate) {
-                if (targetTab.session.emulator == null) {
+            // emulator 还没初始化时必须先在主线程 updateSize；带超时，主线程忙就放弃而不是无下限挂着
+            if (targetTab.session.emulator == null) {
+                val sized = onMainBounded {
                     targetTab.session.updateSize(DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
                 }
-                targetTab.session.write(bytes, 0, bytes.size)
+                if (sized == null) {
+                    return inputNotAccepted(targetTab, root, "主线程无响应，无法初始化终端模拟器")
+                }
+            }
+            // 写输入必须用非阻塞版本并放在 IO 线程：ByteQueue 满了会 wait()，
+            // 之前在主线程上写，子进程一停止读 stdin 就会冻结主线程、让工具调用永远挂着且取消不回来
+            val accepted = withTimeoutOrNull(WRITE_INPUT_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    targetTab.session.writeNonBlocking(bytes, 0, bytes.size)
+                }
+            } ?: false
+            if (!accepted) {
+                return inputNotAccepted(targetTab, root, "终端输入缓冲已满或终端无响应（进程可能已停止读取 stdin）")
             }
         }
 
@@ -386,9 +397,7 @@ class WorkspaceTerminalSessionManager internal constructor(
 
         // 当终端内顶层 Shell 执行了 exit / Ctrl+D 退出时，自动关闭并移除该终端标签页
         if (hasExited) {
-            withContext(Dispatchers.Main.immediate) {
-                closeTab(root, finalTab.id)
-            }
+            closeTabBounded(root, finalTab)
         }
 
         val isAtPrompt = !hasExited && finalTree.isAtPrompt
@@ -420,7 +429,25 @@ class WorkspaceTerminalSessionManager internal constructor(
         tabId: Long?,
         createNew: Boolean,
         initialTitle: String? = null,
-    ): WorkspaceTerminalTab = creationMutex.withLock {
+    ): WorkspaceTerminalTab {
+        // 创建锁带超时：一次创建卡住（例如主线程正忙）不再堵死后面所有 workspace_terminal 调用
+        val resolved = withTimeoutOrNull(CREATION_LOCK_TIMEOUT_MS) {
+            creationMutex.withLock {
+                resolveOrCreateTargetTabLocked(workspace, tabId, createNew, initialTitle)
+            }
+        }
+        return resolved ?: error(
+            "终端忙：等待终端创建锁超过 ${CREATION_LOCK_TIMEOUT_MS}ms。终端本身仍在运行，" +
+                "可用 list_only 查看现有会话，或稍后重试。"
+        )
+    }
+
+    private suspend fun resolveOrCreateTargetTabLocked(
+        workspace: WorkspaceEntity,
+        tabId: Long?,
+        createNew: Boolean,
+        initialTitle: String? = null,
+    ): WorkspaceTerminalTab {
         val root = workspace.root
         if (!createNew) {
             val state = currentState(root)
@@ -430,11 +457,9 @@ class WorkspaceTerminalSessionManager internal constructor(
                     val exited = matched.finished || inspectTabState(matched).processExited
                     if (!exited) {
                         selectTab(root, matched.id)
-                        return@withLock matched
+                        return matched
                     } else {
-                        withContext(Dispatchers.Main.immediate) {
-                            closeTab(root, matched.id)
-                        }
+                        closeTabBounded(root, matched)
                     }
                 } else {
                     error("Terminal session #$tabId does not exist in this workspace. Omit `id` or set `new_session=true` to create a new terminal, or use `list_only=true` to inspect active terminal IDs.")
@@ -443,23 +468,25 @@ class WorkspaceTerminalSessionManager internal constructor(
                 val aliveSelected = state.tabs.firstOrNull { tab ->
                     tab.id == state.selectedTabId && !tab.finished && !inspectTabState(tab).processExited
                 }
-                if (aliveSelected != null) return@withLock aliveSelected
+                if (aliveSelected != null) return aliveSelected
 
                 val aliveLast = state.tabs.lastOrNull { tab ->
                     !tab.finished && !inspectTabState(tab).processExited
                 }
                 if (aliveLast != null) {
                     selectTab(root, aliveLast.id)
-                    return@withLock aliveLast
+                    return aliveLast
                 }
             }
         }
 
-        val created = createTabNow(
-            workspace = workspace,
-            onlyIfEmpty = false,
-            initialTitle = initialTitle,
-        ) ?: error("Failed to create terminal session for workspace $root")
+        val created = withTimeoutOrNull(MAIN_HOP_TIMEOUT_MS) {
+            createTabNow(
+                workspace = workspace,
+                onlyIfEmpty = false,
+                initialTitle = initialTitle,
+            )
+        } ?: error("Failed to create terminal session for workspace $root (创建失败或主线程在 ${MAIN_HOP_TIMEOUT_MS}ms 内没有响应)")
 
         // Wait for background TermSessionRunner to start transport (local fork or SSH handshake) and render initial prompt
         val start = System.currentTimeMillis()
@@ -474,7 +501,7 @@ class WorkspaceTerminalSessionManager internal constructor(
                 break
             }
         }
-        created
+        return created
     }
 
     private fun readTranscript(session: TerminalSession): String =
@@ -757,6 +784,77 @@ class WorkspaceTerminalSessionManager internal constructor(
         const val TAG = "WorkspaceTerminalManager"
         const val DEFAULT_TERMINAL_COLS = 120
         const val DEFAULT_TERMINAL_ROWS = 40
+
+        /** 跳主线程（tab 状态 / emulator 初始化 / 关标签）的最长等待：主线程忙时立即放弃，不再无下限挂着。 */
+        const val MAIN_HOP_TIMEOUT_MS = 3_000L
+
+        /** 等终端创建锁的最长时间：一次创建卡住不再堵死后面所有 workspace_terminal 调用。 */
+        const val CREATION_LOCK_TIMEOUT_MS = 5_000L
+
+        /** 往 PTY 写输入的最长等待（正常是非阻塞的，这里只是兜底）。 */
+        const val WRITE_INPUT_TIMEOUT_MS = 3_000L
+    }
+
+    /**
+     * 跳主线程执行 [block]，最多等 [MAIN_HOP_TIMEOUT_MS]；主线程忙时返回 null 而不是无限等待。
+     * 主线程一旦被别的东西卡住，任何 `withContext(Dispatchers.Main.immediate)` 都会无下限挂着，
+     * 而且已经派发出去的任务取消也收不回来，所以这里统一加超时。
+     */
+    private suspend fun <T> onMainBounded(
+        timeoutMs: Long = MAIN_HOP_TIMEOUT_MS,
+        block: () -> T,
+    ): T? = withTimeoutOrNull(timeoutMs) {
+        withContext(Dispatchers.Main.immediate) { block() }
+    }
+
+    /**
+     * 杀掉终端会话的进程部分。`finishIfRunning()` 只是 synchronized + 扫 /proc，不依赖主线程，
+     * 所以放在 IO 线程执行：主线程已经卡死时 kill 依然能生效。
+     */
+    private suspend fun killSessionOffMain(session: TerminalSession) {
+        withContext(Dispatchers.IO) {
+            runCatching { session.finishIfRunning() }
+                .onFailure { Log.w(TAG, "Failed to kill terminal session off main thread", it) }
+        }
+    }
+
+    /** 先在 IO 线程把进程杀掉，再（带超时）跳主线程把标签从状态里移除。 */
+    private suspend fun closeTabBounded(root: String, tab: WorkspaceTerminalTab) {
+        killSessionOffMain(tab.session)
+        val closed = onMainBounded { closeTab(root, tab.id) }
+        if (closed == null) {
+            Log.w(TAG, "Main thread busy: terminal tab ${tab.id} killed but still listed until the UI catches up")
+        }
+    }
+
+    /** 本次输入没能送进终端：立即返回、不等输出。终端本身仍在运行。 */
+    private fun inputNotAccepted(
+        tab: WorkspaceTerminalTab,
+        root: String,
+        reason: String,
+    ): WorkspaceTerminalInteractResult {
+        val tree = inspectTabState(tab)
+        val snapshot = readTranscript(tab.session)
+            .lineSequence()
+            .toList()
+            .takeLast(DEFAULT_TERMINAL_ROWS)
+            .joinToString("\n")
+            .trimEnd()
+        return WorkspaceTerminalInteractResult(
+            id = tab.id,
+            number = tab.number,
+            title = tab.customTitle ?: tab.title,
+            status = "input_not_accepted",
+            isAtPrompt = tree.isAtPrompt,
+            shellPid = tree.shellPid,
+            foregroundPgid = tree.foregroundPgid,
+            foregroundCommand = tree.foregroundCommand,
+            incrementalOutput = "$reason。本次输入未被接受；终端本身仍在运行，" +
+                "可用不带 input 的调用或 list_only 查看输出，或 kill=true 关闭。",
+            screenSnapshot = snapshot,
+            timedOut = false,
+            activeSessionsCount = currentState(root).tabs.count { !it.finished },
+        )
     }
 }
 

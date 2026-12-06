@@ -68,7 +68,9 @@ class ChatToolFactory(
             }
 
             if (assistant.enableRecentChatsReference ||
-                (assistant.isSubAgentEnabled && !isSubConversation)
+                (assistant.isSubAgentEnabled && !isSubConversation) ||
+                // 开启「允许把自己作为子代理派发」后，没绑定子代理助手也要能拿到 conversation_send
+                (assistant.subAgentAllowSelfFork && !isSubConversation)
             ) {
                 addAll(
                     createConversationTools(
@@ -84,6 +86,10 @@ class ChatToolFactory(
                         workspaceRepository = workspaceRepository,
                     )
                 )
+            }
+            // 子代理给主代理留言的工具：只在子代理会话里出现，可在该助手的「子代理工具管理」里关闭
+            if (isSubConversation && assistant.subAgentEnableReportTool) {
+                add(createSubAgentReportTool())
             }
             addAll(
                 createWorkspaceToolsIfReady(
@@ -146,8 +152,11 @@ class ChatToolFactory(
         // 子代理会话：工具是否需要审批完全由该子代理的「用户审批 (subAgentUserApprovalTools)」与「主代理审批 (subAgentAgentApprovalTools)」决定
         val mcpServerNameToId = settings.mcpServers.associate { it.commonOptions.name to it.id }
         return rawTools.map { tool ->
-            val requiresSubApproval = assistant.requiresSubAgentUserApproval(tool.name, mcpServerNameToId) ||
-                assistant.requiresSubAgentAgentApproval(tool.name, mcpServerNameToId)
+            // 留言工具只是记一条记录，任何审批配置下都免审批
+            val requiresSubApproval = tool.name != me.rerere.rikkahub.service.SUB_AGENT_REPORT_TOOL_NAME && (
+                assistant.requiresSubAgentUserApproval(tool.name, mcpServerNameToId) ||
+                    assistant.requiresSubAgentAgentApproval(tool.name, mcpServerNameToId)
+                )
             tool.copy(
                 needsApproval = { input ->
                     if (!requiresSubApproval) {

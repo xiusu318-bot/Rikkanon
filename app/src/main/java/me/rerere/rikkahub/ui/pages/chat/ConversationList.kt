@@ -257,19 +257,35 @@ fun ColumnScope.ConversationList(
                                 modifier = Modifier.animateItem()
                             )
                             if (effectiveExpanded && itemChildIds.isNotEmpty()) {
-                                itemChildIds.forEach { childId ->
-                                    LaunchedEffect(childId) {
-                                        chatService.ensureConversationLoaded(childId)
+                                val activeTreeChildIds = remember(itemChildIds, conversationJobs, current.id) {
+                                    itemChildIds.filter { it in conversationJobs || it == current.id }
+                                }
+                                val liveTreeChildConvs = buildMap<Uuid, Conversation>(activeTreeChildIds.size) {
+                                    activeTreeChildIds.forEach { childId ->
+                                        androidx.compose.runtime.key(childId) {
+                                            val childFlow = remember(childId) { chatService.getConversationFlow(childId) }
+                                            val childConv by childFlow.collectAsStateWithLifecycle()
+                                            put(childId, childConv)
+                                        }
                                     }
-                                    val childFlow = remember(childId) { chatService.getConversationFlow(childId) }
-                                    val childConv by childFlow.collectAsStateWithLifecycle()
-                                    SubConversationTreeItem(
-                                        conversation = childConv,
-                                        selected = childId == current.id,
-                                        loading = childId in conversationJobs,
-                                        onClick = { onClick(childConv) },
-                                        onDelete = { onDelete(childConv) },
-                                    )
+                                }
+                                var childSummaries by remember(item.conversation.id) {
+                                    mutableStateOf<Map<Uuid, Conversation>>(emptyMap())
+                                }
+                                LaunchedEffect(itemChildIds, activeTreeChildIds) {
+                                    childSummaries = chatService.getSubConversationSummaries(itemChildIds)
+                                }
+                                itemChildIds.forEach { childId ->
+                                    val childConv = liveTreeChildConvs[childId] ?: childSummaries[childId]
+                                    if (childConv != null) {
+                                        SubConversationTreeItem(
+                                            conversation = childConv,
+                                            selected = childId == current.id,
+                                            loading = childId in conversationJobs,
+                                            onClick = { onClick(childConv) },
+                                            onDelete = { onDelete(childConv) },
+                                        )
+                                    }
                                 }
                             }
                         }

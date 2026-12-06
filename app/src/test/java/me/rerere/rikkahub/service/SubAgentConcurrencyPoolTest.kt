@@ -285,4 +285,67 @@ class SubAgentConcurrencyPoolTest {
         assertTrue(newSignal.isCompleted)
         assertFalse(oldSignal.isCompleted)
     }
+
+    @Test
+    fun `tryAdmit rejects once running, queued and reserved children reach the limit, and frees the place when released`() = runBlocking {
+        val pool = SubAgentConcurrencyPool()
+        val parentId = Uuid.random()
+        val a = Uuid.random()
+        val b = Uuid.random()
+        val c = Uuid.random()
+
+        // 两个名额：a、b 依次占上，c 被拒绝并能看到是谁占着
+        assertTrue(pool.tryAdmit(parentId, a, limit = 2).admitted)
+        assertTrue(pool.tryAdmit(parentId, b, limit = 2).admitted)
+        val rejected = pool.tryAdmit(parentId, c, limit = 2)
+        assertFalse(rejected.admitted)
+        assertEquals(2, rejected.limit)
+        assertEquals(listOf(a, b), rejected.occupied)
+
+        // 已经占着名额的重复申请不重复计数
+        assertTrue(pool.tryAdmit(parentId, a, limit = 2).admitted)
+        assertFalse(pool.tryAdmit(parentId, c, limit = 2).admitted)
+
+        // 别的主对话互不影响
+        assertTrue(pool.tryAdmit(Uuid.random(), c, limit = 1).admitted)
+
+        // a 没能开跑、归还预占后，c 可以进来
+        pool.releaseReservation(parentId, a)
+        assertTrue(pool.tryAdmit(parentId, c, limit = 2).admitted)
+    }
+
+    @Test
+    fun `a reserved place becomes a running slot in withSlot and is freed when the turn ends`() = runBlocking {
+        val pool = SubAgentConcurrencyPool()
+        val parentId = Uuid.random()
+        val a = Uuid.random()
+        val b = Uuid.random()
+        val running = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+
+        assertTrue(pool.tryAdmit(parentId, a, limit = 1).admitted)
+        val job = launch(Dispatchers.Default) {
+            pool.withSlot(
+                parentId = parentId,
+                childId = a,
+                getMaxConcurrency = { 1 },
+                onWaitingQueue = { error("an admitted child must not queue") },
+                onAcquired = { running.complete(Unit) },
+            ) {
+                finish.await()
+            }
+        }
+        withTimeout(5_000) { running.await() }
+
+        // 预占已转为正式占用：只算一个名额，b 进不来
+        assertEquals(1, pool.activeCount(parentId))
+        val rejected = pool.tryAdmit(parentId, b, limit = 1)
+        assertFalse(rejected.admitted)
+        assertEquals(listOf(a), rejected.occupied)
+
+        finish.complete(Unit)
+        withTimeout(5_000) { job.join() }
+        assertEquals(0, pool.activeCount(parentId))
+        assertTrue(pool.tryAdmit(parentId, b, limit = 1).admitted)
+    }
 }

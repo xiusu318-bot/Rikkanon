@@ -231,6 +231,25 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
+    /**
+     * Non-blocking variant of {@link #write}: never waits for the input queue to drain, so it is safe to call from
+     * the main thread or from an AI tool call that must not be blocked by a process which stopped reading stdin.
+     *
+     * @return whether the whole payload was accepted (false means nothing or only part of it was queued).
+     */
+    public boolean writeNonBlocking(byte[] data, int offset, int count) {
+        if (mEmulator == null || !isRunning()) return false;
+        if (!mTransportStarted) {
+            synchronized (this) {
+                if (count > mPendingInput.length - mPendingInputLength) return false;
+                System.arraycopy(data, offset, mPendingInput, mPendingInputLength, count);
+                mPendingInputLength += count;
+            }
+            return true;
+        }
+        return mTerminalToProcessIOQueue.tryWrite(data, offset, count) == count;
+    }
+
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
     public void writeCodePoint(boolean prependEscape, int codePoint) {
         if (codePoint > 1114111 || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {

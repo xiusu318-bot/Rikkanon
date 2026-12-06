@@ -16,8 +16,9 @@
 
 > [!WARNING]
 > ### ⚠️ 更新预警与项目声明（使用前必读）
-> 1. **📢 `v1.3.1` 更新建议（修复多个重大 Bug，建议更新）**：
->    - 本次 `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（包括单块长文本/密集换行渲染卡顿与 OOM、多助手切换或久看子代理后后台唤醒导致主代理消失并异常迁移至其他助手、子代理并发槽位泄漏与并发落库冲突、消息/工具编辑器点击下方内容跳回顶部、极速模型流式跳拍，以及 Release 包 `BadParcelableException` 状态恢复崩溃等）。**虽然作者依然未经全场景充分测试（个人日常自用向），但相比 `v1.3.0` 稳定性提升明显，建议更新**（升级前仍建议先备份聊天记录与配置）。
+> 1. **📢 `v1.3.2` 更新说明（优化子代理相关逻辑与界面性能、修复工具阻塞点）**：
+>    - 本次 `v1.3.2` 主要优化了子代理调度、读取与多子代理界面性能，并修复了工作区终端等工具调用阻塞点及非阻塞停止链路。**本版本更新暂时未经充分测试（个人日常自用向），请谨慎更新，升级前建议先备份聊天记录与配置**。
+>    - `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（长文本渲染卡顿与 OOM、多助手切换后后台唤醒导致主代理消失错位、子代理并发槽位泄漏、编辑器获焦回顶与 Release 状态恢复崩溃等），稳定性相比 `v1.3.0` 明显提升。
 >    - **关于新增「主题美化（界面自定义）」功能的说明**：这个模块**目前不太稳定，也不太好用**（默认关闭）。因为个人爱好原因，宿主侧**只做了偏底层的底座能力**，没有提供省事的一键换皮模板或现成封装；如果只是简单改色还好，**想把界面彻底改成另一种风格基本需要手写代码覆盖很多插槽和页面，并不灵活方便**，唯一相对好一点的地方大概是限制少、相对自由一些。
 > 2. **🚨 插件系统无限制与源码自审声明（重要）**：
 >    - **请务必了解所安装插件的全部源代码及具体作用**：在导入和启用任何插件前，请确保它是你自己编写的代码，或你已完整审阅并明确知晓其全部源码与行为逻辑。
@@ -38,6 +39,19 @@
 | [**`ADVANCED_PROMPT_DOCS.md`**](ADVANCED_PROMPT_DOCS.md) | 高级提示词组装、JSON 显式缓存编排、世界书与深度正则说明 |
 | [**`PLUGIN_API_DOC.md`**](PLUGIN_API_DOC.md) | JS 插件开发与注册接口文档（含 `rikka.java` / `rikka.host` / `rikka.hook`） |
 | [**`PLUGIN_DESIGN.md`**](PLUGIN_DESIGN.md) | JS 插件系统运行时与架构设计说明 |
+
+---
+
+## 📌 v1.3.2 更新内容（优化子代理相关逻辑与界面性能、修复工具阻塞点）
+
+> **⚠️ 说明**：本次更新主要优化子代理相关逻辑与多子代理界面性能，并修复工作区终端等工具调用阻塞点。**本版本暂时未经充分测试，请谨慎更新（升级前建议先备份数据）**；完整记录见 [`MOD_DOCS.md`](MOD_DOCS.md)。
+
+1. **工作区终端非阻塞化与锁超时保护**（`terminal/src/main/java/com/termux/terminal/ByteQueue.java`、`TerminalSession.java`、`app/src/main/java/me/rerere/rikkahub/ui/pages/extensions/workspace/WorkspaceTerminalSessionManager.kt`、`data/ai/tools/WorkspaceTools.kt`）：PTY 输入改为非阻塞写入并移至 IO 线程，缓冲满或无响应时直接返回 `status: "input_not_accepted"`；关标签、模拟器初始化、创建会话等主线程操作加 3 秒超时，终端创建锁加 5 秒超时；`kill` / `kill_all` 先在 IO 线程杀进程再移除界面标签。
+2. **非阻塞停止链路与子代理有界删除**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`data/ai/tools/ConversationTools.kt`）：`stopGeneration`、`conversation_stop` 与 `conversation_send(interrupt=true)` 发出取消信号后立即返回，收尾移至后台（`stopCleanupJobs`），新增 `stopGenerationAndWait`；`conversation_delete` 最多等 5 秒确认子代理停止，超时返回 `status: "not_deleted"` 且不删库。
+3. **子代理调度、并发限流、等待与通知优化**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`service/SubAgentConcurrencyPool.kt`、`data/ai/tools/ConversationTools.kt`、`ui/components/message/tools/BuiltinToolUIs.kt`、`ToolUI.kt`）：`conversation_send` / `conversation_approve` 在 `wait=true` 时要求显式传入 `timeout_sec`；向运行中子代理插话立即返回（`delivery: "queued"`），待审批阻塞返回 `delivery: "blocked_by_approval"`，超出并发上限直接拒绝（`status: "rejected"`）；新增 `conversation_wait`（支持按时长、步数或 `return_on_first` 等待）与 `conversation_report` 重点标记工具；精简后台完成通知与同步返回（汇总工具调用总数、最后 3 段正文、重点标记与修改文件清单）。
+4. **子代理按「步」分页读取与免截断**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`data/ai/tools/ConversationTools.kt`、`data/ai/tools/SubConversationJsonView.kt`、`data/ai/GenerationLoop.kt`）：`conversation_read` 读取子代理改为按固定「步」编号分页（默认最后 5 步，支持负数 `offset` 与 `prev_offset`/`next_offset`）；`conversation_read`、`conversation_read_json`、`conversation_wait` 立即返回且免除 32KB 工具输出截断。
+5. **新增「复制自己为子代理」（`fork_context`）与提示词隔离**（`app/src/main/java/me/rerere/rikkahub/data/model/Assistant.kt`、`ui/pages/assistant/detail/AssistantSubAgentPage.kt`、`data/ai/tools/ChatToolFactory.kt`、`data/ai/tools/ConversationTools.kt`、`service/ChatService.kt`、`data/ai/transformers/WorkspaceReminderTransformer.kt`）：助手子代理操作权限新增「允许把自己作为子代理派发」开关（默认关），支持在 `conversation_send` 中传入 `fork_context: "task" | "full"` 克隆当前会话上下文为 `[Fork]` 分身；子代理会话不再注入子代理控制工具说明。
+6. **多子代理界面性能、轻量摘要查询与流式缓存优化**（`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt`、`ChatVM.kt`、`ConversationList.kt`、`data/db/dao/ConversationDAO.kt`、`data/repository/ConversationRepository.kt`、`ui/src/main/java/me/rerere/ui/markdown/Markdown.kt`、`ui/components/message/ChatMessage.kt`）：`SubAgentPeekSheet` 改为 `LazyColumn` 懒加载、超长消息截断可展开并补齐空闲回收引用计数；数据库子代理查询跳过 `nodes` 大字段，顶栏与侧边栏仅对运行中子代理保持实时流订阅、空闲子代理读取轻量摘要；流式输出期间跳过向全局 `MarkdownDocumentCache` 写入中间前缀。
 
 ---
 
@@ -66,9 +80,12 @@
 
 ## 🚀 安装包下载
 
-前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**更新前请先备份数据**）：
+前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**本版本暂时未经充分测试，请谨慎更新，升级前请先备份数据**）：
 
-- 📱 **ARM64 版本（手机主力包）**：[`Rikkanon_v1.3.1_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.1/Rikkanon_v1.3.1_Release_arm64-v8a.apk)
+- 📱 **ARM64 版本（手机主力包）**：[`Rikkanon_v1.3.2_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a.apk)
+  - `versionCode = 195`，约 `20M`，签名证书与 `v1.3.1` 一致，可直接覆盖安装
+  - **SHA-256**：`d7caf93b9ce930b5658de8bd9d7e813cac2a38f85a7c61e14d42c83951570b92`
+- 📦 上一版：[`Rikkanon_v1.3.1_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.1/Rikkanon_v1.3.1_Release_arm64-v8a.apk)
 
 ---
 

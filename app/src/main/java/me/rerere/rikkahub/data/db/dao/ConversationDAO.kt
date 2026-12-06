@@ -93,8 +93,11 @@ interface ConversationDAO {
     @Query("UPDATE conversationentity SET suggestions = :suggestions WHERE id = :id")
     suspend fun updateSuggestions(id: String, suggestions: String)
 
-    @Query("SELECT * FROM conversationentity WHERE config LIKE '%' || :parentId || '%' ORDER BY update_at DESC")
-    suspend fun getConversationsReferencingParent(parentId: String): List<ConversationEntity>
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE config LIKE '%' || :parentId || '%' ORDER BY update_at DESC")
+    suspend fun getConversationsReferencingParent(parentId: String): List<LightConversationEntity>
+
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE id IN (:ids)")
+    suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
 
     @Query("UPDATE conversationentity SET update_at = :updateAt WHERE id = :id")
     suspend fun updateTimestamp(id: String, updateAt: Long)

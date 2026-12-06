@@ -49,11 +49,14 @@ data class Assistant(
     val subAgentUserApprovalTools: Set<String> = emptySet(),  // 作为子代理运行时需【用户】审批的工具/类别集合
     val subAgentAgentApprovalTools: Set<String> = emptySet(), // 作为子代理运行时需【主代理】审批的工具/类别集合
     val subAgentMaxSteps: Int = 0,                      // 作为子代理运行时单轮默认最大工具调用步数（0 表示不设限）
+    val subAgentEnableReportTool: Boolean = true,       // 作为子代理运行时挂载给主代理留言的工具 (conversation_report)
     // 主代理对子代理的 4 项进阶控制权限开关（最低基础权限为单次同步派发并仅拿最终回复）
-    val subAgentAllowInspect: Boolean = true,           // 权限1：允许窥屏读取子代理状态/消息历史 (conversation_read) 及返回工具步骤 (tool_steps)
+    val subAgentAllowInspect: Boolean = true,           // 权限1：允许窥屏读取子代理状态/消息历史 (conversation_read) 及返回工具调用总数与改过的文件 (tool_calls / files_changed)
     val subAgentAllowMultiTurnAndAsync: Boolean = true, // 权限2：允许对已有子代理多轮追问 (conversation_id) 与后台异步并发 (wait=false)
     val subAgentAllowInterruptAndStop: Boolean = true,  // 权限3：允许中途打断改派 (interrupt=true) 与强制停止 (conversation_stop)
     val subAgentAllowDelete: Boolean = false,           // 权限4：最高权限，允许主代理彻底删除销毁子代理对话 (conversation_delete)
+    // 允许主代理把自己（当前对话的上下文）复制成一个子代理并直接指挥它 (conversation_send 的 fork_context)
+    val subAgentAllowSelfFork: Boolean = false,
     // 主代理调用子代理相关操作前的审批开关
     val subAgentApproveSpawn: Boolean = false,          // 派发新子代理前需用户审批
     val subAgentApproveFollowUp: Boolean = false,       // 多轮追问子代理前需用户审批

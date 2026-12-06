@@ -308,6 +308,13 @@ class ChatVM(
 
     suspend fun ensureSubConversationLoaded(childId: Uuid) = chatService.ensureConversationLoaded(childId)
 
+    suspend fun getSubConversationSummaries(ids: Collection<Uuid>): Map<Uuid, Conversation> =
+        chatService.getSubConversationSummaries(ids)
+
+    fun addSubConversationReference(childId: Uuid) = chatService.addConversationReference(childId)
+
+    fun removeSubConversationReference(childId: Uuid) = chatService.removeConversationReference(childId)
+
     suspend fun reconcileSubAgents() {
         if (conversation.value.config?.parentConversationId == null) {
             chatService.discoverAllChildConversationIds(_conversationId)

@@ -1,6 +1,6 @@
 # Rikkanon 功能与架构说明文档（基于 RikkaHub 二开）
 
-> **当前版本**：`v1.3.1`（修复多个重大 Bug，虽仍未充分测试但**建议更新**）  
+> **当前版本**：`v1.3.2`（优化子代理相关逻辑与界面性能、修复工作区终端等工具阻塞点；**暂时未经充分测试，请谨慎更新**）  
 > **应用包名**：`me.rerere.rikkahub.rikkanon`（与原版 `me.rerere.rikkahub` 独立共存，互不覆盖）
 
 本文档介绍 **Rikkanon** 相对上游的主要二开模块设计与版本记录，包括 **界面自定义（主题美化）底座**、**高自由度 JS 插件系统**、**高级提示词模式与世界书**、**多代理分模块出站与沙盒透明出网**、**工作区持久化多终端**、**子代理（Sub-Agent）协作与主从跟随 UI**，以及 **生成控制、消息编辑器、密钥代名词脱敏与渠道继承**。
@@ -15,7 +15,8 @@
 > [!WARNING]
 > ### ⚠️ 稳定性与插件安全声明（必读）
 > 1. **版本状态与主题美化模块局限**：
->    - 本次 `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（长文本渲染 OOM、多助手切换后后台唤醒导致主代理消失错位、子代理并发槽位泄漏、编辑器获焦回顶与 Release 状态恢复崩溃等）。**虽然作者依然未做全场景充分测试，但相比 `v1.3.0` 稳定性明显提升，建议更新**（升级前仍建议先备份重要数据）。
+>    - 当前 `v1.3.2` 主要优化了子代理相关调度/界面逻辑，并修复了工作区终端等工具调用阻塞点与非阻塞停止链路。**本版本更新暂时未经充分测试（个人日常自用向），请谨慎更新，升级前务必先备份聊天记录与配置数据**。
+>    - `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（长文本渲染 OOM、多助手切换后后台唤醒导致主代理消失错位、子代理并发槽位泄漏、编辑器获焦回顶与 Release 状态恢复崩溃等），相比 `v1.3.0` 稳定性明显提升。
 >    - 新增的「界面自定义（主题美化）」功能**目前不太稳定、也不太好用**（默认关闭）。出于个人偏好，宿主仅添加了偏底层的渲染、插槽与反射底座，未做傻瓜式模板封装；若想彻底改造界面外观，需要手写代码覆盖大量插槽与二级页面，并不灵活省事，仅在自由度上相对宽松一些。
 > 2. **插件系统安全声明**：
 >    - **请务必了解所安装插件的全部源代码及具体作用**：请仅导入和启用你自己编写、或已完整审阅全部源码并明确知晓其行为逻辑的插件。
@@ -80,6 +81,7 @@
 1. **共享持久化终端池**：支持本地沙盒与远程 SSH 工作区，主对话、子代理与终端 UI 共用同一终端池；支持多命名终端、`#id` 操控、`exit`/`Ctrl+D` 自动关页及 `kill`/`kill_all`。
 2. **进程树状态检测与双视图输出**：检测顶层交互式 Shell 与前台活跃子进程，命令回到提示符后及时返回增量输出（`incrementalOutput`）与 40 行屏幕快照（`screenSnapshot`）。
 3. **工具「启用/审批」分离与沙箱兼容补丁**：5 项工作区工具支持分别控制启用与审批；本地沙盒内置共享内存挂载、不可读系统状态节点兜底、Node.js 网卡枚举兼容、`apt`/`dpkg` 防锁死、轻量服务脚本及常用环境变量补丁。
+4. **非阻塞写入与超时保护（`v1.3.2`）**：PTY 输入改用非阻塞写入并置于 IO 线程（`ByteQueue.tryWrite` / `TerminalSession.writeNonBlocking`），子进程停止读 stdin 时返回 `status: "input_not_accepted"`，不再阻塞主线程或挂死工具调用；关标签、初始化模拟器、创建会话统一设 3 秒超时，终端创建锁设 5 秒超时；`kill` / `kill_all` 先在 IO 线程杀掉进程再更新界面。
 
 ---
 
@@ -87,7 +89,10 @@
 
 1. **多助手绑定与职责注入**：支持勾选绑定多个助手作为子代理（各自独立模型、提示词、思考强度、MCP 与 Skills），助手多行标签直接作为职责说明注入派发工具定义。
 2. **独立工具开关与双轨审批**：支持配置子代理单轮步数上限与可用工具，并对每个已开启工具分别提供 **`[用户]`** 与 **`[主代理]`**（`conversation_approve`）审批开关。
-3. **分级控制、按需读取/JSON 兜底、分支克隆隔离与主从 UI**：支持 0~4 级控制权限、并发限制池（动态调高并发即时 FIFO 唤醒、取消零槽位泄漏）、全中断态通知唤醒（与 UI 当前助手彻底隔离，切助手或久看子代理绝不篡改主代理归属）、`sub_1` 局部编号路由、父子映射单调合并与数据库反查兜底及主对话分支（Fork）深拷贝隔离；`conversation_read` 默认拉取最近 5 条并支持 `roles`/`include`/`tool_call_ids`/`max_chars` 精确筛选与显式 `offset` 分页，另提供 `conversation_read_json` 虚拟 JSON 文件兜底阅读对话区底层存储（按行/负行号/`json_path`/`query` 检索，不含预设与工具定义）；聊天页顶栏提供终端与子代理紧凑胶囊及实时窥屏小窗，左侧抽屉在主代理助手下以树状缩进挂载、在子代理自身助手列表下直接展示可点击条目。
+3. **分级控制、按步读取/JSON 兜底、分支克隆隔离与主从 UI**：支持 0~4 级控制权限、并发上限（主代理派发或追问超限时直接返回 `status: "rejected"`；界面直接发送与审批恢复由限流池排队，动态调高并发即时 FIFO 唤醒）、全中断态通知唤醒、`sub_1` 局部编号路由、父子映射单调合并与数据库轻量反查；`conversation_read` 按固定「步」编号分页读取子代理（默认最后 5 步，支持负数 `offset` 与 `prev_offset`/`next_offset`），调用立即返回且免截断；`conversation_read_json` 支持按行/负行号/`json_path`/`query` 翻页读取底层存储；聊天页顶栏提供终端与子代理紧凑胶囊及 `LazyColumn` 懒加载实时窥屏面板（空闲子代理仅查轻量摘要、不常驻完整消息树），左侧抽屉支持树状缩进挂载。
+4. **非阻塞停止、插话、等待与有界删除（`v1.3.2`）**：`conversation_send` / `conversation_approve` 在 `wait=true` 时需显式传入 `timeout_sec`，到点自动转后台通知；向运行中子代理插话立即返回（`delivery: "queued"`），待审批阻塞返回 `delivery: "blocked_by_approval"`；`stopGeneration`、`conversation_stop` 与 `interrupt=true` 发出取消信号后立即返回并移至后台收尾（提供 `stopGenerationAndWait`）；`conversation_delete` 最多等待 5 秒确认停止，超时返回 `status: "not_deleted"` 且不删库；补充工具 `conversation_wait` 支持按时长、步数或 `return_on_first` 等待子代理。
+5. **后台完成通知精简与重点标记（`conversation_report`）**：后台完成通知与同步返回统一汇总状态、本轮工具调用总数、本轮最后 3 段正文、重点标记（`conversation_report`）及经 `workspace_write_file` / `workspace_edit_file` 修改的文件清单（最多列 30 个），待主代理审批工具完整列出。
+6. **复制自己为子代理（`fork_context`，`v1.3.2`）**：助手「子代理管理 → 操作权限」提供 **「允许把自己作为子代理派发」** 开关（`subAgentAllowSelfFork`，默认关）；支持在 `conversation_send` 中传 `fork_context: "task" | "full"` 克隆当前会话上下文为 `[Fork]` 分身（深拷贝当前分支与附件，跳过重复记忆整理，且不向子代理会话注入子代理控制工具提示）。
 
 ---
 
@@ -115,6 +120,27 @@
 ---
 
 ## 三、 版本更新记录 (Changelog)
+
+### v1.3.2（优化子代理相关逻辑与界面性能、修复工作区终端等工具阻塞点；`versionCode = 195`）
+> **提示**：本次更新优化了子代理调度/读取/界面性能，并修复了工作区终端等工具调用阻塞点。**本版本暂时未经充分测试，请谨慎更新（升级前建议先备份数据）**。
+
+1. **工作区终端非阻塞化与锁超时保护**（`terminal/src/main/java/com/termux/terminal/ByteQueue.java`、`terminal/src/main/java/com/termux/terminal/TerminalSession.java`、`app/src/main/java/me/rerere/rikkahub/ui/pages/extensions/workspace/WorkspaceTerminalSessionManager.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/WorkspaceTools.kt`）：
+   - PTY 输入改为非阻塞写入并移至 IO 线程（`ByteQueue.tryWrite` / `TerminalSession.writeNonBlocking`），缓冲满或无响应时直接返回 `status: "input_not_accepted"`，避免阻塞主线程或挂死工具调用；
+   - 关标签、初始化模拟器、创建会话等主线程操作统一设 3 秒超时（`onMainBounded`），终端创建锁设 5 秒超时；`kill` / `kill_all` 先在 IO 线程终止进程再更新界面标签。
+2. **非阻塞停止链路与子代理有界删除**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`）：
+   - `stopGeneration`、`conversation_stop` 与 `conversation_send(interrupt=true)` 发出取消信号后立即返回，任务退出与中断工具状态补写移至后台收尾（`stopCleanupJobs`），并提供 `stopGenerationAndWait`；
+   - `conversation_delete` 最多等待 5 秒确认子代理停止，超时返回 `status: "not_deleted"` 且不删库，防止旧轮收尾写回幽灵会话。
+3. **子代理调度、并发限流、等待与通知逻辑优化**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`app/src/main/java/me/rerere/rikkahub/service/SubAgentConcurrencyPool.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`、`app/src/main/java/me/rerere/rikkahub/ui/components/message/tools/BuiltinToolUIs.kt`、`app/src/main/java/me/rerere/rikkahub/ui/components/message/tools/ToolUI.kt`）：
+   - `conversation_send` / `conversation_approve` 在 `wait=true` 时要求显式传入 `timeout_sec`，超时自动转后台通知；给运行中子代理插话排入队列后立即返回（`delivery: "queued"`），停在待审批时返回 `delivery: "blocked_by_approval"`；超出并发上限时直接拒绝返回 `status: "rejected"`；
+   - 新增 `conversation_wait`（支持按时长、步数或 `return_on_first` 等待）与 `conversation_report` 重点标记工具；精简后台完成通知与同步返回（汇总工具调用总数、本轮最后 3 段正文、重点标记及写入/编辑文件清单），修正内存空闲回收后的子代理运行状态判定。
+4. **子代理按「步」分页读取与输出免截断**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/SubConversationJsonView.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt`）：
+   - `conversation_read` 读取子代理改为按固定「步」编号分页（用户消息、助手正文、工具调用各算一步，默认最后 5 步，支持负数 `offset` 与 `prev_offset`/`next_offset`）；
+   - `conversation_read`、`conversation_read_json`、`conversation_wait` 调用立即返回且免除 32KB 工具输出截断；`conversation_read_json` 支持长字符串按真实换行与折行编号翻页读取。
+5. **新增「复制自己为子代理」（`fork_context`）与提示词隔离**（`app/src/main/java/me/rerere/rikkahub/data/model/Assistant.kt`、`app/src/main/java/me/rerere/rikkahub/ui/pages/assistant/detail/AssistantSubAgentPage.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/ChatToolFactory.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`、`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`app/src/main/java/me/rerere/rikkahub/data/ai/transformers/WorkspaceReminderTransformer.kt`）：
+   - 助手「子代理管理 → 操作权限」新增开关「允许把自己作为子代理派发」（`subAgentAllowSelfFork`，默认关）；`conversation_send` 支持 `fork_context: "task" | "full"` 克隆当前会话上下文为 `[Fork]` 分身（深拷贝当前分支与附件并避免重复整理记忆）；子代理会话不再注入子代理控制工具说明。
+6. **多子代理界面性能、轻量摘要查询与流式缓存优化**（`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt`、`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatVM.kt`、`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ConversationList.kt`、`app/src/main/java/me/rerere/rikkahub/data/db/dao/ConversationDAO.kt`、`app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt`、`ui/src/main/java/me/rerere/ui/markdown/Markdown.kt`、`app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt`）：
+   - 子代理预览面板（`SubAgentPeekSheet`）改为 `LazyColumn` 懒加载，单条长消息默认截断可展开，并补齐引用计数使关闭后的空闲副本自动回收释放内存；
+   - 数据库子代理查询跳过 `nodes` 大字段，顶栏与侧边栏改为仅对运行中子代理保持实时流订阅、空闲子代理读取轻量摘要，降低多子代理 / `[Fork]` 副本内存占用与切回前台延迟；流式输出期间跳过向全局 `MarkdownDocumentCache` 写入中间前缀。
 
 ### v1.3.1（修复多个重大 Bug：长文本防 OOM 与自适应流式、密钥双模式与熔断脱敏加固、子代理并发/精准读取/JSON 兜底/多助手归属隔离、消息编辑器防回顶与 Release 状态恢复修复）
 > **提示**：本次更新集中修复了多个较严重的重大 Bug，**虽然作者依然未做全场景充分测试，但相比 `v1.3.0` 稳定性提升明显，建议更新**（升级前仍建议做好数据备份）。

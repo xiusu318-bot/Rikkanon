@@ -129,12 +129,16 @@ private object MarkdownDocumentCache {
  * - 流式高频更新在后台线程合并（conflate）解析，自动跳过中间过时版本。
  */
 @Composable
-fun rememberMarkdownDocument(content: String, softBreakAsLineBreak: Boolean = true): MarkdownDocument {
+fun rememberMarkdownDocument(
+    content: String,
+    softBreakAsLineBreak: Boolean = true,
+    useCache: Boolean = true,
+): MarkdownDocument {
     val state = remember(softBreakAsLineBreak) {
         val initial = MarkdownDocumentCache.get(content, softBreakAsLineBreak)
             ?: if (content.length <= SYNC_INITIAL_PARSE_MAX_CHARS) {
                 parseMarkdown(content, softBreakAsLineBreak).also {
-                    MarkdownDocumentCache.put(it, softBreakAsLineBreak)
+                    if (useCache) MarkdownDocumentCache.put(it, softBreakAsLineBreak)
                 }
             } else {
                 // 超长未缓存文本首帧不阻塞 UI 线程，source 置空触发下方后台立即完整解析
@@ -147,6 +151,15 @@ fun rememberMarkdownDocument(content: String, softBreakAsLineBreak: Boolean = tr
         mutableStateOf(initial)
     }
     val currentContent by rememberUpdatedState(content)
+    val currentUseCache by rememberUpdatedState(useCache)
+    LaunchedEffect(useCache, softBreakAsLineBreak) {
+        if (useCache) {
+            val doc = state.value
+            if (doc.source.isNotEmpty() && doc.source == currentContent) {
+                MarkdownDocumentCache.put(doc, softBreakAsLineBreak)
+            }
+        }
+    }
     LaunchedEffect(state, softBreakAsLineBreak) {
         snapshotFlow { currentContent }
             .conflate()
@@ -154,7 +167,9 @@ fun rememberMarkdownDocument(content: String, softBreakAsLineBreak: Boolean = tr
             .mapNotNull { latest ->
                 MarkdownDocumentCache.get(latest, softBreakAsLineBreak)
                     ?: runCatching { parseMarkdown(latest, softBreakAsLineBreak) }.getOrNull()?.also { parsed ->
-                        MarkdownDocumentCache.put(parsed, softBreakAsLineBreak)
+                        if (currentUseCache) {
+                            MarkdownDocumentCache.put(parsed, softBreakAsLineBreak)
+                        }
                     }
             }
             .flowOn(Dispatchers.Default)
