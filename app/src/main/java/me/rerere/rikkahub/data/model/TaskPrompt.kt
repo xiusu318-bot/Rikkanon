@@ -174,7 +174,7 @@ private fun mergeLeadingSystemMessages(messages: List<UIMessage>): List<UIMessag
 
 // ---------------- 各任务的默认预设 ----------------
 
-/** 段落式压缩的默认指令（比老压缩多一句：工具轨迹也要保留）。 */
+/** 段落式压缩的默认指令（比旧压缩多一句：工具轨迹也要保留）。 */
 internal val DEFAULT_SEGMENT_INSTRUCTION = """
     You are a conversation compression assistant. Compress the following conversation segment into a concise summary.
 

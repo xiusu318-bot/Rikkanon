@@ -148,11 +148,11 @@
    - **相关代码**：`data/ai/tools/ConversationTools.kt`（`resolveToolTargets()` / `resolveNestedChildRealIds()` / `buildNestedSubAgentsJson()`、七个工具各自的 `include_nested_sub_agents` 参数、`subConversationStepJson()` 的 `started_at` / `finished_at`）；`service/ChatService.kt` 的 `SubConversationStep`（新增 `startedAt` / `finishedAt`）。
 
 4. **压缩系统重构：三种方式 + 自动压缩 + 任务提示词预设**
-   - **压缩方式**（模型设置 → 压缩设置）：**老压缩**（默认，行为不变）/ **文档式** / **段落式**。压缩模型可选「使用对话模型」（不转换、直接顺承对话），否则把历史转成任何模型都能读的 **XML**（正文、思考、工具调用的入参与结果全部转化，**不做任何截断**——压缩输入的体积只由「每段多少条消息」控制，段太大时压缩请求会显式失败，而不是悄悄把工具调用的入参 / 结果砍掉一截）。
+   - **压缩方式**（模型设置 → 压缩设置）：**旧压缩**（默认，行为不变）/ **文档式** / **段落式**。压缩模型可选「使用对话模型」（不转换、直接顺承对话），否则把历史转成任何模型都能读的 **XML**（正文、思考、工具调用的入参与结果全部转化，**不做任何截断**——压缩输入的体积只由「每段多少条消息」控制，段太大时压缩请求会显式失败，而不是悄悄把工具调用的入参 / 结果砍掉一截）。
    - **文档式**：在要压的那段历史末尾追加一条「压缩声明」，让模型用 `write_compression_document` 工具自己写若干份文档作为压缩结果。文档数量是强建议（超了也保存，并提示模型「你只能再写一次」；没写够会催它继续写）；单份文档的 token 上下限是硬约束（超出直接报错、不写入、让它重写这一份）；工具调用次数有上限，超过就用已保存的文档并报错告知用户。数量与字数都可留空（模型自己决定）。
    - **段落式**：按「每段多少条消息」切开，每段转 XML 各自摘要一次再拼接。
    - **自动压缩**：助手基础设定、每个子代理的「子代理工具管理」面板、嵌套子代理设置页各有一张卡片（开关 + 上下文消息条数上限 + token 上限 + 保留最近条数）；两个上限都可留空，任一达到即压；每轮开始前检查，正在生成就等这一轮结束；token 优先用最近一轮的实际用量，拿不到再按字符估算。
-   - **任务提示词预设**：标题 / 建议词 / 翻译 / OCR / 老压缩 / 段落式 / 文档式七种任务各有一套预设（块 + 📌「任务内容」固定块，位置即内容插入位置；支持角色、空白角色、JSON 直通）。数据复用 `PromptBlock`，**未改动高级提示词预设的任何代码**；高级提示词没打开时照常可用。现有 5 个单字符串提示词自动迁移为默认预设的一条块，行为不变。
+   - **任务提示词预设**：标题 / 建议词 / 翻译 / OCR / 旧压缩 / 段落式 / 文档式七种任务各有一套预设（块 + 📌「任务内容」固定块，位置即内容插入位置；支持角色、空白角色、JSON 直通）。数据复用 `PromptBlock`，**未改动高级提示词预设的任何代码**；高级提示词没打开时照常可用。现有 5 个单字符串提示词自动迁移为默认预设的一条块，行为不变。
    - **`conversation_compress` 工具**：主代理（或被授权再派发的子代理）可以像人类点「压缩历史」一样让某个子代理压缩对话。**独立权限** `subAgentAllowCompress` / `subAgentApproveCompress`，默认关闭，不与「中途打断与停止」共用。
    - **相关代码**：`data/datastore/CompressMode.kt`、`Settings.kt`（`compressMode` / `compressUseChatModel` / `compressDoc*` / `compressMaxToolCalls` / `compressSegmentMessages` / `taskPromptSets`）、`SettingsNormalization.kt`（任务预设迁移）、`data/model/Assistant.kt`（`autoCompress*`、`subAgentAllowCompress` / `subAgentApproveCompress`）；`data/ai/ConversationXml.kt`（`toCompressionXml()`）、`data/ai/TokenEstimate.kt`（`estimateTokens()`）；`service/ChatService.kt`（`compressConversation()` 分派、`compressLegacy` / `compressSegment` / `compressDocument`、`CompressionDocCollector`、`documentDeclarationPlaceholders()`、`maybeAutoCompress()`、`resolveContextTokens()`）；`data/model/TaskPrompt.kt`（`TaskPromptPreset` / `TaskPromptSet` / `TaskPromptKind` / `assemble()`）；`data/ai/tools/ConversationTools.kt` 的 `conversation_compress`；界面在 `ui/pages/setting/`（`TaskPromptEditor.kt`、`SettingModelPromptPage.kt`、`CompressSettingsCard.kt`）、`ui/components/ai/AutoCompressSettingsCard.kt`、`ui/pages/assistant/detail/AssistantSubAgentPage.kt`（权限开关与「子代理工具管理」里的自动压缩卡片）。
 

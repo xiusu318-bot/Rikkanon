@@ -2960,7 +2960,7 @@ class ChatService(
     // ---- 压缩对话历史 ----
 
     /**
-     * 压缩对话历史。按设置里的压缩方式分派：老压缩（默认）/ 文档式 / 段落式。
+     * 压缩对话历史。按设置里的压缩方式分派：旧压缩（默认）/ 文档式 / 段落式。
      * 原消息原样保留，只在切点插入一条检查点消息。
      */
     suspend fun compressConversation(
@@ -3118,7 +3118,7 @@ class ChatService(
             ?: throw IllegalStateException("Failed to generate compressed summary")
     }
 
-    /** 老压缩：把历史转成纯文本，交给压缩模型写一段自由摘要；超过 256 条时分块并行再拼接。 */
+    /** 旧压缩：把历史转成纯文本，交给压缩模型写一段自由摘要；超过 256 条时分块并行再拼接。 */
     private suspend fun compressLegacy(
         conversationId: Uuid,
         conversation: Conversation,

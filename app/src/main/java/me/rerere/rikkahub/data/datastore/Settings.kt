@@ -67,11 +67,11 @@ data class Settings(
     // 各任务（标题 / 建议词 / 翻译 / OCR / 三种压缩）的提示词预设；为空时由 normalized() 从上面的单字符串迁移
     val taskPromptSets: List<me.rerere.rikkahub.data.model.TaskPromptSet> = emptyList(),
     // ---- 压缩设置 ----
-    // 默认保持老压缩；文档式 / 段落式需要用户自己开
+    // 默认保持旧压缩；文档式 / 段落式需要用户自己开
     val compressMode: CompressMode = CompressMode.LEGACY,
     // 压缩模型选「使用对话模型」：不转换成 XML，直接顺承对话（上下文内压缩）
     val compressUseChatModel: Boolean = false,
-    // 老压缩提示词里的目标 token（原先在压缩对话框里选，现在挪到设置）
+    // 旧压缩提示词里的目标 token（原先在压缩对话框里选，现在挪到设置）
     val compressTargetTokens: Int = 2000,
     // 文档式：文档数量（0 = 留空，模型自己决定）
     val compressDocMinCount: Int = 0,

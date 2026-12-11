@@ -16,8 +16,8 @@ import me.rerere.rikkahub.ui.components.ui.intSettingItem
 import me.rerere.rikkahub.ui.components.ui.switchItem
 
 /**
- * 压缩设置：压缩方式（老压缩 / 文档式 / 段落式）、是否使用对话模型，以及各方式自己的参数。
- * 默认是老压缩；新方式需要用户自己开。
+ * 压缩设置：压缩方式（旧压缩 / 文档式 / 段落式）、是否使用对话模型，以及各方式自己的参数。
+ * 默认是旧压缩；新方式需要用户自己开。
  */
 @Composable
 fun CompressSettingsCard(

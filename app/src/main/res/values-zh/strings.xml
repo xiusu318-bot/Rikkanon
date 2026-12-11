@@ -1801,14 +1801,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_compress_pending_tools">请先处理待审批的工具调用，或保留包含它的最近消息后再压缩</string>
   <string name="setting_compress_section_title">压缩设置</string>
   <string name="setting_compress_mode">压缩方式</string>
-  <string name="setting_compress_mode_legacy">老压缩</string>
+  <string name="setting_compress_mode_legacy">旧压缩</string>
   <string name="setting_compress_mode_document">文档式</string>
   <string name="setting_compress_mode_segment">段落式</string>
-  <string name="setting_compress_mode_desc">老压缩：把历史转成纯文本交给压缩模型写一段摘要。文档式：让模型自己写若干份文档。段落式：按消息条数切开，每段各自摘要一次。</string>
+  <string name="setting_compress_mode_desc">旧压缩：把历史转成纯文本交给压缩模型写一段摘要。文档式：让模型自己写若干份文档。段落式：按消息条数切开，每段各自摘要一次。</string>
   <string name="setting_compress_use_chat_model">使用对话模型</string>
   <string name="setting_compress_use_chat_model_desc">开启：不转换，直接顺承对话，由当前对话的模型压缩。关闭：把历史转成 XML 交给压缩模型。</string>
   <string name="setting_compress_target_tokens">目标 token 数</string>
-  <string name="setting_compress_target_tokens_desc">老压缩 / 段落式提示词里的目标摘要长度（只是建议值）。</string>
+  <string name="setting_compress_target_tokens_desc">旧压缩 / 段落式提示词里的目标摘要长度（只是建议值）。</string>
   <string name="setting_compress_doc_min_count">最少文档数</string>
   <string name="setting_compress_doc_max_count">最多文档数</string>
   <string name="setting_compress_doc_count_desc">留空 = 模型自己决定。写多了也保存，但会提示模型；写少了会催它继续写。</string>
@@ -1819,7 +1819,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_compress_max_tool_calls_desc">超过就用已经保存的文档，并报错告知。</string>
   <string name="setting_compress_segment_messages">每段消息条数</string>
   <string name="setting_compress_segment_messages_desc">段落式：每多少条消息切一段，各自摘要一次。</string>
-  <string name="setting_compress_hint_token_cost">文档式压缩会多花一轮对话模型的 token，可能比老压缩更耗。</string>
+  <string name="setting_compress_hint_token_cost">文档式压缩会多花一轮对话模型的 token，可能比旧压缩更耗。</string>
   <string name="setting_compress_empty_hint">留空 = 不限制</string>
   <string name="assistant_page_auto_compress">自动压缩</string>
   <string name="assistant_page_auto_compress_desc">开启后每轮开始前检查：上下文消息条数或 token 任一达到上限就自动压缩。</string>
@@ -1833,7 +1833,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="task_prompt_kind_suggestion">建议词</string>
   <string name="task_prompt_kind_translate">翻译</string>
   <string name="task_prompt_kind_ocr">OCR</string>
-  <string name="task_prompt_kind_compress_legacy">老压缩</string>
+  <string name="task_prompt_kind_compress_legacy">旧压缩</string>
   <string name="task_prompt_kind_compress_segment">段落式压缩</string>
   <string name="task_prompt_kind_compress_document">文档式压缩</string>
   <string name="task_prompt_vars_title">可用变量：{content}、中文 (中国)</string>
