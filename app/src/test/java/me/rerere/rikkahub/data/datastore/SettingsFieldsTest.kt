@@ -175,6 +175,14 @@ private val SAMPLE = Settings(
     webServerLocalhostOnly = true,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
+    enableLaunchGuard = false,
+    launchGuardWatchdog = true,
+    launchGuardAutoMinimalMode = false,
+    launchGuardStallTimeoutSec = 20,
+    launchGuardBadLaunchThreshold = 5,
+    subAgentPanelExpandedNestedIds = setOf(id(40)),
+    subAgentPanelShowInactive = true,
+    subAgentDrawerExpandedNestedIds = setOf(id(41)),
 )
 
 private val STORED_KEYS = setOf(
@@ -236,4 +244,12 @@ private val STORED_KEYS = setOf(
     "secret_keys",
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
+    "enable_launch_guard",
+    "launch_guard_watchdog",
+    "launch_guard_auto_minimal_mode",
+    "launch_guard_stall_timeout_sec",
+    "launch_guard_bad_launch_threshold",
+    "sub_agent_panel_expanded_nested_ids",
+    "sub_agent_panel_show_inactive",
+    "sub_agent_drawer_expanded_nested_ids",
 )

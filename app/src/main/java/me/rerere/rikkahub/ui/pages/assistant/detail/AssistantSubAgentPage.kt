@@ -48,12 +48,15 @@ import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Calendar03
 import me.rerere.hugeicons.stroke.ChartLineData01
 import me.rerere.hugeicons.stroke.ClipboardPaste
+import me.rerere.hugeicons.stroke.ArrowShrink
 import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.ComputerTerminal01
+import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.FileView
 import me.rerere.hugeicons.stroke.GlobalSearch
+import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.JavaScript
 import me.rerere.hugeicons.stroke.Key01
 import me.rerere.hugeicons.stroke.McpServer
@@ -65,6 +68,7 @@ import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.tools.AllWorkspaceToolNames
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
@@ -72,6 +76,7 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.skills.SkillMetadata
+import me.rerere.rikkahub.ui.components.ai.AutoCompressSettingsCard
 import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
@@ -80,13 +85,14 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.switchItem
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
 @Composable
-fun AssistantSubAgentPage(id: String) {
+fun AssistantSubAgentPage(id: String, nested: Boolean = false) {
     val vm: AssistantDetailVM = koinViewModel(
         parameters = {
             parametersOf(id)
@@ -99,9 +105,11 @@ fun AssistantSubAgentPage(id: String) {
     val mcpServerConfigs by vm.mcpServerConfigs.collectAsStateWithLifecycle()
     val skills by vm.skills.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val navController = LocalNavController.current
 
     var showCreateSubAssistantDialog by remember { mutableStateOf(false) }
     var showMainPermissionsSheet by remember { mutableStateOf(false) }
+    var showNestingSheet by remember { mutableStateOf(false) }
     var showConcurrencyDialog by remember { mutableStateOf(false) }
     var editingToolsTargetId by remember { mutableStateOf<Uuid?>(null) }
 
@@ -111,7 +119,7 @@ fun AssistantSubAgentPage(id: String) {
         topBar = {
             LargeFlexibleTopAppBar(
                 title = {
-                    Text("子代理设置")
+                    Text(if (nested) "嵌套子代理设置" else "子代理设置")
                 },
                 navigationIcon = {
                     BackButton()
@@ -139,6 +147,12 @@ fun AssistantSubAgentPage(id: String) {
                     enableSubAgent = if (checked) true else switchEnabled,
                     subAgentIds = nextIds,
                     subAgentAssistantId = null,
+                    // 取消绑定时一并收回「再派发」授权，避免留下指向已解绑助手的陈旧授权
+                    subAgentNestingIds = if (checked) {
+                        assistant.subAgentNestingIds
+                    } else {
+                        assistant.subAgentNestingIds - targetId
+                    },
                 )
             )
         }
@@ -217,6 +231,7 @@ fun AssistantSubAgentPage(id: String) {
                     if (assistant.subAgentAllowMultiTurnAndAsync) add("多轮与并行")
                     if (assistant.subAgentAllowInterruptAndStop) add("打断停止")
                     if (assistant.subAgentAllowDelete) add("删除对话")
+                    if (assistant.subAgentAllowCompress) add("压缩对话")
                 }
                 val enabledApprovals = buildList {
                     if (assistant.subAgentApproveSpawn) add("派发")
@@ -224,6 +239,7 @@ fun AssistantSubAgentPage(id: String) {
                     if (assistant.subAgentAllowInspect && assistant.subAgentApproveInspect) add("查看")
                     if (assistant.subAgentAllowInterruptAndStop && assistant.subAgentApproveInterruptAndStop) add("打断")
                     if (assistant.subAgentAllowDelete && assistant.subAgentApproveDelete) add("删除")
+                    if (assistant.subAgentAllowCompress && assistant.subAgentApproveCompress) add("压缩")
                 }
                 val permSummary = buildString {
                     if (enabledPerms.isEmpty()) {
@@ -256,6 +272,42 @@ fun AssistantSubAgentPage(id: String) {
                     headlineContent = { Text("主代理控制权限与审批") },
                     supportingContent = { Text(permSummary) },
                 )
+
+                // 嵌套授权：哪些已绑定的子代理可以在运行时再派发它们自己的子代理（最多到嵌套子代理一层）。
+                // 嵌套页面里不显示：嵌套子代理不能再往下派发，所以这里没有可授权的对象
+                if (switchEnabled && !nested) {
+                    val allowedNames = settings.assistants
+                        .filter { it.id in selectedIds && it.id in assistant.subAgentNestingIds }
+                        .map { it.name.ifBlank { defaultAssistantName } }
+                    item(
+                        onClick = { showNestingSheet = true },
+                        leadingContent = {
+                            CardGroupIcon(
+                                icon = HugeIcons.GitFork,
+                                containerColor = if (allowedNames.isNotEmpty()) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                contentColor = if (allowedNames.isNotEmpty()) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                        headlineContent = { Text("子代理再派发") },
+                        supportingContent = {
+                            Text(
+                                if (allowedNames.isEmpty()) {
+                                    "未允许任何子代理"
+                                } else {
+                                    "已允许：${allowedNames.joinToString("、")}"
+                                }
+                            )
+                        },
+                    )
+                }
 
                 if (switchEnabled) {
                     val currentConcurrency = assistant.subAgentMaxConcurrency.coerceAtLeast(1)
@@ -306,6 +358,15 @@ fun AssistantSubAgentPage(id: String) {
                         },
                     )
                 }
+            }
+
+            // 自动压缩：只在「嵌套子代理设置」页出现（那一页编辑的是具体某个子代理助手）；
+            // 主代理自己的自动压缩在基础设定里，子代理各自的在「子代理工具管理」面板里
+            if (nested) {
+                AutoCompressSettingsCard(
+                    assistant = assistant,
+                    onUpdate = { vm.update(it) },
+                )
             }
 
             CardGroup(
@@ -438,6 +499,16 @@ fun AssistantSubAgentPage(id: String) {
             assistant = assistant,
             onUpdateAssistant = { updated -> vm.update(updated) },
             onDismiss = { showMainPermissionsSheet = false },
+            nested = nested,
+        )
+    }
+
+    if (showNestingSheet) {
+        SubAgentNestingSheet(
+            assistant = assistant,
+            candidates = settings.assistants.filter { it.id in assistant.effectiveSubAgentIds },
+            onUpdateAssistant = { updated -> vm.update(updated) },
+            onDismiss = { showNestingSheet = false },
         )
     }
 
@@ -493,6 +564,12 @@ fun AssistantSubAgentPage(id: String) {
                 targetAssistant = targetAssistant,
                 mcpServers = mcpServerConfigs,
                 skills = skills,
+                // 只有主代理授权了该子代理「再派发」才给入口；嵌套页面里不给（嵌套子代理不能再往下派发）
+                allowNesting = !nested && targetAssistant.id in assistant.subAgentNestingIds,
+                onOpenNestedSettings = {
+                    editingToolsTargetId = null
+                    navController.navigate(Screen.AssistantSubAgent(targetAssistant.id.toString(), nested = true))
+                },
                 onUpdateAssistant = { updated -> vm.update(updated) },
                 onDismiss = { editingToolsTargetId = null },
             )
@@ -513,6 +590,8 @@ private fun MainAgentPermissionsSheet(
     assistant: Assistant,
     onUpdateAssistant: (Assistant) -> Unit,
     onDismiss: () -> Unit,
+    // 嵌套页面（该助手作为别人的子代理运行时）不给 fork 开关：fork 只属于主对话
+    nested: Boolean = false,
 ) {
     me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -650,30 +729,59 @@ private fun MainAgentPermissionsSheet(
                 )
 
                 switchItem(
-                    checked = assistant.subAgentAllowSelfFork,
+                    checked = assistant.subAgentAllowCompress,
                     onCheckedChange = { enabled ->
-                        onUpdateAssistant(assistant.copy(subAgentAllowSelfFork = enabled))
+                        onUpdateAssistant(assistant.copy(subAgentAllowCompress = enabled))
                     },
                     leadingContent = {
                         CardGroupIcon(
-                            icon = HugeIcons.Message02,
-                            containerColor = if (assistant.subAgentAllowSelfFork) {
+                            icon = HugeIcons.ArrowShrink,
+                            containerColor = if (assistant.subAgentAllowCompress) {
                                 MaterialTheme.colorScheme.primaryContainer
                             } else {
                                 MaterialTheme.colorScheme.surfaceContainerHigh
                             },
-                            contentColor = if (assistant.subAgentAllowSelfFork) {
+                            contentColor = if (assistant.subAgentAllowCompress) {
                                 MaterialTheme.colorScheme.onPrimaryContainer
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
                     },
-                    headlineContent = { Text("允许把自己作为子代理派发") },
+                    headlineContent = { Text("压缩子代理对话") },
                     supportingContent = {
-                        Text("主代理可把当前对话的上下文复制成一个分身并直接指挥它；分身与主代理共用同一助手配置（模型 / 工具 / 技能 / 工作区 / 记忆库），token 按整段上下文计费")
+                        Text("允许手动让主代理将子代理历史压缩成摘要检查点")
                     },
                 )
+
+                // fork 只属于主对话：子代理会话里既没有这个参数、传了也会被拒，这里就不给开关
+                if (!nested) {
+                    switchItem(
+                        checked = assistant.subAgentAllowSelfFork,
+                        onCheckedChange = { enabled ->
+                            onUpdateAssistant(assistant.copy(subAgentAllowSelfFork = enabled))
+                        },
+                        leadingContent = {
+                            CardGroupIcon(
+                                icon = HugeIcons.Message02,
+                                containerColor = if (assistant.subAgentAllowSelfFork) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                contentColor = if (assistant.subAgentAllowSelfFork) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                        headlineContent = { Text("允许把自己作为子代理派发") },
+                        supportingContent = {
+                            Text("主代理可把当前对话的上下文复制成一个分身并直接指挥它；分身与主代理共用同一助手配置（模型 / 工具 / 技能 / 工作区 / 记忆库），token 按整段上下文计费")
+                        },
+                    )
+                }
             }
 
             CardGroup(
@@ -752,6 +860,118 @@ private fun MainAgentPermissionsSheet(
                         Text(if (assistant.subAgentAllowDelete) "彻底删除子代理对话前需确认" else "未开启删除对话权限")
                     },
                 )
+
+                switchItem(
+                    checked = assistant.subAgentApproveCompress,
+                    enabled = assistant.subAgentAllowCompress,
+                    onCheckedChange = { needsApproval ->
+                        onUpdateAssistant(assistant.copy(subAgentApproveCompress = needsApproval))
+                    },
+                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                    headlineContent = { Text("压缩子代理需审批") },
+                    supportingContent = {
+                        Text(if (assistant.subAgentAllowCompress) "压缩子代理对话前需确认" else "未开启压缩对话权限")
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 主代理授权「哪些子代理可以再派发子代理」的面板：
+ * - 授权按边记录在主代理身上（[Assistant.subAgentNestingIds]）；未授权的子代理运行时拿不到任何子代理控制工具。
+ * - 被授权的子代理用「它自己的」绑定名单 / 控制权限 / 并发上限派发嵌套子代理；嵌套子代理永远拿不到子代理工具（最多父子孙三层）。
+ */
+@Composable
+private fun SubAgentNestingSheet(
+    assistant: Assistant,
+    candidates: List<Assistant>,
+    onUpdateAssistant: (Assistant) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val defaultName = stringResource(R.string.assistant_page_default_assistant)
+
+    me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Expanded,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "子代理再派发",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "开启后，这个子代理在运行时可以再派发一层自己的子代理；嵌套子代理不会再有子代理工具。" +
+                        "子代理能派发哪些嵌套子代理、对嵌套子代理有哪些控制权限在嵌套子代理设置内修改。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (candidates.isEmpty()) {
+                CardGroup {
+                    item(
+                        headlineContent = { Text("还没有绑定任何子代理") },
+                        supportingContent = { Text("在下面的列表里勾选要绑定为子代理的助手") },
+                    )
+                }
+            } else {
+                CardGroup {
+                    candidates.forEach { candidate ->
+                        val name = candidate.name.ifBlank { defaultName }
+                        val isSelf = candidate.id == assistant.id
+                        val allowed = candidate.id in assistant.subAgentNestingIds
+                        switchItem(
+                            checked = allowed,
+                            onCheckedChange = { enabled ->
+                                val next = if (enabled) {
+                                    assistant.subAgentNestingIds + candidate.id
+                                } else {
+                                    assistant.subAgentNestingIds - candidate.id
+                                }
+                                onUpdateAssistant(assistant.copy(subAgentNestingIds = next))
+                            },
+                            leadingContent = {
+                                CardGroupIcon(
+                                    icon = HugeIcons.GitFork,
+                                    containerColor = if (allowed) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    contentColor = if (allowed) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            },
+                            headlineContent = { Text(if (isSelf) "$name（当前助手）" else name) },
+                            supportingContent = {
+                                Text(
+                                    if (candidate.isSubAgentEnabled) {
+                                        "已启用子代理协作，绑定了 ${candidate.effectiveSubAgentIds.size} 个助手"
+                                    } else {
+                                        "未启用子代理协作与绑定助手；请在其子代理设置里进行设置"
+                                    }
+                                )
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -769,6 +989,9 @@ private fun SubAgentToolsSheet(
     skills: List<SkillMetadata>,
     onUpdateAssistant: (Assistant) -> Unit,
     onDismiss: () -> Unit,
+    // 主代理是否授权了该子代理「再派发子代理」；为真时才出现「嵌套子代理设置」入口
+    allowNesting: Boolean = false,
+    onOpenNestedSettings: (() -> Unit)? = null,
 ) {
     val defaultName = stringResource(R.string.assistant_page_default_assistant)
     val displayName = targetAssistant.name.ifBlank { defaultName }
@@ -803,6 +1026,18 @@ private fun SubAgentToolsSheet(
         }
         if (targetAssistant.enabledSkills.isNotEmpty() && skills.any { it.name in targetAssistant.enabledSkills }) {
             add(Triple("skills", "技能调用", HugeIcons.Puzzle))
+        }
+        // 子代理控制工具：只有主代理授权了它「再派发」才会挂载，所以只在授权后列出。
+        // 勾选后由 ChatToolFactory 的子代理审批重写逻辑按工具名精确匹配生效（默认仍是免审批）
+        if (allowNesting) {
+            add(Triple("conversation_send", "派发子代理（含追问、打断）", HugeIcons.GitFork))
+            add(Triple("conversation_read", "查看子代理", HugeIcons.FileView))
+            add(Triple("conversation_read_json", "查看子代理（底层存储）", HugeIcons.FileView))
+            add(Triple("conversation_wait", "等待子代理", HugeIcons.Clock01))
+            add(Triple("conversation_approve", "审批嵌套子代理的工具", HugeIcons.Tick01))
+            add(Triple("conversation_stop", "停止子代理", HugeIcons.ComputerTerminal01))
+            add(Triple("conversation_compress", "压缩子代理对话", HugeIcons.ArrowShrink))
+            add(Triple("conversation_delete", "删除子代理", HugeIcons.Delete01))
         }
     }
 
@@ -896,6 +1131,12 @@ private fun SubAgentToolsSheet(
             }
 
             // 给主代理留言的工具：默认开启，只在该助手作为子代理运行时出现，始终免审批
+            // 自动压缩：只针对这个子代理自己（每个子代理助手单独设置）
+            AutoCompressSettingsCard(
+                assistant = targetAssistant,
+                onUpdate = onUpdateAssistant,
+            )
+
             CardGroup(
                 title = { Text("与主代理协作") }
             ) {
@@ -925,6 +1166,28 @@ private fun SubAgentToolsSheet(
                         Text("子代理可随时记下需要主代理知道的事，随结果一起交给主代理")
                     },
                 )
+            }
+
+            // 仅当主代理授权了该子代理「再派发」时出现：进入它自己的子代理设置（嵌套一层，最多到嵌套子代理）
+            if (allowNesting && onOpenNestedSettings != null) {
+                CardGroup(
+                    title = { Text("再派发子代理") }
+                ) {
+                    item(
+                        onClick = onOpenNestedSettings,
+                        leadingContent = {
+                            CardGroupIcon(
+                                icon = HugeIcons.GitFork,
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        },
+                        headlineContent = { Text("嵌套子代理设置") },
+                        supportingContent = {
+                            Text("设置子代理能派发助手与相关权限")
+                        },
+                    )
+                }
             }
 
             // 2. 工作区工具

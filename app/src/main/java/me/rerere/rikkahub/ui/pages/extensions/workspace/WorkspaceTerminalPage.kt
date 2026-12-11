@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
 import android.graphics.Typeface
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
@@ -286,6 +287,7 @@ private fun WorkspaceTerminalTabContent(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val ioScope = androidx.compose.runtime.rememberCoroutineScope()
     val terminalTextSizePx = with(LocalDensity.current) { 12.sp.roundToPx() }
     val terminalTypeface = remember(context) {
         ResourcesCompat.getFont(context, R.font.jetbrains_mono) ?: Typeface.MONOSPACE
@@ -358,7 +360,12 @@ private fun WorkspaceTerminalTabContent(
             altDown = altDown,
             onControlToggle = { controlDown = !controlDown },
             onAltToggle = { altDown = !altDown },
-            onSendText = { tab.session.writeText(it) },
+            onSendText = { text ->
+                val session = tab.session
+                ioScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    session.writeTextNonBlocking(text)
+                }
+            },
         )
     }
 }
@@ -424,7 +431,7 @@ private fun TerminalExtraKey(
     )
 }
 
-private fun TerminalSession.writeText(text: String) {
+private fun TerminalSession.writeTextNonBlocking(text: String) {
     val bytes = text.toByteArray()
-    write(bytes, 0, bytes.size)
+    writeNonBlocking(bytes, 0, bytes.size)
 }

@@ -152,11 +152,26 @@ fun rememberMarkdownDocument(
     }
     val currentContent by rememberUpdatedState(content)
     val currentUseCache by rememberUpdatedState(useCache)
+    val streamingParser = remember(softBreakAsLineBreak) { StreamingMarkdownParser() }
     LaunchedEffect(useCache, softBreakAsLineBreak) {
         if (useCache) {
+            streamingParser.reset()
+            val target = currentContent
             val doc = state.value
-            if (doc.source.isNotEmpty() && doc.source == currentContent) {
-                MarkdownDocumentCache.put(doc, softBreakAsLineBreak)
+            if (doc.source.isNotEmpty() && doc.source == target) {
+                if (target.length > STREAM_INCREMENTAL_THRESHOLD) {
+                    val settled = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                        MarkdownDocumentCache.get(target, softBreakAsLineBreak)
+                            ?: runCatching { parseMarkdown(target, softBreakAsLineBreak) }.getOrNull()?.also {
+                                MarkdownDocumentCache.put(it, softBreakAsLineBreak)
+                            }
+                    }
+                    if (settled != null && target == currentContent) {
+                        state.value = settled
+                    }
+                } else {
+                    MarkdownDocumentCache.put(doc, softBreakAsLineBreak)
+                }
             }
         }
     }
@@ -165,12 +180,16 @@ fun rememberMarkdownDocument(
             .conflate()
             .filter { it != state.value.source }
             .mapNotNull { latest ->
-                MarkdownDocumentCache.get(latest, softBreakAsLineBreak)
-                    ?: runCatching { parseMarkdown(latest, softBreakAsLineBreak) }.getOrNull()?.also { parsed ->
-                        if (currentUseCache) {
+                if (currentUseCache) {
+                    streamingParser.reset()
+                    MarkdownDocumentCache.get(latest, softBreakAsLineBreak)
+                        ?: runCatching { parseMarkdown(latest, softBreakAsLineBreak) }.getOrNull()?.also { parsed ->
                             MarkdownDocumentCache.put(parsed, softBreakAsLineBreak)
                         }
-                    }
+                } else {
+                    MarkdownDocumentCache.get(latest, softBreakAsLineBreak)
+                        ?: runCatching { streamingParser.parseIncremental(latest, softBreakAsLineBreak) }.getOrNull()
+                }
             }
             .flowOn(Dispatchers.Default)
             .collect { state.value = it }

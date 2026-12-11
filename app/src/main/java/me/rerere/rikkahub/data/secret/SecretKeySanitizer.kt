@@ -342,10 +342,20 @@ object SecretKeySanitizer {
             }
     }
 
-    private fun prepareEntries(entries: List<SecretKeyEntry>): List<PreparedEntry> =
-        activeEntries(entries)
+    @Volatile
+    private var cachedPreparedList: Pair<List<SecretKeyEntry>, List<PreparedEntry>>? = null
+
+    private fun prepareEntries(entries: List<SecretKeyEntry>): List<PreparedEntry> {
+        if (entries.isEmpty()) return emptyList()
+        cachedPreparedList?.let { (prevEntries, prevPrepared) ->
+            if (prevEntries === entries || prevEntries == entries) return prevPrepared
+        }
+        val built = activeEntries(entries)
             .sortedByDescending { it.secretValue.length }
             .map(::prepareEntry)
+        cachedPreparedList = entries to built
+        return built
+    }
 
     private val SIBLING_TEXT_OUTPUT_KEYS = setOf(
         "stdout",
@@ -364,6 +374,10 @@ object SecretKeySanitizer {
      */
     fun redactToolPayload(payload: String, entries: List<SecretKeyEntry>): String {
         val prepared = prepareEntries(entries)
+        return redactToolPayloadPrepared(payload, prepared)
+    }
+
+    private fun redactToolPayloadPrepared(payload: String, prepared: List<PreparedEntry>): String {
         if (payload.isEmpty() || prepared.isEmpty()) return payload
         val trimmed = payload.trimStart()
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -433,7 +447,7 @@ object SecretKeySanitizer {
         val safeMeta = part.metadata?.let { redactJsonElementPrepared(it, prepared) as? JsonObject }
         return when (part) {
             is UIMessagePart.Text -> part.copy(
-                text = redactToolPayload(part.text, prepared.map { it.entry }),
+                text = redactToolPayloadPrepared(part.text, prepared),
                 metadata = safeMeta,
             )
             is UIMessagePart.Reasoning -> part.copy(

@@ -6,6 +6,11 @@ plugins {
 
 android {
     namespace = "me.rerere.ui"
+
+    testOptions {
+        // 单测里 android.util.Log 不会被 mock，不开这个会抛 "Method w in android.util.Log not mocked"
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 tasks.withType<KotlinCompile>().configureEach {

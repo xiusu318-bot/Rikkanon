@@ -30,6 +30,15 @@ class WorkspaceReminderTransformer(
     private val workspaceRepository: WorkspaceRepository,
 ) : InputMessageTransformer {
     private val remoteEnvironments = RemoteEnvironmentCache()
+    private val localEnvironments = ConcurrentHashMap<String, Pair<Long, RemoteEnvironment>>()
+    private val localFileCache = ConcurrentHashMap<String, CachedLocalText>()
+
+    private data class CachedLocalText(
+        val exists: Boolean,
+        val length: Long,
+        val lastModified: Long,
+        val content: String?,
+    )
 
     override suspend fun transform(
         ctx: TransformerContext,
@@ -39,7 +48,7 @@ class WorkspaceReminderTransformer(
         val workspace = workspaceRepository.getById(workspaceId) ?: return messages
         // 与 ChatToolFactory.createWorkspaceToolsIfReady 保持一致: 仅在 shell 就绪时注入
         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return messages
-        val layout = workspaceRepository.layout(workspaceId) ?: return messages
+        val layout = workspaceRepository.layoutOf(workspace) ?: return messages
 
         val enabledOverrides = workspace.toolEnabledOverrides()
         val enabledTools = AllWorkspaceToolNames.filterTo(linkedSetOf()) { toolName ->
@@ -50,7 +59,7 @@ class WorkspaceReminderTransformer(
         val prompt = if (workspace.isSsh()) {
             val environment = remoteEnvironments.get(workspaceId, workspace.sshConfig) {
                 // shell 探测需要连接, 失败时不再读发行版, 以免再等一次超时
-                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspaceId))
+                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspace))
             }.getOrElse { e ->
                 Log.w("WorkspaceReminder", "Workspace unreachable: $workspaceId", e)
                 val unreachablePrompt = buildUnreachablePrompt(workspace, layout, e)
@@ -67,19 +76,27 @@ class WorkspaceReminderTransformer(
                 distro = environment.distro,
                 cwd = ctx.workspaceCwd,
                 enabledTools = enabledTools,
-                // 子代理会话（含复制出来的分身）拿不到子代理控制工具，不要在这里宣传
-                subAgentEnabled = ctx.assistant.isSubAgentEnabled && !ctx.pluginCtx.isSubAgent,
+                // 子代理会话（含复制出来的分身）默认拿不到子代理控制工具，不要在这里宣传；
+                // 被主代理授权「再派发」的子代理会拿到，此时需要宣传（嵌套子代理仍然拿不到）
+                subAgentEnabled = ctx.assistant.isSubAgentEnabled && ctx.pluginCtx.canUseSubAgentTools,
             )
         } else {
+            val envKey = "$workspaceId|${workspace.shellCompatibilityMode}"
+            val localEnv = localEnvironments[envKey]?.takeIf { it.first == workspace.updatedAt }?.second
+                ?: RemoteEnvironment(
+                    shell = workspaceRepository.shell(workspaceId),
+                    distro = readDistroName(workspace),
+                ).also { localEnvironments[envKey] = workspace.updatedAt to it }
             buildWorkspacePrompt(
                 workspace = workspace,
-                shell = workspaceRepository.shell(workspaceId),
-                distro = readDistroName(workspaceId),
+                shell = localEnv.shell,
+                distro = localEnv.distro,
                 cwd = ctx.workspaceCwd,
                 enabledTools = enabledTools,
-                // 子代理会话（含复制出来的分身）拿不到子代理控制工具，不要在这里宣传
-                subAgentEnabled = ctx.assistant.isSubAgentEnabled && !ctx.pluginCtx.isSubAgent,
-            ) + buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
+                // 子代理会话（含复制出来的分身）默认拿不到子代理控制工具，不要在这里宣传；
+                // 被主代理授权「再派发」的子代理会拿到，此时需要宣传（嵌套子代理仍然拿不到）
+                subAgentEnabled = ctx.assistant.isSubAgentEnabled && ctx.pluginCtx.canUseSubAgentTools,
+            ) + buildAgentsPrompt(workspace, ctx.workspaceCwd)
         }
         if (ctx.settings.enableAdvancedPrompt) {
             ctx.workspacePrompt = prompt
@@ -102,7 +119,7 @@ class WorkspaceReminderTransformer(
         }
     }
 
-    private suspend fun buildAgentsPrompt(workspaceId: String, cwd: String?): String {
+    private suspend fun buildAgentsPrompt(workspace: WorkspaceEntity, cwd: String?): String {
         // ProotShellRunner 将 HOME 固定为 /root；相对 PWD 按 /workspace 解析。
         val workingDirectory = Paths.get(WorkspaceManager.ROOTFS_WORKSPACE_DIR)
             .resolve(cwd?.takeIf { it.isNotBlank() } ?: ".")
@@ -113,7 +130,7 @@ class WorkspaceReminderTransformer(
             workingDirectory.resolve("AGENTS.md").toString(),
         )
         val instructions = paths.mapNotNull { path ->
-            readRootfsText(workspaceId, path, MAX_AGENTS_BYTES)?.let { path to it }
+            readRootfsText(workspace, path, MAX_AGENTS_BYTES)?.let { path to it }
         }
         if (instructions.isEmpty()) return ""
         return buildString {
@@ -130,21 +147,49 @@ class WorkspaceReminderTransformer(
         }
     }
 
-    private suspend fun readDistroName(workspaceId: String): String? =
+    private suspend fun readDistroName(workspace: WorkspaceEntity): String? =
         OS_RELEASE_PATHS.firstNotNullOfOrNull { path ->
-            readRootfsText(workspaceId, path, MAX_OS_RELEASE_BYTES)?.let(::parseOsReleaseName)
+            readRootfsText(workspace, path, MAX_OS_RELEASE_BYTES)?.let(::parseOsReleaseName)
         }
 
     // 文件不存在、过大或不可读时返回 null, 不影响提示词的其余部分
-    private suspend fun readRootfsText(workspaceId: String, path: String, maxBytes: Long): String? =
+    private suspend fun readRootfsText(workspace: WorkspaceEntity, path: String, maxBytes: Long): String? =
         try {
-            val size = workspaceRepository.absoluteFileSize(workspaceId, path)
-            require(size <= maxBytes) { "$path exceeds $maxBytes bytes" }
-            val content = ByteArrayOutputStream().use { output ->
-                workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
-                output.toString(Charsets.UTF_8.name())
+            val hostFile = workspaceRepository.resolveLocalAbsoluteFile(workspace, path)
+            if (hostFile != null) {
+                val cacheKey = "${workspace.id}|$path"
+                val isRegular = hostFile.isFile
+                val len = if (isRegular) hostFile.length() else -1L
+                val mtime = if (isRegular) hostFile.lastModified() else -1L
+                localFileCache[cacheKey]?.let { cached ->
+                    if (cached.exists == isRegular && cached.length == len && cached.lastModified == mtime) {
+                        return cached.content
+                    }
+                }
+                val content = if (!isRegular) {
+                    null
+                } else {
+                    require(len <= maxBytes) { "$path exceeds $maxBytes bytes" }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        hostFile.readText(Charsets.UTF_8).takeIf { it.isNotBlank() }
+                    }
+                }
+                localFileCache[cacheKey] = CachedLocalText(
+                    exists = isRegular,
+                    length = len,
+                    lastModified = mtime,
+                    content = content,
+                )
+                content
+            } else {
+                val size = workspaceRepository.absoluteFileSize(workspace.id, path)
+                require(size <= maxBytes) { "$path exceeds $maxBytes bytes" }
+                val content = ByteArrayOutputStream().use { output ->
+                    workspaceRepository.exportAbsoluteFile(workspace.id, path, output)
+                    output.toString(Charsets.UTF_8.name())
+                }
+                content.takeIf { it.isNotBlank() }
             }
-            content.takeIf { it.isNotBlank() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

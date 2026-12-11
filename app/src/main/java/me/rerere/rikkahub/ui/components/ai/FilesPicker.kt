@@ -92,7 +92,7 @@ internal fun FilesPickerSheet(
     chatModel: Model?,
     state: ChatInputState,
     mcpManager: McpManager,
-    onCompressContext: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int) -> Job,
+    onCompressContext: (additionalPrompt: String, keepRecentMessages: Int) -> Job,
     onUpdateAssistant: (Assistant) -> Unit,
     onUpdateConversation: (Conversation) -> Unit,
     showCompressDialog: Boolean,
@@ -482,8 +482,8 @@ internal fun FilesPickerSheet(
                     onShowCompressDialogChange(false)
                     onDismiss()
                 },
-                onConfirm = { additionalPrompt, targetTokens, keepRecentMessages ->
-                    onCompressContext(additionalPrompt, targetTokens, keepRecentMessages)
+                onConfirm = { additionalPrompt, keepRecentMessages ->
+                    onCompressContext(additionalPrompt, keepRecentMessages)
                 }
             )
         }

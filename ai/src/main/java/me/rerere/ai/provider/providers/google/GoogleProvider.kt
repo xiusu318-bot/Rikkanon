@@ -248,6 +248,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             }
         ).newBuilder().addQueryParameter("alt", "sse").build()
 
+        val requestBodyJson = json.encodeToString(requestBody)
         val request = transformRequest(
             providerSetting = providerSetting,
             request = Request.Builder()
@@ -255,13 +256,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 .configureSessionHeaders(url.toString(), params.sessionId)
                 .post(
-                    json.encodeToString(requestBody).toRequestBody("application/json".toMediaType())
+                    requestBodyJson.toRequestBody("application/json".toMediaType())
                 )
                 .configureReferHeaders(providerSetting.baseUrl)
                 .build()
         )
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        me.rerere.ai.util.debugLogI(TAG) { "streamText: $requestBodyJson" }
 
         val responseId = Uuid.random().toString()
         val decoder = GoogleStreamDecoder(responseId, params.model.modelId)
@@ -281,7 +282,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 type: String?,
                 data: String
             ) {
-                Log.i(TAG, "onEvent: $data")
+                me.rerere.ai.util.debugLogD(TAG) { "onEvent: $data" }
 
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))

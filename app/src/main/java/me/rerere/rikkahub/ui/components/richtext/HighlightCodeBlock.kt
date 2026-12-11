@@ -88,6 +88,9 @@ import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.ui.webview.rememberWebViewState
 import kotlin.time.Clock
+import android.util.Log
+
+private const val TAG = "HighlightCodeBlock"
 
 private const val COLLAPSE_LINES = 10
 private const val LARGE_CODE_INITIAL_LINES = 400
@@ -167,7 +170,7 @@ fun HighlightCodeBlock(
                         outputStream.write(code.toByteArray(Charsets.UTF_8))
                     }
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.w(TAG, "HighlightCodeBlock failed", e)
                 }
             }
         }

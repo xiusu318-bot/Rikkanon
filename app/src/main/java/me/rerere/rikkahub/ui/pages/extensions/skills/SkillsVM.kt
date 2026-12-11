@@ -23,6 +23,9 @@ import java.net.URL
 import java.util.LinkedHashMap
 import java.util.zip.ZipInputStream
 import kotlin.collections.iterator
+import android.util.Log
+
+private const val TAG = "SkillsVM"
 
 class SkillsVM(
     private val context: Application,
@@ -174,7 +177,7 @@ class SkillsVM(
                 refreshSkills()
                 withContext(Dispatchers.Main) { onResult(true, name) }
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.w(TAG, "importSkillFromGitHub failed", e)
                 withContext(Dispatchers.Main) {
                     onResult(
                         false,

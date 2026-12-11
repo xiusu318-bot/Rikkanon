@@ -278,6 +278,12 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 )
             }
         }
+        item {
+            CompressSettingsCard(
+                settings = settings,
+                onUpdate = { updated -> vm.updateSettings { updated } },
+            )
+        }
     }
 
     ModelListSheet(state = chatModel) {

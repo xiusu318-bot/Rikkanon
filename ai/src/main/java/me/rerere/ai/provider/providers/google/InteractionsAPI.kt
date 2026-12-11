@@ -108,9 +108,10 @@ internal class InteractionsAPI(
         params: TextGenerationParams,
     ): Flow<StreamChunk> = callbackFlow {
         val requestBody = buildRequestBody(messages, params, stream = true)
-        val request = buildRequest(providerSetting, params, requestBody)
+        val requestBodyJson = json.encodeToString(requestBody)
+        val request = buildRequest(providerSetting, params, requestBodyJson)
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        me.rerere.ai.util.debugLogI(TAG) { "streamText: $requestBodyJson" }
 
         val decoder = InteractionsStreamDecoder(fallbackModel = params.model.modelId)
 
@@ -129,7 +130,7 @@ internal class InteractionsAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                me.rerere.ai.util.debugLogD(TAG) { "onEvent: $id/$type $data" }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -176,13 +177,19 @@ internal class InteractionsAPI(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
         requestBody: JsonObject,
+    ): Request = buildRequest(providerSetting, params, json.encodeToString(requestBody))
+
+    private fun buildRequest(
+        providerSetting: ProviderSetting.Google,
+        params: TextGenerationParams,
+        requestBodyJson: String,
     ): Request {
         val url = "${providerSetting.baseUrl}/interactions"
         return Request.Builder()
             .url(url)
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .configureSessionHeaders(url, params.sessionId)
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+            .post(requestBodyJson.toRequestBody("application/json".toMediaType()))
             .addHeader("x-goog-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
             .configureReferHeaders(providerSetting.baseUrl)
             .build()

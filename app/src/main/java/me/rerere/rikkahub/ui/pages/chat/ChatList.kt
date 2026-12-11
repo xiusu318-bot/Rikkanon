@@ -295,6 +295,7 @@ private fun ChatListNormal(
             .associateBy { it.id }
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    val latestConversation by androidx.compose.runtime.rememberUpdatedState(conversation)
 
     Box(
         modifier = Modifier
@@ -389,8 +390,11 @@ private fun ChatListNormal(
                             onShare = {
                                 selecting = true  // 使用 CoroutineScope 延迟状态更新
                                 selectedItems.clear()
-                                selectedItems.addAll(conversation.messageNodes.map { it.id }
-                                    .subList(0, conversation.messageNodes.indexOf(node) + 1))
+                                val nodes = latestConversation.messageNodes
+                                val idx = nodes.indexOfFirst { it.id == node.id }
+                                if (idx >= 0) {
+                                    selectedItems.addAll(nodes.subList(0, idx + 1).map { it.id })
+                                }
                             },
                             onUpdate = {
                                 onUpdateMessage(it)

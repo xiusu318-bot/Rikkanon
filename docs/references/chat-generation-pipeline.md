@@ -40,8 +40,8 @@ ChatService.sendMessage()
             │       └── messages.beforeSend & params.beforeSend 插件 Hook
             │
             ├─ 2. 调用 Provider（经 PluginInterceptor 原始 HTTP/SSE 中间件）
-            │       ├── 流式分片 → onStream 插件流处理器 → StreamChunkHandler 合并进 UIMessage
-            │       ├── OutputTransformers.transforms() + 自适应帧率节流（<8K 原生无节流 / ≥8K 60fps / ≥24K 30fps，边界/结束立即刷新）→ response.visual Hook + visualTransforms()
+            │       ├── 流式分片 → onStream 插件流处理器 → StreamChunkHandler 内部 StringBuilder 缓冲合并（节流点/边界统一 flush 物化）
+            │       ├── 当前步切片 OutputTransformers.transforms() + 自适应帧率节流（<8K 原生无节流 / ≥8K 60fps / ≥24K 30fps，边界/结束立即刷新）→ response.visual Hook（未注册时短路）+ visualTransforms()
             │       └── 单步输出完毕 → onGenerationFinish() + response.finish Hook
             │
             ├─ 3. 检查待执行工具调用（ToolCall）
@@ -50,7 +50,7 @@ ChatService.sendMessage()
             │       │       → 标记 Pending，发出 checkpoint = true 增量落库（若为子代理则通知主代理）并挂起等待审批
             │       └── 免审批或已批准 → 进入并发工具执行阶段
             │
-            └─ 4. 并发工具执行与单步检查点落库
+            └─ 4. 并发工具执行与逐个落库
                     ├── Step 启动边界发出 GenerationChunk.Messages(checkpoint = true) 增量写入尾部节点
                     ├── 同批工具 async 并发执行（通过 Channel.CONFLATED liveUpdates 安全转发 ctx.progress / ctx.askUser）
                     │       ├── tool.before 插件 Hook
@@ -59,7 +59,8 @@ ChatService.sendMessage()
                     │       ├── SecretKeySanitizer 出站逐字段解包脱敏（含双层解码/反转归一化、探测整块置空熔断与零泄密格式诊断）
                     │       ├── 超 32KB 输出截断并转存 filesDir/tool_outputs/{toolCallId}.txt（search_web、conversation_read、conversation_read_json、conversation_wait 除外）
                     │       └── tool.after 插件 Hook
-                    ├── 写回工具结果（内联在 ASSISTANT 消息 parts 中）并发出 checkpoint = true 单事务增量更新尾部节点
+                    ├── 单个工具调用一完成就把结果并入消息并立刻落库（onToolCheckpoint，不再等整批）；被取消的调用同样写入明确结果（工具自己给的如终端「已取消 + 屏幕快照」，或通用 {"status":"cancelled"}），工具返回后的后处理在 NonCancellable 里跑完
+                    ├── 整批完成后仍会统一写回一次并发出 checkpoint = true 单事务增量更新尾部节点
                     ├── 若工具均声明 endTurn = true 且无 Steer 插话 → 结束本轮循环
                     └── 合入期间收到的 Steer 用户插话 → 继续下一 Step
 
@@ -99,7 +100,7 @@ onCompletion（正常完成 / 手动停止 / 异常中断）
 1. **联网搜索工具**（`SearchTools`：`search_web`、`scrape_web`）
 2. **本地工具**（`LocalTools`：JS 计算、时间、剪贴板、TTS、`ask_user`、`ask_key` 密钥询问、屏幕时间等）
 3. **对话与子代理工具**（`ConversationTools`：历史对话检索，以及子代理 0~4 级派发/查看/追问/打断/审批/销毁工具 `conversation_*`）
-4. **工作区工具**（`WorkspaceTools`：`read_file`、`write_file`、`edit_file`、`shell`、持久化交互式多终端 `terminal`，支持「启用」与「审批」分离配置）
+4. **工作区工具**（`WorkspaceTools`：`read_file`、`write_file`、`edit_file`、`shell`、持久化交互式多终端 `terminal`，支持「启用」与「审批」分离配置；终端等待可被取消，取消后返回 `status: "wait_cancelled"` + 取消那一刻的屏幕快照，终端本身继续运行）
 5. **Agent Skills 工具**（`SkillsTools`，含内置、本地与插件声明的 Skills）
 6. **MCP 工具**（`mcp__{serverName}__{toolName}`）
 7. **插件注册工具**（`PluginBridge.createTools`，支持动态 `parameters(ctx)` / `systemPrompt(ctx)`、`display` 媒体/气泡渲染、`endTurn` 与中途挂起提问 `ctx.askUser`）
@@ -107,7 +108,7 @@ onCompletion（正常完成 / 手动停止 / 异常中断）
 
 ### 双轨审批与增量持久化
 - 主对话工具支持免审批或人类用户 UI 审批；子代理工具支持逐工具配置 **`[用户]`** 与 **`[主代理]`** 双轨审批（主代理可通过 `conversation_approve` 审批子代理挂起工具）。
-- **单步增量落库（`ConversationRepository.checkpointConversation`）**：每次工具启动与完成时在单事务内仅 `REPLACE` 尾部脏 `MessageNode` 并更新会话 `update_at`；配合 `MessageNodeDAO` 针对超 2MB 节点的 256K `substr` 分片流式读取，确保超长多步工具链既不触发 `SQLiteBlobTooBigException`，也不会因进程被杀丢失已跑完的步骤。
+- **增量落库（`ConversationRepository.checkpointConversation`）**：每次工具启动、**每个工具调用完成**与整批完成时都在单事务内仅 `REPLACE` 尾部脏 `MessageNode` 并更新会话 `update_at`（逐个落库：一个卡住不再拖死同批其它已跑完的调用）；配合 `MessageNodeDAO` 针对超 2MB 节点的 256K `substr` 分片流式读取，确保超长多步工具链既不触发 `SQLiteBlobTooBigException`，也不会因进程被杀丢失已跑完的步骤。
 
 ### 子代理结果回传
 

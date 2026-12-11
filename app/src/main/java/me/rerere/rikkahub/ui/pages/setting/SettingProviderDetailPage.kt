@@ -141,6 +141,9 @@ import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.uuid.Uuid
+import android.util.Log
+
+private const val TAG = "SettingProviderDetailPage"
 
 @Composable
 fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
@@ -447,7 +450,7 @@ private fun ModelList(
                 .sortedBy { it.modelId }
                 .toList()
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "ModelList failed", it)
         }
     }
     var expanded by rememberSaveable { mutableStateOf(true) }

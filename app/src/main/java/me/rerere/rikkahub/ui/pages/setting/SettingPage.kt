@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -80,6 +81,7 @@ import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.rememberColorMode
+import me.rerere.rikkahub.utils.LaunchGuard
 import me.rerere.rikkahub.ui.theme.ColorMode
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.joinQQGroup
@@ -278,6 +280,32 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.Database02, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_data_backup_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_data_backup)) },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingPreferencesSafety) },
+                        leadingContent = { CardGroupIcon(HugeIcons.Alert01, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text("崩溃 / 卡死检测与自动降级、毒会话隔离、诊断模式密码") },
+                        headlineContent = { Text("防崩溃设置") },
+                        trailingContent = {
+                            // 有需要提醒的事项时打个标记，不用点进去就能看到
+                            val alerts = LaunchGuard.alerts(LocalContext.current)
+                            if (alerts.isNotEmpty()) {
+                                val hasError = alerts.any { it.level == LaunchGuard.AlertLevel.Error }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (hasError) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.tertiary,
+                                ) {
+                                    Text(
+                                        text = alerts.size.toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasError) MaterialTheme.colorScheme.onError
+                                        else MaterialTheme.colorScheme.onTertiary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingFiles) },

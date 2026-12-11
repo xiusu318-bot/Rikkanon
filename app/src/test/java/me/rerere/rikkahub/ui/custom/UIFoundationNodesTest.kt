@@ -248,8 +248,8 @@ class UIFoundationNodesTest {
         )
         val first = r.renderAwait("p", """{"n":0}""", r.version.value, 5_000)!!
         r.pin(first)
-        // 把它挤出缓存（缓存 400 条）
-        for (i in 1..450) r.renderAwait("p", """{"n":$i}""", r.version.value, 5_000)
+        // 把它挤出缓存：循环次数跟着 CACHE_SIZE 走，改缓存大小时不会再过期
+        for (i in 1..(UIThemeRuntime.CACHE_SIZE + 64)) r.renderAwait("p", """{"n":$i}""", r.version.value, 5_000)
         runBlocking { delay(100) }
         val before = r.version.value
         runBlocking { r.call(first.tree!!.onClickFn) }

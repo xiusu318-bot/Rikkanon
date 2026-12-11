@@ -16,8 +16,9 @@
 
 > [!WARNING]
 > ### ⚠️ 更新预警与项目声明（使用前必读）
-> 1. **📢 `v1.3.2` 更新说明（优化子代理相关逻辑与界面性能、修复工具阻塞点）**：
->    - 本次 `v1.3.2` 主要优化了子代理调度、读取与多子代理界面性能，并修复了工作区终端等工具调用阻塞点及非阻塞停止链路。**本版本更新暂时未经充分测试（个人日常自用向），请谨慎更新，升级前建议先备份聊天记录与配置**。
+> 1. **📢 `v1.3.3` 更新说明（子代理嵌套主代理/子代理/嵌套子代理三层架构、状态判据统一与面板分区折叠）**：
+>    - 本次 `v1.3.3` 新增子代理嵌套（最多主代理、子代理与嵌套子代理（三层级））、回退了上一轮过于激进的 LaTeX 渲染防线，并统一了子代理状态判据、给顶栏面板与抽屉加了分区折叠。**本版本更新仍然未经充分测试（个人日常自用向），请谨慎更新，升级前建议先备份聊天记录与配置**。
+>    - `v1.3.2` 主要优化了子代理调度、读取与多子代理界面性能，并修复了工作区终端等工具调用阻塞点及非阻塞停止链路。
 >    - `v1.3.1` 集中修复了 `v1.3.0` 中的多个重大 Bug（长文本渲染卡顿与 OOM、多助手切换后后台唤醒导致主代理消失错位、子代理并发槽位泄漏、编辑器获焦回顶与 Release 状态恢复崩溃等），稳定性相比 `v1.3.0` 明显提升。
 >    - **关于新增「主题美化（界面自定义）」功能的说明**：这个模块**目前不太稳定，也不太好用**（默认关闭）。因为个人爱好原因，宿主侧**只做了偏底层的底座能力**，没有提供省事的一键换皮模板或现成封装；如果只是简单改色还好，**想把界面彻底改成另一种风格基本需要手写代码覆盖很多插槽和页面，并不灵活方便**，唯一相对好一点的地方大概是限制少、相对自由一些。
 > 2. **🚨 插件系统无限制与源码自审声明（重要）**：
@@ -42,6 +43,20 @@
 
 ---
 
+## 📌 v1.3.3 更新内容（子代理嵌套主代理/子代理/嵌套子代理三层架构、状态判据统一与面板分区折叠）
+
+> **⚠️ 说明**：本次更新新增子代理嵌套（最多主代理、子代理与嵌套子代理（三层级））、回退了上一轮过于激进的 LaTeX 渲染防线，并统一了子代理状态判据、给顶栏面板与抽屉加了分区折叠。**仍然未经充分测试，请谨慎更新（升级前建议先备份数据）**；完整记录见 [`MOD_DOCS.md`](MOD_DOCS.md)。
+
+1. **子代理嵌套（最多主代理、子代理与嵌套子代理（三层级））**：主代理助手新增 `subAgentNestingIds` —— 勾选已绑定的某个助手，允许它作为子代理运行时再派发一层自己的子代理；未授权的子代理拿不到任何子代理控制工具，嵌套子代理（父会话本身是子代理）永远拿不到。层级编号为 `sub_1` / `sub_1.1`，`conversation_read` / `conversation_read_json` 新增 `include_nested_sub_agents`（默认只看直接子代理，且该参数与说明仅在授权过再派发时才暴露）。
+2. **LaTeX 渲染防线回退**：只保留单条公式长度上限（行内 500 / 块级 2000）、零风险缓存与去重复解析；移除解析预算、`LatexOutcome` 三态与 Deferred 重试、行内公式「按消息计数 + 换 `MarkdownComponents` 实例强制整段重排」，以及会误伤正常公式的 `looksLikeLatex` 过滤。
+3. **子代理状态判据统一**：新增 `ChatService.subAgentState()` / `subAgentTreeState()` 三值判据（`Active` / `Failed` / `Done`，含一层后代 rollup），顶栏面板、抽屉与 `conversation_read` 总览共用同一套；补齐 `interrupted_by_agent`（主代理主动停止）与 `incomplete`（单轮工具调用步数用尽）两个此前完全没有状态的情况 —— 步数耗尽此前落进 `idle`，主代理会误以为干完了。完成通知、`conversation_send` 同步返回与 `conversation_wait` 分类器同步认识新状态。
+4. **面板与抽屉分区折叠**：顶栏面板默认只列 Active + Failed，已正常结束的折进底部 `空闲 / 已结束 (N)`；嵌套子代理按父分组、默认折叠（`▸ N`），展开后**紧跟父卡片**（此前全部堆在列表末尾）；胶囊只数需要关注的数量（此前把嵌套与已结束的全算进去）；抽屉的子代理行同样给嵌套折叠，折叠时不再订阅嵌套子代理的实时流、也不拉摘要。折叠状态持久化在 `Settings` 中。
+5. **主代理总览**：`active_sub_conversations` 只列 Active + Failed，新增 `inactive_count` 与 `include_inactive` 参数（默认不列已结束的）；每条新增 `state` 字段；`running` / `sub_agents_running` 改用统一判据。「标记已消费」仍对全部子代理执行，只过滤输出。
+6. **状态点配色与卡片交互**：运行中 `green6` 呼吸、待你审批琥珀色、失败 / 未完成红色、空闲 / 已结束**空心环**（固定语义色，不随主题与动态取色变化）；面板卡片的「删除」改为**长按菜单**（与抽屉一致），卡片上只留「停止」「全屏」，按钮触摸目标 18dp → 32dp；窥屏半窗头部按钮下移独立一行，标题不再被截断。
+7. **插件监听可注销**：新增 `rikka.off(id)`，此前只有 `rikka.ui.unmount` 能注销，Hook 类监听一旦注册就挂到插件卸载为止，插件无法做「只在某个条件下监听」；现在所有 `register*` / `on` / `onStream` / `intercept` 返回的 id 都能注销（详见 [`PLUGIN_API_DOC.md`](PLUGIN_API_DOC.md) 第四章第 10 节）。同时把 42 处 `printStackTrace()` 换成带 TAG 的 `Log.w`（便于按模块筛日志；**给模型看的工具错误输出未改动**）。
+
+---
+
 ## 📌 v1.3.2 更新内容（优化子代理相关逻辑与界面性能、修复工具阻塞点）
 
 > **⚠️ 说明**：本次更新主要优化子代理相关逻辑与多子代理界面性能，并修复工作区终端等工具调用阻塞点。**本版本暂时未经充分测试，请谨慎更新（升级前建议先备份数据）**；完整记录见 [`MOD_DOCS.md`](MOD_DOCS.md)。
@@ -52,6 +67,7 @@
 4. **子代理按「步」分页读取与免截断**（`app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`、`data/ai/tools/ConversationTools.kt`、`data/ai/tools/SubConversationJsonView.kt`、`data/ai/GenerationLoop.kt`）：`conversation_read` 读取子代理改为按固定「步」编号分页（默认最后 5 步，支持负数 `offset` 与 `prev_offset`/`next_offset`）；`conversation_read`、`conversation_read_json`、`conversation_wait` 立即返回且免除 32KB 工具输出截断。
 5. **新增「复制自己为子代理」（`fork_context`）与提示词隔离**（`app/src/main/java/me/rerere/rikkahub/data/model/Assistant.kt`、`ui/pages/assistant/detail/AssistantSubAgentPage.kt`、`data/ai/tools/ChatToolFactory.kt`、`data/ai/tools/ConversationTools.kt`、`service/ChatService.kt`、`data/ai/transformers/WorkspaceReminderTransformer.kt`）：助手子代理操作权限新增「允许把自己作为子代理派发」开关（默认关），支持在 `conversation_send` 中传入 `fork_context: "task" | "full"` 克隆当前会话上下文为 `[Fork]` 分身；子代理会话不再注入子代理控制工具说明。
 6. **多子代理界面性能、轻量摘要查询与流式缓存优化**（`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt`、`ChatVM.kt`、`ConversationList.kt`、`data/db/dao/ConversationDAO.kt`、`data/repository/ConversationRepository.kt`、`ui/src/main/java/me/rerere/ui/markdown/Markdown.kt`、`ui/components/message/ChatMessage.kt`）：`SubAgentPeekSheet` 改为 `LazyColumn` 懒加载、超长消息截断可展开并补齐空闲回收引用计数；数据库子代理查询跳过 `nodes` 大字段，顶栏与侧边栏仅对运行中子代理保持实时流订阅、空闲子代理读取轻量摘要；流式输出期间跳过向全局 `MarkdownDocumentCache` 写入中间前缀。
+7. **`perf-fix` 修订包：流式主链路减负、Markdown 增量分片、多步输入缓存与子代理等待/读取性能优化**（详见 [`RELEASE_NOTES_v1.3.2.md`](RELEASE_NOTES_v1.3.2.md)）：生成任务与收尾切至 `Dispatchers.Default`，`updateCurrentMessages` 按引用跳过历史节点复制，流式帧剥离 `checkFilesDelete`，`StreamChunkHandler` 改用 `StringBuilder` 节流物化，Provider 请求体/SSE 日志纳入 `BuildConfig.DEBUG` 门控；新增 `StreamingMarkdownParser` 闭合前缀分片缓存、思考块补齐 `useCache = !loading`、`UIMessagePart.Tool` 挂载 `@Transient` JSON 单次解析缓存；为 `Placeholder` / `Template` / `DocumentAsPrompt` / `WorkspaceReminder` / `SkillManager` / `SecretKeySanitizer` 增加快路径与基于文件 `(size, mtime)` 的实时校验缓存，手动改标题改为单列更新；子代理等待改为 `subAgentStateSignal` 即时唤醒 + 1s 兜底、`conversation_read` 按分页窗口按需展开步骤、`conversation_read_json` 增加快照缓存，并补齐终端 UI 非阻塞写入/关页与聊天页 Compose 重组隔离。
 
 ---
 
@@ -82,8 +98,11 @@
 
 前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**本版本暂时未经充分测试，请谨慎更新，升级前请先备份数据**）：
 
-- 📱 **ARM64 版本（手机主力包）**：[`Rikkanon_v1.3.2_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a.apk)
-  - `versionCode = 195`，约 `20M`，签名证书与 `v1.3.1` 一致，可直接覆盖安装
+- 📱 **ARM64 性能优化修订包（推荐）**：[`Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk)
+  - `versionCode = 195`，约 `20M`，签名证书与 `v1.3.1` / `v1.3.2` 一致，可直接覆盖安装
+  - **SHA-256**：`58470bc5fe0f53e48537a53b9e8ba202707b17358dd150a3e186f99e3b838342`
+- 📱 **ARM64 原版包**：[`Rikkanon_v1.3.2_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a.apk)
+  - `versionCode = 195`，约 `20M`
   - **SHA-256**：`d7caf93b9ce930b5658de8bd9d7e813cac2a38f85a7c61e14d42c83951570b92`
 - 📦 上一版：[`Rikkanon_v1.3.1_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.1/Rikkanon_v1.3.1_Release_arm64-v8a.apk)
 

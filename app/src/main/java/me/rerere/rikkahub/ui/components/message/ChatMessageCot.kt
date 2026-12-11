@@ -102,15 +102,12 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
 
 private fun UIMessagePart.Tool.isToolError(): Boolean {
     if (!isExecuted) return false
-    val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trimStart()
-    if (!outputText.startsWith("{")) return false
-    val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
+    val result = outputAsJsonOrNull() as? JsonObject
     return result?.containsKey("error") == true
 }
 
 private fun UIMessagePart.Tool.isSuccessfulChartDisplay(): Boolean {
     if (toolName != CHART_DISPLAY_TOOL_NAME || !isExecuted) return false
-    val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-    val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
+    val result = outputAsJsonOrNull() as? JsonObject
     return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true
 }

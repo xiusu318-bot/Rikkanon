@@ -175,4 +175,52 @@ class StreamChunkHandlerTest {
         assertEquals("raw", tool.metadata?.get("call")?.jsonPrimitive?.content)
         assertEquals("raw", tool.metadata?.get("result")?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun `buffered ingest and flush matches immediate handle across interleaved parts`() {
+        val chunks = listOf(
+            StreamChunk.ReasoningStart("r1"),
+            StreamChunk.ReasoningDelta("r1", "step "),
+            StreamChunk.ReasoningDelta("r1", "one"),
+            StreamChunk.ReasoningEnd("r1"),
+            StreamChunk.TextStart("t1"),
+            StreamChunk.TextDelta("t1", "Hello "),
+            StreamChunk.TextDelta("t1", "world!"),
+            StreamChunk.ToolCallStart("call-1", "workspace_"),
+            StreamChunk.ToolCallDelta("call-1", toolNameDelta = "shell", inputDelta = "{\"command\":"),
+            StreamChunk.ToolCallDelta("call-1", toolNameDelta = "", inputDelta = "\"ls -la\"}"),
+            StreamChunk.ToolCallEnd("call-1"),
+            StreamChunk.TextEnd("t1"),
+            StreamChunk.Finish("tool_calls"),
+        )
+
+        var immediate = listOf(UIMessage.user("go"))
+        val h1 = StreamChunkHandler(model)
+        for (c in chunks) {
+            immediate = h1.handle(immediate, c)
+        }
+
+        var buffered = listOf(UIMessage.user("go"))
+        val h2 = StreamChunkHandler(model)
+        chunks.forEachIndexed { idx, c ->
+            buffered = h2.ingest(buffered, c, flush = false)
+            if (idx == 6) {
+                assertEquals(20, h2.estimateStreamingChars(buffered))
+            }
+        }
+        buffered = h2.flush(buffered)
+
+        val m1 = immediate.last()
+        val m2 = buffered.last()
+        assertEquals(m1.parts.size, m2.parts.size)
+        assertEquals(m1.toText(), m2.toText())
+        assertEquals(
+            (m1.parts[0] as UIMessagePart.Reasoning).reasoning,
+            (m2.parts[0] as UIMessagePart.Reasoning).reasoning,
+        )
+        val t1 = m1.getTools().single()
+        val t2 = m2.getTools().single()
+        assertEquals(t1.toolName, t2.toolName)
+        assertEquals(t1.input, t2.input)
+    }
 }

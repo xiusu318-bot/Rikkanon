@@ -96,11 +96,16 @@ class ConversationSession(
             }
             val keepPending = cause == null
             val stripKeys = setOf("rikka_ask_user_spec")
-            val current = state.value
-            val updatedNodes = current.messageNodes.mapNotNull { node ->
-                var removedBeforeSelected = 0
-                val safeSelect = node.selectIndex.coerceIn(0, (node.messages.size - 1).coerceAtLeast(0))
-                val keptMessages = buildList {
+            val conversation = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val current = state.value
+                var updatedNodes: MutableList<me.rerere.rikkahub.data.model.MessageNode>? = null
+                var droppedAnyNode = false
+                for (nodeIdx in current.messageNodes.indices) {
+                    val node = current.messageNodes[nodeIdx]
+                    var removedBeforeSelected = 0
+                    val safeSelect = node.selectIndex.coerceIn(0, (node.messages.size - 1).coerceAtLeast(0))
+                    var nodeChanged = safeSelect != node.selectIndex
+                    val keptMessages = ArrayList<me.rerere.ai.ui.UIMessage>(node.messages.size)
                     node.messages.forEachIndexed { idx, msg ->
                         val finalized = msg.finalizeInterruptedParts(
                             keepPendingApprovals = keepPending,
@@ -108,24 +113,39 @@ class ConversationSession(
                             errorMessage = errorMsg,
                             stripMetadataKeys = stripKeys,
                         )
+                        if (finalized !== msg) nodeChanged = true
                         if (finalized.isEmptyAssistantShell()) {
+                            nodeChanged = true
                             if (idx < safeSelect) removedBeforeSelected++
                         } else {
-                            add(finalized)
+                            keptMessages.add(finalized)
                         }
                     }
+                    if (keptMessages.isEmpty()) {
+                        droppedAnyNode = true
+                        if (updatedNodes == null) {
+                            updatedNodes = ArrayList(current.messageNodes.subList(0, nodeIdx))
+                        }
+                    } else if (droppedAnyNode) {
+                        val nextSelect = (safeSelect - removedBeforeSelected).coerceIn(0, keptMessages.lastIndex)
+                        updatedNodes!!.add(
+                            if (nodeChanged || nextSelect != node.selectIndex) {
+                                node.copy(messages = keptMessages, selectIndex = nextSelect)
+                            } else {
+                                node
+                            }
+                        )
+                    } else if (nodeChanged) {
+                        val nextSelect = (safeSelect - removedBeforeSelected).coerceIn(0, keptMessages.lastIndex)
+                        val target = updatedNodes ?: ArrayList(current.messageNodes).also { updatedNodes = it }
+                        target[nodeIdx] = node.copy(messages = keptMessages, selectIndex = nextSelect)
+                    }
                 }
-                if (keptMessages.isEmpty()) {
-                    null
-                } else {
-                    val nextSelect = (safeSelect - removedBeforeSelected).coerceIn(0, keptMessages.lastIndex)
-                    node.copy(messages = keptMessages, selectIndex = nextSelect)
-                }
+                current.copy(
+                    messageNodes = updatedNodes ?: current.messageNodes,
+                    updateAt = Instant.now(),
+                )
             }
-            val conversation = current.copy(
-                messageNodes = updatedNodes,
-                updateAt = Instant.now(),
-            )
             updateConversation(conversation)
             save(conversation)
             conversation

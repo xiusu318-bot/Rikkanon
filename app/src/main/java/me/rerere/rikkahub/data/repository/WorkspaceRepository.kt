@@ -223,13 +223,18 @@ class WorkspaceRepository(
     }
 
     /** 工作区在执行环境内的目录约定, 工作区不存在时返回 null */
-    suspend fun layout(id: String): WorkspaceLayout? = dao.getById(id)?.let { workspace ->
-        // 只需要目录约定, 不解密凭据也不建立连接
+    suspend fun layout(id: String): WorkspaceLayout? = dao.getById(id)?.let(::layoutOf)
+
+    fun layoutOf(workspace: WorkspaceEntity): WorkspaceLayout? =
         if (workspace.isSsh()) {
             workspace.sshSettings()?.let { SshWorkspaceBackend.layoutOf(it.remoteDir) }
         } else {
             manager.layout
         }
+
+    fun resolveLocalAbsoluteFile(workspace: WorkspaceEntity, path: String): File? {
+        if (workspace.isSsh()) return null
+        return runCatching { backendOf(workspace).localAbsoluteFile(path) }.getOrNull()
     }
 
     suspend fun listFiles(

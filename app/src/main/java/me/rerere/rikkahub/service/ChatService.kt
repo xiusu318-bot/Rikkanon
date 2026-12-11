@@ -72,6 +72,9 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationLoop
+import me.rerere.rikkahub.data.ai.approximateCharCountForTokens
+import me.rerere.rikkahub.data.ai.estimateTokens
+import me.rerere.rikkahub.data.ai.toCompressionXml
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
@@ -93,9 +96,17 @@ import me.rerere.rikkahub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.CompressMode
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.taskPromptPreset
+import me.rerere.rikkahub.data.model.TaskContent
+import me.rerere.rikkahub.data.model.TaskPromptKind
+import me.rerere.rikkahub.data.model.assemble
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
+import org.koin.java.KoinJavaComponent.getKoin
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
@@ -184,6 +195,123 @@ internal fun insertContextCheckpoint(
         messageNodes = nodes.subList(0, index + 1) + checkpoint + nodes.subList(index + 1, nodes.size),
     )
 }
+
+/** 文档式压缩声明模板里的占位符；数量 / 字数留空时给一句「你自己决定」。 */
+private fun documentDeclarationPlaceholders(settings: Settings, additionalPrompt: String): Map<String, String> {
+    val minCount = settings.compressDocMinCount
+    val maxCount = settings.compressDocMaxCount
+    val docCountRule = when {
+        minCount > 0 && maxCount > 0 -> "至少 $minCount 份，最多 $maxCount 份。"
+        maxCount > 0 -> "最多 $maxCount 份。"
+        minCount > 0 -> "至少 $minCount 份。"
+        else -> "你自己决定。"
+    }
+    val minTokens = settings.compressDocMinTokens
+    val maxTokens = settings.compressDocMaxTokens
+    val docTokensRule = when {
+        minTokens > 0 && maxTokens > 0 ->
+            "$minTokens ~ $maxTokens token（约 ${approximateCharCountForTokens(minTokens)} ~ ${approximateCharCountForTokens(maxTokens)} 字）。"
+        maxTokens > 0 -> "不超过 $maxTokens token（约 ${approximateCharCountForTokens(maxTokens)} 字）。"
+        minTokens > 0 -> "不少于 $minTokens token（约 ${approximateCharCountForTokens(minTokens)} 字）。"
+        else -> "你自己决定。"
+    }
+    return mapOf(
+        "doc_count_rule" to docCountRule,
+        "doc_tokens_rule" to docTokensRule,
+        "max_tool_calls" to settings.compressMaxToolCalls.coerceAtLeast(1).toString(),
+        "additional_context" to if (additionalPrompt.isNotBlank()) "用户的额外要求：$additionalPrompt" else "",
+    )
+}
+
+/**
+ * 文档式压缩的「写文档」工具 + 已写文档的收集器。
+ *
+ * - 数量（最少 / 最多）只是强建议：超了也保存，但工具返回会告诉模型；没写够会催它继续写。
+ *   超过最多后只再允许一次工具调用，之后就不再接受。
+ * - 字数（token 上下限）是硬约束：超出范围直接报错、不写入，让模型重写这一份。
+ * - 工具调用次数有上限，超过就用已经保存的文档。
+ */
+private class CompressionDocCollector(
+    val minCount: Int,
+    val maxCount: Int,
+    val minTokens: Int,
+    val maxTokens: Int,
+    val maxToolCalls: Int,
+) {
+    val documents = mutableListOf<Pair<String, String>>()
+    var toolCalls = 0
+        private set
+    private var overLimitNotified = false
+    private var hardStop = false
+
+    fun asTool(): me.rerere.ai.core.Tool = me.rerere.ai.core.Tool(
+        name = "write_compression_document",
+        description = "Write one compression document. Call it once per document; the content must stay within the token range given in the compression declaration.",
+        parameters = {
+            me.rerere.ai.core.InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("name", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Short topic name of this document, e.g. '目标与约束'.")
+                    })
+                    put("content", buildJsonObject {
+                        put("type", "string")
+                        put("description", "The document body.")
+                    })
+                },
+                required = listOf("name", "content"),
+            )
+        },
+        needsApproval = { false },
+        execute = { args ->
+            val obj = runCatching { args.jsonObject }.getOrNull()
+            val name = obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val content = obj?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+            toolCalls++
+            if (hardStop) error("已到文档数量上限，不能再写文档，请直接结束本轮。")
+            if (toolCalls > maxToolCalls) error("已达到压缩工具调用次数上限（$maxToolCalls），不能再写文档。")
+            if (name.isBlank()) error("name 不能为空。")
+            if (content.isBlank()) error("content 不能为空。")
+            val tokens = estimateTokens(content)
+            if (minTokens > 0 && tokens < minTokens) {
+                error("这份文档只有约 $tokens token，少于下限 $minTokens token，请补充后重写这一份。")
+            }
+            if (maxTokens > 0 && tokens > maxTokens) {
+                error("这份文档约 $tokens token，超过上限 $maxTokens token，请精简后重写这一份。")
+            }
+            documents += name to content
+            val count = documents.size
+            val message = when {
+                maxCount > 0 && count > maxCount && !overLimitNotified -> {
+                    overLimitNotified = true
+                    "已保存第 $count 份。最多只允许 $maxCount 份，你只能再写一次，请把剩下的内容合并进来。"
+                }
+
+                maxCount > 0 && count > maxCount -> {
+                    hardStop = true
+                    "已保存第 $count 份。已达上限，不能再写文档，请直接结束本轮。"
+                }
+
+                minCount > 0 && count < minCount -> "已保存第 $count 份。还没写够（至少 $minCount 份），请继续写。"
+                else -> "已保存第 $count 份。"
+            }
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("saved", count)
+                        put("tokens", tokens)
+                        put("message", message)
+                    }.toString()
+                )
+            )
+        },
+    )
+
+    fun render(): String = documents.mapIndexed { index, (name, content) ->
+        "[压缩文档 ${index + 1}/${documents.size}] $name\n$content"
+    }.joinToString("\n\n")
+}
+
 
 /**
  * 清理会话中未执行的悬挂工具部件（用于进入下一轮生成前的校验）：
@@ -670,6 +798,9 @@ data class SubConversationStep(
     val approvalState: String? = null,
     val isExecuted: Boolean? = null,
     val isPendingApproval: Boolean = false,
+    /** 工具真正开始 / 结束执行的时间；没有结果时用它区分「没启动」和「启动了但结果没落地」 */
+    val startedAt: String? = null,
+    val finishedAt: String? = null,
     val attachments: List<SubConversationAttachmentSummary> = emptyList(),
     /** 所属助手消息的用量，挂在该消息的最后一步上 */
     val usage: me.rerere.ai.core.TokenUsage? = null,
@@ -707,124 +838,204 @@ data class SubConversationStepReadResult(
  * 编号只由消息结构决定：思考与媒体不单独占号，而是挂到它后面那一步上；后面还没有正文或工具时暂时自成一步，
  * 等后续内容到来时由后者沿用同一个编号。
  */
-internal fun buildSubConversationSteps(dialogue: List<UIMessage>): List<SubConversationStep> {
-    val steps = ArrayList<SubConversationStep>()
-    dialogue.forEachIndexed { position, msg ->
-        val role = msg.role.name
-        if (msg.role == MessageRole.USER) {
-            val text = msg.toText()
-            val attachments = msg.parts.mapNotNull(::subConversationAttachmentOf)
-            if (text.isNotBlank() || attachments.isNotEmpty()) {
-                steps += SubConversationStep(
-                    step = steps.size + 1,
-                    messagePosition = position,
-                    role = role,
-                    type = "user",
-                    text = text,
-                    attachments = attachments,
-                )
-            }
-            return@forEachIndexed
-        }
-
-        val firstStepOfMessage = steps.size
-        val pendingText = StringBuilder()
-        val pendingReasoning = StringBuilder()
-        val pendingAttachments = ArrayList<SubConversationAttachmentSummary>()
-
-        fun takeReasoning(): String? = pendingReasoning.toString().trim().ifEmpty { null }.also { pendingReasoning.clear() }
-        fun takeAttachments(): List<SubConversationAttachmentSummary> =
-            pendingAttachments.toList().also { pendingAttachments.clear() }
-
-        fun flushText() {
-            if (pendingText.isNotBlank()) {
-                steps += SubConversationStep(
-                    step = steps.size + 1,
-                    messagePosition = position,
-                    role = role,
-                    type = "text",
-                    text = pendingText.toString(),
-                    reasoning = takeReasoning(),
-                    attachments = takeAttachments(),
-                )
-            }
-            pendingText.clear()
-        }
-
-        msg.parts.forEach { part ->
+internal fun countSubConversationStepsInMessage(msg: UIMessage): Int {
+    if (msg.role == MessageRole.USER) {
+        val hasText = msg.parts.any { part ->
             when (part) {
-                is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
-                    if (pendingText.isNotEmpty()) pendingText.append('\n')
-                    pendingText.append(part.text)
-                }
-
-                is UIMessagePart.Reasoning -> {
-                    flushText()
-                    if (part.reasoning.isNotBlank()) {
-                        if (pendingReasoning.isNotEmpty()) pendingReasoning.append("\n\n")
-                        pendingReasoning.append(part.reasoning)
-                    }
-                }
-
-                is UIMessagePart.Tool -> {
-                    flushText()
-                    steps += SubConversationStep(
-                        step = steps.size + 1,
-                        messagePosition = position,
-                        role = role,
-                        type = "tool",
-                        reasoning = takeReasoning(),
-                        toolCallId = part.toolCallId,
-                        toolName = part.toolName,
-                        toolInput = part.input,
-                        toolOutput = subConversationToolOutputText(part.output),
-                        approvalState = me.rerere.rikkahub.data.ai.tools.formatApprovalState(part.approvalState),
-                        isExecuted = part.isExecuted,
-                        isPendingApproval = part.isPending,
-                        attachments = takeAttachments(),
-                    )
-                }
-
-                is UIMessagePart.ServerTool -> {
-                    flushText()
-                    steps += SubConversationStep(
-                        step = steps.size + 1,
-                        messagePosition = position,
-                        role = role,
-                        type = "tool",
-                        reasoning = takeReasoning(),
-                        toolCallId = part.toolCallId,
-                        toolName = part.toolName,
-                        toolInput = part.input?.toString().orEmpty(),
-                        toolOutput = part.output?.toString(),
-                        approvalState = part.status.name.lowercase(),
-                        isExecuted = part.isFinished,
-                        attachments = takeAttachments(),
-                    )
-                }
-
-                else -> subConversationAttachmentOf(part)?.let { attachment ->
-                    flushText()
-                    pendingAttachments += attachment
-                }
+                is UIMessagePart.Text -> part.text.isNotBlank()
+                is UIMessagePart.Tool -> part.displayText()?.isNotBlank() == true
+                else -> false
             }
         }
-        flushText()
-        if (pendingReasoning.isNotBlank() || pendingAttachments.isNotEmpty()) {
-            val reasoning = takeReasoning()
-            steps += SubConversationStep(
-                step = steps.size + 1,
+        val hasAttachment = msg.parts.any { subConversationAttachmentOf(it) != null }
+        return if (hasText || hasAttachment) 1 else 0
+    }
+
+    var count = 0
+    var hasPendingNonBlankText = false
+    var hasPendingReasoning = false
+    var hasPendingAttachments = false
+
+    fun flushText() {
+        if (hasPendingNonBlankText) {
+            count++
+            hasPendingReasoning = false
+            hasPendingAttachments = false
+        }
+        hasPendingNonBlankText = false
+    }
+
+    for (part in msg.parts) {
+        when (part) {
+            is UIMessagePart.Text -> {
+                if (part.text.isNotEmpty() && part.text.isNotBlank()) {
+                    hasPendingNonBlankText = true
+                }
+            }
+
+            is UIMessagePart.Reasoning -> {
+                flushText()
+                if (part.reasoning.isNotBlank()) {
+                    hasPendingReasoning = true
+                }
+            }
+
+            is UIMessagePart.Tool,
+            is UIMessagePart.ServerTool -> {
+                flushText()
+                count++
+                hasPendingReasoning = false
+                hasPendingAttachments = false
+            }
+
+            else -> if (subConversationAttachmentOf(part) != null) {
+                flushText()
+                hasPendingAttachments = true
+            }
+        }
+    }
+    flushText()
+    if (hasPendingReasoning || hasPendingAttachments) {
+        count++
+    }
+    return count
+}
+
+internal fun appendSubConversationStepsForMessage(
+    out: MutableList<SubConversationStep>,
+    position: Int,
+    baseStepCount: Int,
+    msg: UIMessage,
+) {
+    val role = msg.role.name
+    var nextStepNo = baseStepCount + 1
+    if (msg.role == MessageRole.USER) {
+        val text = msg.toText()
+        val attachments = msg.parts.mapNotNull(::subConversationAttachmentOf)
+        if (text.isNotBlank() || attachments.isNotEmpty()) {
+            out += SubConversationStep(
+                step = nextStepNo,
                 messagePosition = position,
                 role = role,
-                type = if (reasoning != null) "reasoning" else "attachments",
-                reasoning = reasoning,
+                type = "user",
+                text = text,
+                attachments = attachments,
+            )
+        }
+        return
+    }
+
+    val firstOutIdx = out.size
+    val pendingText = StringBuilder()
+    val pendingReasoning = StringBuilder()
+    val pendingAttachments = ArrayList<SubConversationAttachmentSummary>()
+
+    fun takeReasoning(): String? = pendingReasoning.toString().trim().ifEmpty { null }.also { pendingReasoning.clear() }
+    fun takeAttachments(): List<SubConversationAttachmentSummary> =
+        pendingAttachments.toList().also { pendingAttachments.clear() }
+
+    fun flushText() {
+        if (pendingText.isNotBlank()) {
+            out += SubConversationStep(
+                step = nextStepNo++,
+                messagePosition = position,
+                role = role,
+                type = "text",
+                text = pendingText.toString(),
+                reasoning = takeReasoning(),
                 attachments = takeAttachments(),
             )
         }
-        val usage = msg.usage
-        if (usage != null && steps.size > firstStepOfMessage) {
-            steps[steps.lastIndex] = steps.last().copy(usage = usage)
+        pendingText.clear()
+    }
+
+    msg.parts.forEach { part ->
+        when (part) {
+            is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
+                if (pendingText.isNotEmpty()) pendingText.append('\n')
+                pendingText.append(part.text)
+            }
+
+            is UIMessagePart.Reasoning -> {
+                flushText()
+                if (part.reasoning.isNotBlank()) {
+                    if (pendingReasoning.isNotEmpty()) pendingReasoning.append("\n\n")
+                    pendingReasoning.append(part.reasoning)
+                }
+            }
+
+            is UIMessagePart.Tool -> {
+                flushText()
+                out += SubConversationStep(
+                    step = nextStepNo++,
+                    messagePosition = position,
+                    role = role,
+                    type = "tool",
+                    reasoning = takeReasoning(),
+                    toolCallId = part.toolCallId,
+                    toolName = part.toolName,
+                    toolInput = part.input,
+                    toolOutput = subConversationToolOutputText(part.output),
+                    approvalState = me.rerere.rikkahub.data.ai.tools.formatApprovalState(part.approvalState),
+                    isExecuted = part.isExecuted,
+                    isPendingApproval = part.isPending,
+                    startedAt = part.startedAt?.toString(),
+                    finishedAt = part.finishedAt?.toString(),
+                    attachments = takeAttachments(),
+                )
+            }
+
+            is UIMessagePart.ServerTool -> {
+                flushText()
+                out += SubConversationStep(
+                    step = nextStepNo++,
+                    messagePosition = position,
+                    role = role,
+                    type = "tool",
+                    reasoning = takeReasoning(),
+                    toolCallId = part.toolCallId,
+                    toolName = part.toolName,
+                    toolInput = part.input?.toString().orEmpty(),
+                    toolOutput = part.output?.toString(),
+                    approvalState = part.status.name.lowercase(),
+                    isExecuted = part.isFinished,
+                    attachments = takeAttachments(),
+                )
+            }
+
+            else -> subConversationAttachmentOf(part)?.let { attachment ->
+                flushText()
+                pendingAttachments += attachment
+            }
         }
+    }
+    flushText()
+    if (pendingReasoning.isNotBlank() || pendingAttachments.isNotEmpty()) {
+        val reasoning = takeReasoning()
+        out += SubConversationStep(
+            step = nextStepNo++,
+            messagePosition = position,
+            role = role,
+            type = if (reasoning != null) "reasoning" else "attachments",
+            reasoning = reasoning,
+            attachments = takeAttachments(),
+        )
+    }
+    val usage = msg.usage
+    if (usage != null && out.size > firstOutIdx) {
+        out[out.lastIndex] = out.last().copy(usage = usage)
+    }
+}
+
+internal fun buildSubConversationSteps(dialogue: List<UIMessage>): List<SubConversationStep> {
+    val steps = ArrayList<SubConversationStep>()
+    dialogue.forEachIndexed { position, msg ->
+        appendSubConversationStepsForMessage(
+            out = steps,
+            position = position,
+            baseStepCount = steps.size,
+            msg = msg,
+        )
     }
     return steps
 }
@@ -843,44 +1054,146 @@ internal fun sliceSubConversationSteps(
     include: Set<String> = emptySet(),
     toolCallIds: Set<String>? = null,
 ): SubConversationStepSlice {
-    val all = buildSubConversationSteps(dialogue)
     val roleNames = roles?.mapTo(HashSet()) { it.name }
-    val filtered = all.filter { step ->
-        (roleNames.isNullOrEmpty() || step.role in roleNames) &&
-            (toolCallIds.isNullOrEmpty() || step.toolCallId in toolCallIds)
-    }
-
     val safeLimit = limit.coerceAtLeast(1)
-    val startIdx: Int
-    val endIdx: Int
-    if (!toolCallIds.isNullOrEmpty()) {
-        startIdx = 0
-        endIdx = filtered.size
-    } else {
-        startIdx = when {
-            offset == null -> (filtered.size - safeLimit).coerceAtLeast(0)
-            offset < 0 -> (filtered.size + offset).coerceAtLeast(0)
-            else -> filtered.indexOfFirst { it.step >= offset }.let { if (it < 0) filtered.size else it }
-        }
-        endIdx = (startIdx + safeLimit).coerceAtMost(filtered.size)
-    }
-
     val includeReasoning = "reasoning" in include
     val includeAttachments = "attachments" in include
     val includeUsage = "usage" in include
-    val selected = filtered.subList(startIdx, endIdx).map { step ->
-        step.copy(
-            reasoning = if (includeReasoning) step.reasoning else null,
-            attachments = if (includeAttachments) step.attachments else emptyList(),
-            usage = if (includeUsage) step.usage else null,
+
+    if (!toolCallIds.isNullOrEmpty()) {
+        val matched = ArrayList<SubConversationStep>()
+        var totalSteps = 0
+        dialogue.forEachIndexed { position, msg ->
+            val msgCount = countSubConversationStepsInMessage(msg)
+            val roleMatch = roleNames.isNullOrEmpty() || msg.role.name in roleNames
+            val hasRequestedTool = roleMatch && msg.parts.any { part ->
+                (part is UIMessagePart.Tool && part.toolCallId in toolCallIds) ||
+                    (part is UIMessagePart.ServerTool && part.toolCallId in toolCallIds)
+            }
+            if (hasRequestedTool) {
+                val tmp = ArrayList<SubConversationStep>(msgCount)
+                appendSubConversationStepsForMessage(tmp, position, totalSteps, msg)
+                for (step in tmp) {
+                    if (step.toolCallId in toolCallIds) {
+                        matched += step.copy(
+                            reasoning = if (includeReasoning) step.reasoning else null,
+                            attachments = if (includeAttachments) step.attachments else emptyList(),
+                            usage = if (includeUsage) step.usage else null,
+                        )
+                    }
+                }
+            }
+            totalSteps += msgCount
+        }
+        return SubConversationStepSlice(
+            steps = matched,
+            totalSteps = totalSteps,
+            prevOffset = null,
+            nextOffset = null,
         )
+    }
+
+    // 轻量第一遍：仅计算每条消息产出的步数与起止编号，不拼接历史正文或大工具输出字符串
+    val msgBaseStep = IntArray(dialogue.size)
+    val msgStepCount = IntArray(dialogue.size)
+    var totalSteps = 0
+    var filteredStepNumbers: IntArray? = null
+    var filteredCount = 0
+
+    if (roleNames.isNullOrEmpty()) {
+        for (i in dialogue.indices) {
+            msgBaseStep[i] = totalSteps
+            val c = countSubConversationStepsInMessage(dialogue[i])
+            msgStepCount[i] = c
+            totalSteps += c
+        }
+        filteredCount = totalSteps
+    } else {
+        val stepBuf = ArrayList<Int>(dialogue.size * 2)
+        for (i in dialogue.indices) {
+            msgBaseStep[i] = totalSteps
+            val c = countSubConversationStepsInMessage(dialogue[i])
+            msgStepCount[i] = c
+            if (c > 0 && dialogue[i].role.name in roleNames) {
+                for (k in 1..c) {
+                    stepBuf.add(totalSteps + k)
+                }
+            }
+            totalSteps += c
+        }
+        filteredStepNumbers = stepBuf.toIntArray()
+        filteredCount = filteredStepNumbers.size
+    }
+
+    fun filteredStepAt(idx: Int): Int =
+        filteredStepNumbers?.get(idx) ?: (idx + 1)
+
+    val startIdx = when {
+        offset == null -> (filteredCount - safeLimit).coerceAtLeast(0)
+        offset < 0 -> (filteredCount + offset).coerceAtLeast(0)
+        else -> {
+            if (filteredStepNumbers == null) {
+                (offset - 1).coerceIn(0, filteredCount)
+            } else {
+                var found = filteredCount
+                for (idx in 0 until filteredCount) {
+                    if (filteredStepNumbers[idx] >= offset) {
+                        found = idx
+                        break
+                    }
+                }
+                found
+            }
+        }
+    }
+    val endIdx = (startIdx + safeLimit).coerceAtMost(filteredCount)
+
+    val selected = if (startIdx >= endIdx) {
+        emptyList()
+    } else {
+        val minStepNo = filteredStepAt(startIdx)
+        val maxStepNo = filteredStepAt(endIdx - 1)
+        val wantedSteps = if (filteredStepNumbers != null) {
+            HashSet<Int>(endIdx - startIdx).apply {
+                for (idx in startIdx until endIdx) add(filteredStepNumbers[idx])
+            }
+        } else {
+            null
+        }
+        val out = ArrayList<SubConversationStep>(endIdx - startIdx)
+        for (i in dialogue.indices) {
+            val c = msgStepCount[i]
+            if (c <= 0) continue
+            val firstStep = msgBaseStep[i] + 1
+            val lastStep = msgBaseStep[i] + c
+            if (lastStep < minStepNo) continue
+            if (firstStep > maxStepNo) break
+            if (!roleNames.isNullOrEmpty() && dialogue[i].role.name !in roleNames) continue
+            val tmp = ArrayList<SubConversationStep>(c)
+            appendSubConversationStepsForMessage(tmp, i, msgBaseStep[i], dialogue[i])
+            for (step in tmp) {
+                val inWindow = if (wantedSteps != null) {
+                    step.step in wantedSteps
+                } else {
+                    step.step in minStepNo..maxStepNo
+                }
+                if (inWindow) {
+                    out += step.copy(
+                        reasoning = if (includeReasoning) step.reasoning else null,
+                        attachments = if (includeAttachments) step.attachments else emptyList(),
+                        usage = if (includeUsage) step.usage else null,
+                    )
+                }
+            }
+        }
+        out
     }
 
     return SubConversationStepSlice(
         steps = selected,
-        totalSteps = all.size,
-        prevOffset = if (startIdx > 0) filtered[(startIdx - safeLimit).coerceAtLeast(0)].step else null,
-        nextOffset = if (endIdx < filtered.size) filtered[endIdx].step else null,
+        totalSteps = totalSteps,
+        prevOffset = if (startIdx > 0) filteredStepAt((startIdx - safeLimit).coerceAtLeast(0)) else null,
+        nextOffset = if (endIdx < filteredCount) filteredStepAt(endIdx) else null,
     )
 }
 
@@ -903,15 +1216,14 @@ internal fun lastSubConversationStep(
 }
 
 /** 已经有结果的工具调用次数。`conversation_wait` 的步数按它的增量算：子代理一次并行调 3 个工具算 3 步。 */
-internal fun countFinishedToolCalls(dialogue: List<UIMessage>): Int = dialogue.sumOf { msg ->
-    msg.parts.count { part ->
-        (part is UIMessagePart.Tool && part.isExecuted) || (part is UIMessagePart.ServerTool && part.isFinished)
-    }
-}
+internal fun countFinishedToolCalls(dialogue: List<UIMessage>): Int =
+    dialogue.sumOf { it.finishedToolCountCached() }
 
 /** 后台完成通知与 `conversation_send` 同步返回里带的正文段数、文件清单条数上限 */
 internal const val SUB_AGENT_DIGEST_TEXT_SEGMENTS = 3
 internal const val SUB_AGENT_DIGEST_MAX_FILES = 30
+/** 子代理的后代（嵌套子代理）全部停下后，等它被完成通知唤醒开新一轮的宽限时间；超过这个时间它还没动，就按「已结束」出报告 */
+private const val SUB_AGENT_DESCENDANT_QUIET_GRACE_MS = 1_500L
 
 /** 复制自己为子代理时，挂在第一条主代理 user 消息上的系统通知（只在派发那一次出现）。 */
 internal const val SELF_FORK_SYSTEM_NOTE =
@@ -1050,6 +1362,9 @@ private fun writtenFilePathOf(tool: UIMessagePart.Tool): String? {
     }.getOrNull()?.takeIf { it.isNotBlank() }
 }
 
+/** 子代理的粗粒度三值状态，见 [ChatService.subAgentState]。 */
+enum class SubAgentState { Active, Failed, Done }
+
 /** 后台完成通知里一个子代理的内容。 */
 internal data class CompletedSubAgentReport(
     val childId: Uuid,
@@ -1057,7 +1372,7 @@ internal data class CompletedSubAgentReport(
     val title: String,
     val assistantName: String?,
     val modelName: String?,
-    val status: String, // "completed" | "waiting_approval" | "failed" | "interrupted_by_user"
+    val status: String, // "completed" | "waiting_approval" | "failed" | "interrupted_by_user" | "interrupted_by_agent" | "incomplete"
     /** 本轮最后几段正文；没有正文时是对应状态的说明文字 */
     val reply: String,
     val totalTextSegments: Int = 0,
@@ -1179,7 +1494,10 @@ internal fun subConversationWaitReturnReason(
     wasRunningAtStart: List<Boolean> = emptyList(),
 ): String? = when {
     statuses.none { it == "running" } -> "all_settled"
-    statuses.any { it == "waiting_approval" || it == "failed" || it == "interrupted_by_user" } -> "needs_attention"
+    statuses.any {
+        it == "waiting_approval" || it == "failed" || it == "interrupted_by_user" ||
+            it == "interrupted_by_agent" || it == "incomplete"
+    } -> "needs_attention"
     returnOnAny && statuses.indices.any { i ->
         wasRunningAtStart.getOrElse(i) { false } && statuses[i] != "running"
     } -> "any_settled"
@@ -1311,6 +1629,15 @@ class ChatService(
     private val stopCleanupJobs = ConcurrentHashMap<Uuid, Job>()
     private val subAgentTurnErrors = ConcurrentHashMap<Uuid, String>()
     private val subAgentStoppedByUser = ConcurrentHashMap.newKeySet<Uuid>()
+    // 主代理主动 conversation_stop / interrupt 掉的：状态上看是正常结束（idle），但这一支是被人为掐断的
+    private val subAgentStoppedByAgent = ConcurrentHashMap.newKeySet<Uuid>()
+    // 本轮因「单轮工具调用步数上限」没能继续调用工具：同样看起来是正常结束，但活没干完
+    private val subAgentStepLimitHit = ConcurrentHashMap.newKeySet<Uuid>()
+    private val subAgentStateSignal = MutableSharedFlow<Uuid>(extraBufferCapacity = 128)
+
+    private fun notifySubAgentStateChanged(conversationId: Uuid) {
+        subAgentStateSignal.tryEmit(conversationId)
+    }
 
     init {
         // 监听各助手的子代理并发上限变化：用户调高并发数时，立刻唤醒正在排队的子代理
@@ -1340,10 +1667,11 @@ class ChatService(
         // 取消只来自停止（已自行暂停）或删除，这里再暂停会盖掉停止后用户发送时恢复的队列
         if (cause != null && cause !is CancellationException) session.messageQueue.pause()
         if (session.state.value.currentMessages.any { message ->
-                message.parts.any { it is UIMessagePart.Tool && it.isPending }
+                message.pendingToolsCached().isNotEmpty()
             }) {
             session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
         }
+        notifySubAgentStateChanged(session.id)
         appScope.launch { dispatchNextQueuedMessage(session.id) }
     }
 
@@ -1378,9 +1706,11 @@ class ChatService(
         keepAliveInBackground: Boolean = true,
         block: suspend () -> Unit,
     ): Job {
-        if (!keepAliveInBackground) return appScope.launch(start = CoroutineStart.LAZY) { block() }
+        if (!keepAliveInBackground) {
+            return appScope.launch(context = Dispatchers.Default, start = CoroutineStart.LAZY) { block() }
+        }
 
-        return appScope.launch(start = CoroutineStart.LAZY) {
+        return appScope.launch(context = Dispatchers.Default, start = CoroutineStart.LAZY) {
             val generationId = Uuid.random()
             val foregroundStarted = ChatGenerationForegroundService.acquire(
                 context = context,
@@ -1552,6 +1882,7 @@ class ChatService(
             session.messageQueue.enqueue(content, answer)
             dispatchNextQueuedMessage(conversationId)
         }
+        notifySubAgentStateChanged(conversationId)
     }
 
     /** Enqueue immediately; the result belongs to this item even after edits or later turns. */
@@ -1646,7 +1977,7 @@ class ChatService(
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 queued.reply?.completeExceptionally(e)
-                e.printStackTrace()
+                Log.w(TAG, "sendQueuedMessage failed", e)
                 if (e is CancellationException) throw e
                 session.messageQueue.pause()
                 addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
@@ -2083,8 +2414,13 @@ class ChatService(
         }
         val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
 
+        // 自动压缩：每轮开始前检查（正在生成时跳过，等这一轮结束再压）
+        maybeAutoCompress(conversationId, initialConversation, assistant)
+
         subAgentTurnErrors.remove(conversationId)
         subAgentStoppedByUser.remove(conversationId)
+        subAgentStoppedByAgent.remove(conversationId)
+        subAgentStepLimitHit.remove(conversationId)
 
         runCatching {
 
@@ -2112,6 +2448,17 @@ class ChatService(
             val subAgentCode = if (parentId != null) {
                 getOrLoadConversation(parentId)?.resolveLogicalSubAgentId(conversationId)
             } else null
+            // 子代理控制工具的挂载门槛：主对话恒为 true；子代理仅在被主代理授权「再派发」时为 true；
+            // 嵌套子代理（父会话本身也是子代理）恒为 false —— 嵌套最多到父子孙三层
+            val canUseSubAgentTools = if (parentId == null) {
+                // 主对话保持旧行为（历史遗留的 autoApproveTools 会话不算主对话，照旧不挂）
+                !isSubConversation
+            } else {
+                val parentConv = getOrLoadConversation(parentId)
+                val parentAssistant = parentConv?.let { settings.getAssistantOf(it) }
+                val parentIsSubAgent = parentConv?.config?.parentConversationId != null
+                !parentIsSubAgent && parentAssistant?.subAgentNestingIds?.contains(assistant.id) == true
+            }
             // 子代理的工具审批已在 ChatToolFactory.createTools 中按「用户审批 / 主代理审批」逐工具设置 needsApproval
             val autoApproveTools = false
 
@@ -2126,6 +2473,7 @@ class ChatService(
                     isSubConversation = isSubConversation,
                     parentConversationId = parentId,
                     subAgentCode = subAgentCode,
+                    canUseSubAgentTools = canUseSubAgentTools,
                 )
             } catch (error: InvalidMcpServerNamesException) {
                 sessionManager.get(conversationId)?.messageQueue?.pause()
@@ -2187,6 +2535,15 @@ class ChatService(
                     isSubAgent = isSubConversation,
                     parentConversationId = parentId,
                     subAgentCode = subAgentCode,
+                    canUseSubAgentTools = canUseSubAgentTools,
+                    onStepLimitReached = { subAgentStepLimitHit.add(conversationId) },
+                    // 逐个落库：单个工具调用一完成就写回，不等整批（模型无感，纯应用内部）
+                    onToolCheckpoint = { toolMessages ->
+                        updateConversationState(conversationId, checkDeletedFiles = false) { current ->
+                            current.updateCurrentMessages(toolMessages)
+                        }
+                        checkpointConversationStep(conversationId, checkpointStartNodeIndex)
+                    },
                     pollQueuedUserMessages = {
                         val steered = mutableListOf<UIMessage>()
                         // 若该对话有后台运行完毕且尚未被 conversation_read 消费的子代理结果，在下一步直接通过 Steer 通道通知父代理
@@ -2262,7 +2619,7 @@ class ChatService(
                 }.collect { chunk ->
                     when (chunk) {
                         is GenerationChunk.Messages -> {
-                            updateConversationState(conversationId) { current ->
+                            updateConversationState(conversationId, checkDeletedFiles = false) { current ->
                                 current.updateCurrentMessages(chunk.messages)
                             }
                             sessionManager.getOrCreate(conversationId).replyMessageId.value =
@@ -2341,7 +2698,7 @@ class ChatService(
                 }
             }
 
-            it.printStackTrace()
+            Log.w(TAG, "handleMessageComplete failed", it)
             addError(it, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
@@ -2452,10 +2809,12 @@ class ChatService(
             )
             val contentText = conversation.currentMessages
                 .takeLast(4).joinToString("\n\n") { it.summaryAsText(maxLength = 500) }
-            val defaultPrompt = settings.titlePrompt.applyPlaceholders(
-                "locale" to Locale.getDefault().displayName,
-                "content" to contentText,
+            val assembled = settings.taskPromptPreset(TaskPromptKind.TITLE).assemble(
+                content = TaskContent.Text(contentText),
+                placeholders = mapOf("locale" to Locale.getDefault().displayName),
             )
+            // 插件钩子拿到的仍然是一整段文本
+            val defaultPrompt = assembled.joinToString("\n\n") { it.toText() }
             val extra = buildJsonObject {
                 put("conversationId", conversationId.toString())
                 put("content", contentText)
@@ -2483,7 +2842,7 @@ class ChatService(
                             val baseParams = backgroundTextGenerationParams(resolvedModel, conversationId, settings.fastModelReasoningLevel)
                             val result = providerHandler.generateText(
                                 providerSetting = provider,
-                                messages = listOf(UIMessage.user(prompt = before.value)),
+                                messages = if (before.value == defaultPrompt) assembled else listOf(UIMessage.user(prompt = before.value)),
                                 params = baseParams.copy(customHeaders = baseParams.customHeaders + CustomHeader(PluginRequestContexts.HEADER, token)),
                             )
                             result.message.toText().trim()
@@ -2504,7 +2863,7 @@ class ChatService(
                 )
             }
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "generateTitle failed", it)
             addError(
                 error = it,
                 conversationId = conversationId,
@@ -2532,10 +2891,12 @@ class ChatService(
             )
             val contentText = conversation.currentMessages
                 .takeLast(8).joinToString("\n\n") { it.summaryAsText(maxLength = 500) }
-            val defaultPrompt = settings.suggestionPrompt.applyPlaceholders(
-                "locale" to Locale.getDefault().displayName,
-                "content" to contentText,
+            val assembled = settings.taskPromptPreset(TaskPromptKind.SUGGESTION).assemble(
+                content = TaskContent.Text(contentText),
+                placeholders = mapOf("locale" to Locale.getDefault().displayName),
             )
+            // 插件钩子拿到的仍然是一整段文本
+            val defaultPrompt = assembled.joinToString("\n\n") { it.toText() }
             val extra = buildJsonObject {
                 put("conversationId", conversationId.toString())
                 put("content", contentText)
@@ -2569,7 +2930,7 @@ class ChatService(
                             val baseParams = backgroundTextGenerationParams(resolvedModel, conversationId, settings.fastModelReasoningLevel)
                             val result = providerHandler.generateText(
                                 providerSetting = provider,
-                                messages = listOf(UIMessage.user(before.value)),
+                                messages = if (before.value == defaultPrompt) assembled else listOf(UIMessage.user(before.value)),
                                 params = baseParams.copy(customHeaders = baseParams.customHeaders + CustomHeader(PluginRequestContexts.HEADER, token)),
                             )
                             result.message.toText()
@@ -2592,34 +2953,27 @@ class ChatService(
                 )
             }
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "generateSuggestion failed", it)
         }
     }
 
     // ---- 压缩对话历史 ----
 
+    /**
+     * 压缩对话历史。按设置里的压缩方式分派：老压缩（默认）/ 文档式 / 段落式。
+     * 原消息原样保留，只在切点插入一条检查点消息。
+     */
     suspend fun compressConversation(
         conversationId: Uuid,
         conversation: Conversation,
         additionalPrompt: String,
-        targetTokens: Int,
-        keepRecentMessages: Int = 32
+        keepRecentMessages: Int = 32,
     ): Result<Unit> = runCatching {
         val session = sessionManager.getOrCreate(conversationId)
         // 生成循环按下标回写消息，期间插入节点会让回复写到错误的节点上。
         check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
 
         val settings = settingsStore.awaitLoaded()
-        val model = settings.findModelById(settings.compressModelId)
-            ?: settings.getChatModelOf(conversation)
-        val compCtx = PluginCtx(
-            task = "compress",
-            assistantId = conversation.assistantId,
-            conversationId = conversationId,
-            model = model,
-        )
-
-        val maxMessagesPerChunk = 256
         val nodes = conversation.messageNodes
 
         // 上一个检查点之前的消息已被它的摘要覆盖，只压缩它之后、保留区之前的部分。
@@ -2636,6 +2990,145 @@ class ChatService(
             message.getTools().any { it.isPending || it.canResumeExecution }
         }) { context.getString(R.string.chat_page_compress_pending_tools) }
 
+        val summary = when (settings.compressMode) {
+            CompressMode.LEGACY -> compressLegacy(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
+            CompressMode.SEGMENT -> compressSegment(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
+            CompressMode.DOCUMENT -> compressDocument(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
+        }
+
+        // 原消息原样保留，只在切点插入摘要。摘要生成期间对话可能已变化，
+        // 因此按节点定位插入到最新状态，而不是用调用时的快照整体覆盖。
+        val newConversation = synchronized(session) {
+            check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
+            val updated = insertContextCheckpoint(
+                conversation = session.state.value,
+                afterNodeId = nodes[cutIndex - 1].id,
+                summary = summary,
+            ) ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
+            updated.copy(chatSuggestions = emptyList()).also { updateConversation(conversationId, it) }
+        }
+
+        saveConversation(conversationId, newConversation)
+        pluginBridge.emit("context.compressed", kotlinx.serialization.json.buildJsonObject {
+            put("conversationId", conversationId.toString())
+        })
+    }
+
+    /**
+     * 自动压缩：助手开了自动压缩时，每轮开始前检查上下文消息条数 / token 是否达到上限（任一达到就压）。
+     * 正在生成时跳过，等这一轮结束再压。压缩走当前设置的压缩方式（老 / 文档式 / 段落式）。
+     */
+    private suspend fun maybeAutoCompress(
+        conversationId: Uuid,
+        conversation: Conversation,
+        assistant: Assistant,
+    ) {
+        if (!assistant.autoCompressEnabled) return
+        val messageLimit = assistant.autoCompressMessageLimit
+        val tokenLimit = assistant.autoCompressTokenLimit
+        if (messageLimit <= 0 && tokenLimit <= 0) return
+        val session = sessionManager.get(conversationId) ?: return
+        if (session.isGenerating) return
+
+        val nodeCount = conversation.messageNodes.size
+        val tokens = resolveContextTokens(conversation)
+        val hitMessages = messageLimit > 0 && nodeCount >= messageLimit
+        val hitTokens = tokenLimit > 0 && tokens >= tokenLimit
+        if (!hitMessages && !hitTokens) return
+
+        compressConversation(
+            conversationId = conversationId,
+            conversation = conversation,
+            additionalPrompt = "",
+            keepRecentMessages = assistant.autoCompressKeepRecent,
+        ).onFailure { error ->
+            Log.w(TAG, "auto compress failed for $conversationId", error)
+            // 「消息不够压」是常态（刚压过），不打扰用户；其它失败才提示
+            if (error.message != context.getString(R.string.chat_page_compress_not_enough_messages)) {
+                addError(error, conversationId, title = context.getString(R.string.error_title_compress_conversation))
+            }
+        }
+    }
+
+    /** 上下文 token：优先用最近一轮的实际用量，拿不到再用字符估算。 */
+    private fun resolveContextTokens(conversation: Conversation): Int {
+        val usage = conversation.currentMessages.lastOrNull { it.usage != null }?.usage
+        if (usage != null && usage.promptTokens > 0) return usage.promptTokens
+        return conversation.currentMessages.sumOf { estimateTokens(it.summaryAsText(maxLength = 2000)) }
+    }
+
+    /** 压缩用的模型：设置里选了「使用对话模型」就用当前对话的模型，否则用单独的压缩模型。 */
+    private fun resolveCompressModel(settings: Settings, conversation: Conversation): Model? =
+        if (settings.compressUseChatModel) {
+            settings.getChatModelOf(conversation) ?: settings.findModelById(settings.compressModelId)
+        } else {
+            settings.findModelById(settings.compressModelId) ?: settings.getChatModelOf(conversation)
+        }
+
+    /**
+     * 把一段提示词交给压缩模型（插件可整体替换 / 前后改写），返回最终摘要文本。
+     */
+    private suspend fun runCompressPrompt(
+        conversationId: Uuid,
+        conversation: Conversation,
+        settings: Settings,
+        model: Model?,
+        messages: List<UIMessage>,
+        extra: JsonObject,
+    ): String {
+        val compCtx = PluginCtx(
+            task = "compress",
+            assistantId = conversation.assistantId,
+            conversationId = conversationId,
+            model = model,
+        )
+        // 插件钩子拿到的仍然是一整段文本
+        val prompt = messages.joinToString("\n\n") { it.toText() }
+        val rawSummary = if (pluginBridge.hasTaskReplace("compress")) {
+            val r = pluginBridge.taskReplace("compress", JsonObject(extra + ("prompt" to JsonPrimitive(prompt))), compCtx)
+            when (r) {
+                is JsonPrimitive -> r.content
+                null -> ""
+                else -> r.jsonObject["text"]?.jsonPrimitive?.contentOrNull ?: r.toString()
+            }
+        } else {
+            when (val before = pluginBridge.taskBeforePrompt("compress", prompt, extra, compCtx)) {
+                is TaskBeforeResult.ShortCircuit -> before.output
+                is TaskBeforeResult.Proceed -> {
+                    val resolvedModel = model ?: throw IllegalStateException("No model available for compression")
+                    val provider = resolvedModel.findProvider(settings.providers)
+                        ?: throw IllegalStateException("Provider not found")
+                    val providerHandler = providerManager.getProviderByType(provider)
+                    val token = PluginRequestContexts.register(PluginRequestContext(compCtx.toJson()) { true })
+                    try {
+                        val baseParams = backgroundTextGenerationParams(resolvedModel, conversationId)
+                        val result = providerHandler.generateText(
+                            providerSetting = provider,
+                            messages = if (before.value == prompt) messages else listOf(UIMessage.user(before.value)),
+                            params = baseParams.copy(customHeaders = baseParams.customHeaders + CustomHeader(PluginRequestContexts.HEADER, token)),
+                        )
+                        result.message.toText().trim()
+                    } finally {
+                        PluginRequestContexts.remove(token)
+                    }
+                }
+            }
+        }
+        return pluginBridge.taskAfterText("compress", rawSummary, extra, compCtx).trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Failed to generate compressed summary")
+    }
+
+    /** 老压缩：把历史转成纯文本，交给压缩模型写一段自由摘要；超过 256 条时分块并行再拼接。 */
+    private suspend fun compressLegacy(
+        conversationId: Uuid,
+        conversation: Conversation,
+        messagesToCompress: List<UIMessage>,
+        additionalPrompt: String,
+        settings: Settings,
+    ): String {
+        val model = resolveCompressModel(settings, conversation)
+        val maxMessagesPerChunk = 256
+
         fun splitMessages(messages: List<UIMessage>): List<List<UIMessage>> {
             if (messages.size <= maxMessagesPerChunk) return listOf(messages)
             val mid = messages.size / 2
@@ -2649,78 +3142,136 @@ class ChatService(
                 // 上一份摘要是更早历史的唯一来源，不能截断。
                 it.summaryAsText(maxLength = if (it.isContextCheckpoint) Int.MAX_VALUE else 2000)
             }
-            val defaultPrompt = settings.compressPrompt.applyPlaceholders(
-                "content" to contentToCompress,
-                "target_tokens" to targetTokens.toString(),
-                "additional_context" to if (additionalPrompt.isNotBlank()) {
-                    "Additional instructions from user: $additionalPrompt"
-                } else "",
-                "locale" to Locale.getDefault().displayName
+            val assembled = settings.taskPromptPreset(TaskPromptKind.COMPRESS_LEGACY).assemble(
+                content = TaskContent.Text(contentToCompress),
+                placeholders = mapOf(
+                    "target_tokens" to settings.compressTargetTokens.toString(),
+                    "additional_context" to if (additionalPrompt.isNotBlank()) {
+                        "Additional instructions from user: $additionalPrompt"
+                    } else "",
+                    "locale" to Locale.getDefault().displayName,
+                ),
             )
             val extra = buildJsonObject {
                 put("conversationId", conversationId.toString())
                 put("content", contentToCompress)
-                put("targetTokens", targetTokens)
+                put("targetTokens", settings.compressTargetTokens)
                 put("additionalPrompt", additionalPrompt)
             }
-
-            val rawSummary = if (pluginBridge.hasTaskReplace("compress")) {
-                val r = pluginBridge.taskReplace("compress", JsonObject(extra + ("prompt" to JsonPrimitive(defaultPrompt))), compCtx)
-                when (r) {
-                    is JsonPrimitive -> r.content
-                    null -> ""
-                    else -> r.jsonObject["text"]?.jsonPrimitive?.contentOrNull ?: r.toString()
-                }
-            } else {
-                when (val before = pluginBridge.taskBeforePrompt("compress", defaultPrompt, extra, compCtx)) {
-                    is TaskBeforeResult.ShortCircuit -> before.output
-                    is TaskBeforeResult.Proceed -> {
-                        val resolvedModel = model ?: throw IllegalStateException("No model available for compression")
-                        val provider = resolvedModel.findProvider(settings.providers)
-                            ?: throw IllegalStateException("Provider not found")
-                        val providerHandler = providerManager.getProviderByType(provider)
-                        val token = PluginRequestContexts.register(PluginRequestContext(compCtx.toJson()) { true })
-                        try {
-                            val baseParams = backgroundTextGenerationParams(resolvedModel, conversationId)
-                            val result = providerHandler.generateText(
-                                providerSetting = provider,
-                                messages = listOf(UIMessage.user(before.value)),
-                                params = baseParams.copy(customHeaders = baseParams.customHeaders + CustomHeader(PluginRequestContexts.HEADER, token)),
-                            )
-                            result.message.toText().trim()
-                        } finally {
-                            PluginRequestContexts.remove(token)
-                        }
-                    }
-                }
-            }
-
-            return pluginBridge.taskAfterText("compress", rawSummary, extra, compCtx).trim().takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("Failed to generate compressed summary")
+            return runCompressPrompt(conversationId, conversation, settings, model, assembled, extra)
         }
 
-        val compressedSummaries = coroutineScope {
+        val summaries = coroutineScope {
             splitMessages(messagesToCompress)
                 .map { chunk -> async { compressMessages(chunk) } }
                 .awaitAll()
         }
+        return summaries.joinToString("\n\n")
+    }
 
-        // 原消息原样保留，只在切点插入摘要。摘要生成期间对话可能已变化，
-        // 因此按节点定位插入到最新状态，而不是用调用时的快照整体覆盖。
-        val newConversation = synchronized(session) {
-            check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
-            val updated = insertContextCheckpoint(
-                conversation = session.state.value,
-                afterNodeId = nodes[cutIndex - 1].id,
-                summary = compressedSummaries.joinToString("\n\n"),
-            ) ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
-            updated.copy(chatSuggestions = emptyList()).also { updateConversation(conversationId, it) }
+    /** 段落式：按「每段多少条消息」切开，每段转成 XML 各自摘要一次，最后拼起来。 */
+    private suspend fun compressSegment(
+        conversationId: Uuid,
+        conversation: Conversation,
+        messagesToCompress: List<UIMessage>,
+        additionalPrompt: String,
+        settings: Settings,
+    ): String {
+        val model = resolveCompressModel(settings, conversation)
+        val segmentSize = settings.compressSegmentMessages.coerceAtLeast(1)
+        val segments = messagesToCompress.chunked(segmentSize)
+
+        suspend fun summarizeSegment(messages: List<UIMessage>): String {
+            val xml = messages.toCompressionXml()
+            val assembled = settings.taskPromptPreset(TaskPromptKind.COMPRESS_SEGMENT).assemble(
+                content = TaskContent.Text(xml),
+                placeholders = mapOf(
+                    "target_tokens" to settings.compressTargetTokens.toString(),
+                    "additional_context" to if (additionalPrompt.isNotBlank()) {
+                        "Additional instructions from user: $additionalPrompt"
+                    } else "",
+                    "locale" to Locale.getDefault().displayName,
+                ),
+            )
+            val extra = buildJsonObject {
+                put("conversationId", conversationId.toString())
+                put("content", xml)
+                put("targetTokens", settings.compressTargetTokens)
+                put("additionalPrompt", additionalPrompt)
+                put("segmentMessages", messages.size)
+            }
+            return runCompressPrompt(conversationId, conversation, settings, model, assembled, extra)
         }
 
-        saveConversation(conversationId, newConversation)
-        pluginBridge.emit("context.compressed", kotlinx.serialization.json.buildJsonObject {
-            put("conversationId", conversationId.toString())
-        })
+        val summaries = coroutineScope {
+            segments.map { chunk -> async { summarizeSegment(chunk) } }.awaitAll()
+        }
+        return summaries.joinToString("\n\n")
+    }
+
+    /**
+     * 文档式：顺承对话，让模型自己写若干份文档作为压缩结果。
+     * - 压缩模型选了「使用对话模型」：原样带上这段历史（工具调用、结果都在），末尾追加压缩声明；
+     * - 选了其它压缩模型：把这段历史转成任何模型都能读的 XML。
+     */
+    private suspend fun compressDocument(
+        conversationId: Uuid,
+        conversation: Conversation,
+        messagesToCompress: List<UIMessage>,
+        additionalPrompt: String,
+        settings: Settings,
+    ): String {
+        val model = resolveCompressModel(settings, conversation)
+            ?: throw IllegalStateException("No model available for compression")
+        val collector = CompressionDocCollector(
+            minCount = settings.compressDocMinCount,
+            maxCount = settings.compressDocMaxCount,
+            minTokens = settings.compressDocMinTokens,
+            maxTokens = settings.compressDocMaxTokens,
+            maxToolCalls = settings.compressMaxToolCalls.coerceAtLeast(1),
+        )
+
+        // 用对话模型：内容是真实历史（原样带上，工具调用和结果都在）；其它压缩模型：转成 XML
+        val content = if (settings.compressUseChatModel) {
+            TaskContent.Messages(messagesToCompress)
+        } else {
+            TaskContent.Text(messagesToCompress.toCompressionXml())
+        }
+        val messages = settings.taskPromptPreset(TaskPromptKind.COMPRESS_DOCUMENT).assemble(
+            content = content,
+            contentPlaceholder = null,
+            placeholders = documentDeclarationPlaceholders(settings, additionalPrompt),
+        )
+
+        // 压缩这一轮不要按条数截断：要把整段要压的历史都交给模型
+        val compressAssistant = (settings.getAssistantById(conversation.assistantId) ?: Assistant())
+            .copy(contextMessageLimit = 0)
+
+        generationLoop.generateText(
+            settings = settings,
+            model = model,
+            messages = messages,
+            assistant = compressAssistant,
+            tools = listOf(collector.asTool()),
+            maxSteps = collector.maxToolCalls,
+            autoApproveTools = true,
+            conversationId = conversationId,
+            pluginTask = "compress",
+        ).collect { /* 只关心工具写出来的文档 */ }
+
+        if (collector.documents.isEmpty()) {
+            throw IllegalStateException("模型没有写出任何压缩文档")
+        }
+        if (collector.toolCalls >= collector.maxToolCalls) {
+            addError(
+                error = IllegalStateException(
+                    "压缩工具调用次数达到上限（${collector.maxToolCalls}），已使用已保存的 ${collector.documents.size} 份文档"
+                ),
+                conversationId = conversationId,
+                title = context.getString(R.string.error_title_compress_conversation),
+            )
+        }
+        return collector.render()
     }
 
     // ---- 聊天页配置 ----
@@ -2800,16 +3351,28 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         checkFilesDelete(conversation, session.state.value)
         session.updateConversation(conversation)
+        notifySubAgentStateChanged(conversationId)
     }
 
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) {
+        updateConversationState(conversationId = conversationId, checkDeletedFiles = true, update = update)
+    }
+
+    internal fun updateConversationState(
+        conversationId: Uuid,
+        checkDeletedFiles: Boolean,
+        update: (Conversation) -> Conversation,
+    ) {
         val session = sessionManager.getOrCreate(conversationId)
         var previous: Conversation? = null
         val updated = session.updateConversation { current ->
             previous = current
             update(current)
         }
-        previous?.let { checkFilesDelete(updated, it) }
+        if (checkDeletedFiles) {
+            previous?.let { checkFilesDelete(updated, it) }
+            notifySubAgentStateChanged(conversationId)
+        }
     }
 
     private suspend fun updateConversationMetadata(
@@ -2832,6 +3395,19 @@ class ChatService(
             update = { it.copy(isPinned = !it.isPinned) },
             persist = { conversationRepo.updatePinStatus(conversationId, it.isPinned) },
         )
+    }
+
+    suspend fun renameConversation(conversationId: Uuid, title: String) {
+        if (conversationRepo.existsConversationById(conversationId)) {
+            updateConversationMetadata(
+                conversationId = conversationId,
+                update = { it.copy(title = title) },
+                persist = { conversationRepo.updateConversationTitle(conversationId, it.title) },
+            )
+        } else {
+            val updatedConversation = getConversationFlow(conversationId).value.copy(title = title)
+            saveConversation(conversationId, updatedConversation)
+        }
     }
 
     suspend fun moveConversationToAssistant(conversationId: Uuid, assistantId: Uuid) {
@@ -2881,50 +3457,70 @@ class ChatService(
     }
 
     private fun checkFilesDelete(newConversation: Conversation, oldConversation: Conversation) {
+        if (newConversation.messageNodes === oldConversation.messageNodes) return
+        val oldFiles = oldConversation.files
+        if (oldFiles.isEmpty()) return
+
         val session = sessionManager.get(newConversation.id)
         val queuedFiles = (session?.messageQueue?.state?.value?.messages.orEmpty() +
                 listOfNotNull(session?.submittingMessage))
             .flatMap { it.parts }.localFileUrls().map { it.toUri() }
-        val newFiles = newConversation.files + queuedFiles
-        val oldFiles = oldConversation.files
-        val deletedFiles = oldFiles.filter { file ->
-            newFiles.none { it == file }
-        }
+        val newFileSet = (newConversation.files + queuedFiles).toHashSet()
+        val deletedFiles = oldFiles.filter { file -> file !in newFileSet }
         if (deletedFiles.isNotEmpty()) {
             filesManager.deleteChatFiles(deletedFiles)
             Log.w(TAG, "checkFilesDelete: $deletedFiles")
         }
     }
 
-    private suspend fun sanitizeBase64Images(conversation: Conversation): Conversation {
-        val hasAnyBase64 = conversation.messageNodes.any { node ->
-            node.messages.any { it.hasBase64Part() }
+    private suspend fun sanitizeBase64Images(
+        conversation: Conversation,
+        fromNodeIndex: Int = 0,
+    ): Conversation {
+        if (conversation.messageNodes.isEmpty()) return conversation
+        val safeStart = fromNodeIndex.coerceIn(0, conversation.messageNodes.size)
+        var hasAnyBase64 = false
+        for (i in safeStart until conversation.messageNodes.size) {
+            if (conversation.messageNodes[i].messages.any { it.hasBase64Part() }) {
+                hasAnyBase64 = true
+                break
+            }
         }
         if (!hasAnyBase64) return conversation
 
-        val cleanedNodes = conversation.messageNodes.mapNotNull { node ->
-            var removedBeforeSelected = 0
-            val safeSelect = node.selectIndex.coerceIn(0, (node.messages.size - 1).coerceAtLeast(0))
-            val convertedMessages = buildList {
-                node.messages.forEachIndexed { idx, msg ->
-                    val converted = if (msg.hasBase64Part()) {
-                        filesManager.convertBase64ImagePartToLocalFile(msg)
-                    } else {
-                        msg
-                    }
-                    if (converted.isEmptyAssistantShell()) {
-                        if (idx < safeSelect) removedBeforeSelected++
-                    } else {
-                        add(converted)
+        val cleanedNodes = withContext(Dispatchers.Default) {
+            val result = ArrayList<MessageNode>(conversation.messageNodes.size)
+            for (i in 0 until safeStart) {
+                result.add(conversation.messageNodes[i])
+            }
+            for (i in safeStart until conversation.messageNodes.size) {
+                val node = conversation.messageNodes[i]
+                if (node.messages.none { it.hasBase64Part() || it.isEmptyAssistantShell() }) {
+                    result.add(node)
+                    continue
+                }
+                var removedBeforeSelected = 0
+                val safeSelect = node.selectIndex.coerceIn(0, (node.messages.size - 1).coerceAtLeast(0))
+                val convertedMessages = buildList {
+                    node.messages.forEachIndexed { idx, msg ->
+                        val converted = if (msg.hasBase64Part()) {
+                            filesManager.convertBase64ImagePartToLocalFile(msg)
+                        } else {
+                            msg
+                        }
+                        if (converted.isEmptyAssistantShell()) {
+                            if (idx < safeSelect) removedBeforeSelected++
+                        } else {
+                            add(converted)
+                        }
                     }
                 }
+                if (convertedMessages.isNotEmpty()) {
+                    val nextSelect = (safeSelect - removedBeforeSelected).coerceIn(0, convertedMessages.lastIndex)
+                    result.add(node.copy(messages = convertedMessages, selectIndex = nextSelect))
+                }
             }
-            if (convertedMessages.isEmpty()) {
-                null
-            } else {
-                val nextSelect = (safeSelect - removedBeforeSelected).coerceIn(0, convertedMessages.lastIndex)
-                node.copy(messages = convertedMessages, selectIndex = nextSelect)
-            }
+            result
         }
         return conversation.copy(messageNodes = cleanedNodes)
     }
@@ -2944,7 +3540,11 @@ class ChatService(
                 if (current.messageNodes.isEmpty()) return@withLock
                 val settings = settingsStore.awaitLoaded()
                 val prepared = sanitizeBase64Images(
-                    current.bindConfig(settings).fillModelSnapshots(settings).copy(updateAt = java.time.Instant.now())
+                    conversation = current
+                        .bindConfig(settings)
+                        .fillModelSnapshots(settings, fromNodeIndex = dirtyFromNodeIndex)
+                        .copy(updateAt = java.time.Instant.now()),
+                    fromNodeIndex = dirtyFromNodeIndex,
                 )
                 val mergedPrepared = session.updateConversation { live ->
                     val mergedConfig = mergeSubAgentRegistrationConfig(prepared.config, live.config)
@@ -2959,6 +3559,7 @@ class ChatService(
                     }
                 }
                 conversationRepo.checkpointConversation(mergedPrepared, dirtyFromNodeIndex)
+                notifySubAgentStateChanged(conversationId)
             }
         }.onFailure {
             Log.w(TAG, "checkpointConversationStep failed for $conversationId", it)
@@ -3436,12 +4037,28 @@ class ChatService(
         cleanup.start()
     }
 
+    /** 让该会话所属工作区上正在进行的终端等待立刻收手；解析不到工作区时保守地取消全部等待。 */
+    private fun cancelTerminalWaits(conversationId: Uuid) {
+        runCatching {
+            val manager = getKoin().get<WorkspaceTerminalSessionManager>()
+            val workspaceId = sessionManager.get(conversationId)?.state?.value?.assistantId
+                ?.let { settingsStore.settingsFlow.value.getAssistantById(it)?.workspaceId?.toString() }
+            manager.cancelWaits(workspaceId = workspaceId)
+        }.onFailure {
+            Log.w(TAG, "cancelTerminalWaits failed for $conversationId", it)
+        }
+    }
+
     private fun cancelGenerationJobs(conversationId: Uuid, suppressedByParentAgent: Boolean): List<Job> {
+        // 先让这个会话工作区上正在进行的终端等待立刻收手（不杀终端，只是不等了），
+        // 否则只能等它自己结束，或者从外面把终端砍掉
+        cancelTerminalWaits(conversationId)
         synchronized(subAgentNotificationLock) {
             parentSubAgentNotifyJobs.remove(conversationId)?.cancel()
             if (suppressedByParentAgent) {
                 pendingBackgroundSubAgents.values.forEach { it.remove(conversationId) }
                 subAgentWatchJobs.remove(conversationId)?.cancel()
+                subAgentStoppedByAgent.add(conversationId)
             } else {
                 subAgentStoppedByUser.add(conversationId)
             }
@@ -3450,6 +4067,8 @@ class ChatService(
         return synchronized(session) {
             session.messageQueue.pause()
             session.cancelJobs()
+        }.also {
+            notifySubAgentStateChanged(conversationId)
         }
     }
 
@@ -3459,23 +4078,27 @@ class ChatService(
         conversation: Conversation,
         settings: me.rerere.rikkahub.data.datastore.Settings = settingsStore.settingsFlow.value,
     ): List<SubConversationPendingToolInfo> {
+        val currentMsgs = conversation.currentMessages
+        if (currentMsgs.none { it.pendingToolsCached().isNotEmpty() }) return emptyList()
         val childAssistant = settings.getAssistantOf(conversation)
         val mcpServerNameToId = settings.mcpServers.associate { it.commonOptions.name to it.id }
-        return conversation.currentMessages
-            .flatMap { it.parts }
-            .filterIsInstance<UIMessagePart.Tool>()
-            .filter { it.isPending }
-            .map { tool ->
+        val result = ArrayList<SubConversationPendingToolInfo>(2)
+        for (msg in currentMsgs) {
+            for (tool in msg.pendingToolsCached()) {
                 val allowUser = childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId)
                 val allowAgent = childAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
-                SubConversationPendingToolInfo(
-                    toolCallId = tool.toolCallId,
-                    toolName = tool.toolName,
-                    input = tool.input,
-                    allowUserApproval = allowUser || !allowAgent,
-                    allowAgentApproval = allowAgent,
+                result.add(
+                    SubConversationPendingToolInfo(
+                        toolCallId = tool.toolCallId,
+                        toolName = tool.toolName,
+                        input = tool.input,
+                        allowUserApproval = allowUser || !allowAgent,
+                        allowAgentApproval = allowAgent,
+                    )
                 )
             }
+        }
+        return result
     }
 
     /**
@@ -3499,11 +4122,16 @@ class ChatService(
         )
         val lastMsg = conv.currentMessages.lastOrNull()
         val hasFailedError = subAgentTurnErrors.containsKey(conversationId) ||
-            (lastMsg?.role == MessageRole.ASSISTANT && lastMsg.toText().startsWith("⚠️ 子代理执行失败:"))
+            (lastMsg?.role == MessageRole.ASSISTANT && lastMsg.startsWithTextPrefix("⚠️ 子代理执行失败:"))
         val wasInterruptedByUser = subAgentStoppedByUser.contains(conversationId) ||
             (lastMsg?.role == MessageRole.ASSISTANT && lastMsg.getTools().any { tool ->
                 tool.output.any { part -> part is UIMessagePart.Text && part.text.contains("\"status\":\"cancelled\"") }
             })
+        // 主代理主动掐断的：没有报错、没有 cancelled 工具输出，历史上会落进 idle 被当成正常结束
+        val wasInterruptedByAgent = subAgentStoppedByAgent.contains(conversationId)
+        // 步数耗尽：GenerationLoop 在有正文时不会追加任何提示文本，只能靠回调记下的集合；文本兜底只覆盖无正文的情况
+        val hitStepLimit = subAgentStepLimitHit.contains(conversationId) ||
+            (lastMsg?.role == MessageRole.ASSISTANT && lastMsg.toText().contains("已达到单轮工具调用步数上限"))
         val status = when {
             isGen -> "running"
             pendingTools.isNotEmpty() -> {
@@ -3511,10 +4139,55 @@ class ChatService(
             }
             hasFailedError -> "failed"
             wasInterruptedByUser -> "interrupted_by_user"
+            wasInterruptedByAgent -> "interrupted_by_agent"
+            hitStepLimit -> "incomplete"
             queueState?.paused == true -> "paused"
             else -> "idle"
         }
         return status to session?.processingStatus?.value
+    }
+
+    /**
+     * 子代理的粗粒度三值状态，供 UI 面板、抽屉与 `conversation_read` 总览共用同一套判据。
+     *
+     * - [SubAgentState.Active]：还在跑，或停在需要有人（用户 / 主代理）审批的地方
+     * - [SubAgentState.Failed]：这一支没干净结束 —— 报错、被用户停、被主代理掐断、步数耗尽
+     * - [SubAgentState.Done]：正常结束，不需要再管
+     */
+    fun subAgentState(conversationId: Uuid, persisted: Conversation? = null): SubAgentState =
+        when (getConversationRuntimeStatus(conversationId, persisted).first) {
+            "running", "waiting_approval", "waiting_user_approval", "paused" -> SubAgentState.Active
+            "failed", "interrupted_by_user", "interrupted_by_agent", "incomplete" -> SubAgentState.Failed
+            else -> SubAgentState.Done
+        }
+
+    /**
+     * 带后代 rollup 的 [subAgentState]：嵌套最多到父子孙三层，所以只看一层后代即可。
+     *
+     * 后代有 [SubAgentState.Active] → 自己也算 Active（它自己派发的活还没干完）；
+     * 后代有 [SubAgentState.Failed] 且自己已结束 → 算 Failed（这一支有东西没干净结束）。
+     *
+     * [persisted] / [nestedSummaries] 用于让空闲会话走轻量摘要，不必为了判活跃把会话加载进内存。
+     */
+    suspend fun subAgentTreeState(
+        conversationId: Uuid,
+        persisted: Conversation? = null,
+        nestedSummaries: Map<Uuid, Conversation> = emptyMap(),
+    ): SubAgentState {
+        val own = subAgentState(conversationId, persisted)
+        if (own == SubAgentState.Active) return SubAgentState.Active
+        val conv = persisted ?: getOrLoadConversation(conversationId) ?: return own
+        val childIds = conv.allChildConversationIds - conv.config?.deletedChildConversationIds.orEmpty()
+        if (childIds.isEmpty()) return own
+        var sawFailed = own == SubAgentState.Failed
+        for (childId in childIds) {
+            when (subAgentState(childId, nestedSummaries[childId])) {
+                SubAgentState.Active -> return SubAgentState.Active
+                SubAgentState.Failed -> sawFailed = true
+                SubAgentState.Done -> Unit
+            }
+        }
+        return if (sawFailed) SubAgentState.Failed else SubAgentState.Done
     }
 
     /** 带着 [reply] 的排队消息是否因会话停在待审批工具上而发不出去（与 [dispatchNextQueuedMessage] 的判断一致）。 */
@@ -3784,6 +4457,8 @@ class ChatService(
             markSubAgentResultConsumed(parentConversationId, targetId)
             subAgentTurnErrors.remove(targetId)
             subAgentStoppedByUser.remove(targetId)
+            subAgentStoppedByAgent.remove(targetId)
+            subAgentStepLimitHit.remove(targetId)
 
             // 打断只发取消信号，不等旧一轮退出；新消息会在旧一轮退出后作为新一轮发出
             val didInterrupt = interrupt && targetSession.isGenerating
@@ -3925,6 +4600,8 @@ class ChatService(
                 pendingApprovals.isNotEmpty() -> "waiting_user_approval"
                 realError != null || runtimeStatus == "failed" -> "failed"
                 wasCancelled || runtimeStatus == "interrupted_by_user" -> "interrupted_by_user"
+                runtimeStatus == "interrupted_by_agent" -> "interrupted_by_agent"
+                runtimeStatus == "incomplete" -> "incomplete"
                 else -> "completed"
             }
 
@@ -3939,6 +4616,21 @@ class ChatService(
                     appendLine("⚠️ 子代理已被用户手动中断停止。")
                     if (!text.isNullOrBlank()) {
                         appendLine("中断前已生成内容：")
+                        append(text)
+                    }
+                }.trim()
+                "incomplete" -> buildString {
+                    appendLine("⚠️ 子代理已用完本轮工具调用步数上限，任务没有做完。")
+                    appendLine("需要的话请追问它继续，或重新派发。")
+                    if (!text.isNullOrBlank()) {
+                        appendLine("停下来之前已生成内容：")
+                        append(text)
+                    }
+                }.trim()
+                "interrupted_by_agent" -> buildString {
+                    appendLine("⚠️ 子代理已被你（主代理）主动停止。")
+                    if (!text.isNullOrBlank()) {
+                        appendLine("停止前已生成内容：")
                         append(text)
                     }
                 }.trim()
@@ -4221,6 +4913,7 @@ class ChatService(
         targetIds.forEach { id ->
             activeWaitingSubAgentReaders.getOrPut(id) { AtomicInteger(0) }.incrementAndGet()
         }
+        val targetSet = targetIds.toHashSet()
         try {
             withTimeoutOrNull(waitMs.coerceIn(100L, 600_000L)) {
                 while (true) {
@@ -4233,7 +4926,9 @@ class ChatService(
                         runningStates.all { it }
                     }
                     if (!shouldContinue) break
-                    delay(100)
+                    withTimeoutOrNull(1_000L) {
+                        subAgentStateSignal.first { it in targetSet }
+                    }
                 }
             }
         } finally {
@@ -4343,6 +5038,7 @@ class ChatService(
         }
 
         val safeTimeout = timeoutMs.coerceAtLeast(0L)
+        val targetSet = targetIds.toHashSet()
         var reason = "timeout"
         while (true) {
             val snapshots = targetIds.map { id -> id to current(id) }
@@ -4361,7 +5057,10 @@ class ChatService(
                 reason = decided
                 break
             }
-            delay((safeTimeout - elapsed).coerceIn(1L, 200L))
+            val sleepMs = (safeTimeout - elapsed).coerceIn(1L, 1_000L)
+            withTimeoutOrNull(sleepMs) {
+                subAgentStateSignal.first { it in targetSet }
+            }
         }
 
         val settings = settingsStore.awaitLoaded()
@@ -4369,16 +5068,35 @@ class ChatService(
             // 返回前重新取一次最新内容，不用等待期间的缓存
             val conversation = getOrLoadConversation(id) ?: return@mapNotNull null
             val dialogue = dialogueOf(conversation)
-            val stepList = buildSubConversationSteps(dialogue)
+            // 仅对最近一条用户消息之后的本轮助手消息展开完整 Step，历史轮次仅做 O(1) 步数计数
+            val lastUserIdx = dialogue.indexOfLast { it.role == MessageRole.USER }
+            var priorStepCount = 0
+            for (i in 0..lastUserIdx) {
+                priorStepCount += countSubConversationStepsInMessage(dialogue[i])
+            }
+            val turnSteps = ArrayList<SubConversationStep>()
+            var runningBase = priorStepCount
+            for (i in (lastUserIdx + 1) until dialogue.size) {
+                val before = turnSteps.size
+                appendSubConversationStepsForMessage(turnSteps, i, runningBase, dialogue[i])
+                runningBase += (turnSteps.size - before)
+            }
+            val totalStepCount = runningBase
+            val pickedLastStep = (if (allowToolDetails) {
+                turnSteps.lastOrNull { it.type == "text" || it.type == "tool" }
+            } else {
+                turnSteps.lastOrNull { it.type == "text" }
+            })?.copy(reasoning = null, attachments = emptyList(), usage = null)
+
             val (status, procStatus) = statusOf(id, conversation)
             SubConversationOutcome(
                 conversationId = id,
                 title = conversation.title.ifBlank { "Untitled" },
                 status = status,
                 processingStatus = procStatus,
-                totalSteps = stepList.size,
+                totalSteps = totalStepCount,
                 newToolCalls = (countFinishedToolCalls(dialogue) - baseline.getValue(id)).coerceAtLeast(0),
-                lastStep = lastSubConversationStep(stepList, allowToolDetails),
+                lastStep = pickedLastStep,
                 notes = currentTurnSubConversationNotes(dialogue),
                 pendingApprovalTools = extractPendingApprovalTools(conversation, settings),
                 assistantName = settings.getAssistantOf(conversation).name.ifBlank {
@@ -4658,6 +5376,17 @@ class ChatService(
         }
     }
 
+    /**
+     * 该会话自己派发的子代理（对它的上一级来说就是嵌套子代理）是否还有正在运行的。
+     * 嵌套最多到父子孙三层，所以只看一层后代即可。
+     */
+    private suspend fun hasRunningDescendantConversations(conversationId: Uuid): Boolean {
+        val conv = getOrLoadConversation(conversationId) ?: return false
+        val childIds = conv.allChildConversationIds - conv.config?.deletedChildConversationIds.orEmpty()
+        if (childIds.isEmpty()) return false
+        return childIds.any { getConversationRuntimeStatus(it).first == "running" }
+    }
+
     private fun registerBackgroundSubAgentWatch(
         parentConversationId: Uuid,
         targetId: Uuid,
@@ -4714,6 +5443,26 @@ class ChatService(
                 }
                 if (!stillWatched) return@launch
 
+                // B：子代理「回合结束」不等于这一支干完了 —— 它自己派发的子代理（嵌套子代理）可能还在跑。
+                // 有后代在跑时先不出完成报告、不通知；正常情况下后代跑完会唤醒它、它再结束回合时重新注册 watch。
+                // 这里只在「后代全部停下、且它自己也没被唤醒开新一轮」时才继续出报告，避免在唤醒窗口里抢跑。
+                if (hasRunningDescendantConversations(targetId)) {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val watchedNow = synchronized(subAgentNotificationLock) {
+                            pendingBackgroundSubAgents[parentConversationId]?.contains(targetId) == true
+                        }
+                        if (!watchedNow) return@launch
+                        if (!hasRunningDescendantConversations(targetId)) {
+                            // 后代刚停下：留出唤醒窗口（嵌套子代理的完成通知会唤醒它开新一轮），被唤醒就交给新一轮的 watch
+                            delay(SUB_AGENT_DESCENDANT_QUIET_GRACE_MS)
+                            if (getConversationRuntimeStatus(targetId).first == "running") return@launch
+                            break
+                        }
+                        delay(300)
+                    }
+                }
+
                 val latestChild = getOrLoadConversation(targetId) ?: return@launch
                 val settings = settingsStore.awaitLoaded()
                 val pendingApprovalTools = extractPendingApprovalTools(latestChild, settings)
@@ -4757,6 +5506,9 @@ class ChatService(
                     pendingApprovalTools.any { it.allowAgentApproval } -> "waiting_approval"
                     recordedError != null || (latestAssistantText?.startsWith("⚠️ 子代理执行失败:") == true) -> "failed"
                     stoppedByUserFlag || wasCancelled || hasCancelledToolOutput -> "interrupted_by_user"
+                    // 步数耗尽看起来是正常结束，但活没干完：不能报 completed，否则主代理不会补派
+                    subAgentStepLimitHit.contains(targetId) -> "incomplete"
+                    subAgentStoppedByAgent.contains(targetId) -> "interrupted_by_agent"
                     else -> "completed"
                 }
 
@@ -4770,6 +5522,21 @@ class ChatService(
                         appendLine("⚠️ 子代理运行已被人类用户手动中断停止。")
                         if (recentText != null) {
                             appendLine("中断前已生成内容：")
+                            append(recentText)
+                        }
+                    }.trim()
+                    "incomplete" -> buildString {
+                        appendLine("⚠️ 子代理已用完本轮工具调用步数上限，任务没有做完。")
+                        appendLine("需要的话请用 conversation_send 追问它继续，或重新派发。")
+                        if (recentText != null) {
+                            appendLine("停下来之前已生成内容：")
+                            append(recentText)
+                        }
+                    }.trim()
+                    "interrupted_by_agent" -> buildString {
+                        appendLine("⚠️ 子代理已被你（主代理）主动停止。")
+                        if (recentText != null) {
+                            appendLine("停止前已生成内容：")
                             append(recentText)
                         }
                     }.trim()
@@ -4887,12 +5654,15 @@ class ChatService(
                     if (!isParentGenerating && (!anyOtherSubAgentStillRunning || hasUrgentInterrupt) && !anyActiveReaderWaiting) {
                         break
                     }
-                    delay(250)
+                    val watchIds = remainingPendingIds.toHashSet().apply { add(parentId) }
+                    withTimeoutOrNull(1_000L) {
+                        subAgentStateSignal.first { it in watchIds }
+                    }
                 }
 
                 val parentConv = getOrLoadConversation(parentId) ?: return@launch
                 val hasPendingApproval = parentConv.currentMessages.any { msg ->
-                    msg.parts.any { it is UIMessagePart.Tool && it.isPending }
+                    msg.pendingToolsCached().isNotEmpty()
                 }
                 if (hasPendingApproval) return@launch
 

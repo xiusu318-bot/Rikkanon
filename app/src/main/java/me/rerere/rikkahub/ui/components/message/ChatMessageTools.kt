@@ -156,15 +156,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         tool.metadata?.get(me.rerere.rikkahub.data.plugin.PLUGIN_ASK_USER_SPEC_KEY) as? JsonObject
     }
     val outputJson = remember(tool) {
-        if (tool.isExecuted) {
-            runCatching {
-                JsonInstant.parseToJsonElement(
-                    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                )
-            }.getOrNull()
-        } else {
-            null
-        }
+        tool.outputAsJsonOrNull()
     }
     // 输出不是 JSON (例如超长被截断后只剩文本预览) 时, 定制渲染器读不到任何字段, 详情改用默认渲染展示原文
     val outputUnparsable = tool.isExecuted && outputJson == null && pluginToolMount == null

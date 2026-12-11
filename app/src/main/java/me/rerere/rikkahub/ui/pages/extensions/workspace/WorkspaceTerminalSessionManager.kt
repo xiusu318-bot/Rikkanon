@@ -46,7 +46,9 @@ data class WorkspaceTerminalInteractResult(
     val id: Long,
     val number: Int,
     val title: String?,
-    val status: String, // "prompt_ready" | "running_or_waiting_input" | "exited_and_closed" | "killed" | "killed_all"
+    // "prompt_ready" | "running_or_waiting_input" | "exited_and_closed" | "killed" | "killed_all" |
+    // "input_not_accepted" | "wait_cancelled"
+    val status: String,
     val isAtPrompt: Boolean,
     val shellPid: Int,
     val foregroundPgid: Int?,
@@ -55,6 +57,14 @@ data class WorkspaceTerminalInteractResult(
     val screenSnapshot: String,
     val timedOut: Boolean,
     val activeSessionsCount: Int = 0,
+    /** 本次等待是否被外部取消（用户停止 / 上级代理 stop / 调用被取消） */
+    val cancelled: Boolean = false,
+    /** 本次调用从开始到返回一共花了多久 */
+    val waitedMs: Long = 0L,
+    /** 返回时距离终端最后一次产生输出过去了多久 */
+    val idleMs: Long = 0L,
+    /** 返回时终端里是否还有前台命令在跑（没回到提示符、也没退出） */
+    val stillRunning: Boolean = false,
 )
 
 /**
@@ -81,6 +91,25 @@ class WorkspaceTerminalSessionManager internal constructor(
     private val creationMutex = Mutex()
     private val tabCursors = ConcurrentHashMap<Long, Int>()
     private val tabTailAnchors = ConcurrentHashMap<Long, String>()
+
+    /** 正在进行中的等待：token -> 等待句柄。外部取消时把句柄置位，等待循环下一次轮询就立刻收手。 */
+    private val activeWaits = ConcurrentHashMap<Long, ActiveWait>()
+    private val nextWaitToken = AtomicLong(1)
+
+    /** 同一个终端同一时刻只允许一次调用，避免并发调用把增量游标 / 尾部锚点互相写坏。 */
+    private val tabCallLocks = ConcurrentHashMap<Long, Mutex>()
+
+    private class ActiveWait(
+        val token: Long,
+        val root: String,
+        val workspaceId: String,
+        val tabId: Long,
+    ) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** 外部取消时 complete，等待循环立刻醒来（不必等满一个轮询周期）。 */
+        val wake = kotlinx.coroutines.CompletableDeferred<Unit>()
+    }
 
     internal fun observeWorkspace(root: String): Flow<WorkspaceTerminalTabsState> =
         workspaceStates
@@ -140,7 +169,9 @@ class WorkspaceTerminalSessionManager internal constructor(
         tabTailAnchors.remove(tabId)
         closedTab?.let { tab ->
             tab.client.terminalView = null
-            tab.session.finishIfRunning()
+            appScope.launch(Dispatchers.IO) {
+                tab.session.finishIfRunning()
+            }
         }
     }
 
@@ -233,6 +264,10 @@ class WorkspaceTerminalSessionManager internal constructor(
 
     /**
      * Interacts with a persistent PTY terminal session in [workspace] by unique [tabId].
+     *
+     * 等待阶段可以被取消：外部取消（用户停止 / 上级代理 stop）会让等待立刻收手并返回一份
+     * 「已取消 + 当前屏幕 + 终端仍在」的结果；协程被取消时同样返回这份结果，而不是把这次调用
+     * 丢成「没有结果」等后台收尾去补。
      */
     suspend fun interact(
         workspace: WorkspaceEntity,
@@ -240,12 +275,129 @@ class WorkspaceTerminalSessionManager internal constructor(
         title: String? = null,
         input: String? = null,
         sendEnter: Boolean = true,
-        waitMs: Long = 5_000L,
+        waitMs: Long = DEFAULT_WAIT_MS,
         createNew: Boolean = false,
         kill: Boolean = false,
         killAll: Boolean = false,
     ): WorkspaceTerminalInteractResult {
+        val startedAtMs = System.currentTimeMillis()
+        return try {
+            interactInternal(
+                workspace = workspace,
+                tabId = tabId,
+                title = title,
+                input = input,
+                sendEnter = sendEnter,
+                waitMs = waitMs,
+                createNew = createNew,
+                kill = kill,
+                killAll = killAll,
+                startedAtMs = startedAtMs,
+            )
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            throw e
+        } catch (e: CancellationException) {
+            cancelledResult(workspace.root, tabId, startedAtMs, e.message)
+        }
+    }
+
+    /**
+     * 取消正在进行中的终端等待（不杀终端，只是不等了）。
+     * [root] / [workspaceId] 都为空表示取消全部。返回被取消的等待数量。
+     *
+     * 置位后会等这些等待真正收手（最多 [CANCEL_SETTLE_MS]）再返回：这样它们能赶在生成任务被取消之前，
+     * 把「已取消 + 屏幕快照」的结果正常写回并落库，而不是被取消打断成「没有结果」。
+     */
+    fun cancelWaits(root: String? = null, workspaceId: String? = null): Int {
+        val targets = activeWaits.values.filter { wait ->
+            when {
+                root != null -> wait.root == root
+                workspaceId != null -> wait.workspaceId == workspaceId
+                else -> true
+            }
+        }
+        var count = 0
+        targets.forEach { wait ->
+            if (wait.cancelled.compareAndSet(false, true)) {
+                wait.wake.complete(Unit)
+                count++
+            }
+        }
+        if (targets.isNotEmpty()) {
+            val deadline = System.currentTimeMillis() + CANCEL_SETTLE_MS
+            while (System.currentTimeMillis() < deadline && targets.any { activeWaits.containsKey(it.token) }) {
+                Thread.sleep(5)
+            }
+        }
+        if (count > 0) {
+            Log.i(
+                TAG,
+                "cancelWaits: cancelled $count in-flight terminal wait(s) " +
+                    "(root=${root ?: "*"}, workspaceId=${workspaceId ?: "*"})"
+            )
+        }
+        return count
+    }
+
+    private fun cancelledResult(
+        root: String,
+        tabId: Long?,
+        startedAtMs: Long,
+        reason: String?,
+    ): WorkspaceTerminalInteractResult {
+        val state = currentState(root)
+        val tab = state.tabs.firstOrNull { it.id == tabId }
+            ?: state.tabs.firstOrNull { it.id == state.selectedTabId }
+            ?: state.tabs.lastOrNull()
+        val tree = tab?.let { inspectTabState(it) }
+        val snapshot = tab?.let { readTranscript(it.session) }
+            ?.lineSequence()
+            ?.toList()
+            ?.takeLast(DEFAULT_TERMINAL_ROWS)
+            ?.joinToString("\n")
+            ?.trimEnd()
+            .orEmpty()
+        val now = System.currentTimeMillis()
+        return WorkspaceTerminalInteractResult(
+            id = tab?.id ?: tabId ?: 0L,
+            number = tab?.number ?: 0,
+            title = tab?.customTitle ?: tab?.title,
+            status = "wait_cancelled",
+            isAtPrompt = tree?.isAtPrompt == true,
+            shellPid = tree?.shellPid ?: 0,
+            foregroundPgid = tree?.foregroundPgid,
+            foregroundCommand = tree?.foregroundCommand,
+            incrementalOutput = "本次等待已被取消（${reason ?: "调用被取消"}）。终端本身仍在运行，" +
+                "可用不带 input 的调用或 list_only=true 查看当前屏幕，或继续等待。",
+            screenSnapshot = snapshot,
+            timedOut = false,
+            activeSessionsCount = state.tabs.count { !it.finished },
+            cancelled = true,
+            waitedMs = now - startedAtMs,
+            idleMs = tab?.let { now - it.client.lastOutputAtMs.get() } ?: 0L,
+            stillRunning = tab != null && !tab.finished && tree?.processExited != true && tree?.isAtPrompt != true,
+        )
+    }
+
+    private suspend fun interactInternal(
+        workspace: WorkspaceEntity,
+        tabId: Long?,
+        title: String?,
+        input: String?,
+        sendEnter: Boolean,
+        waitMs: Long,
+        createNew: Boolean,
+        kill: Boolean,
+        killAll: Boolean,
+        startedAtMs: Long,
+    ): WorkspaceTerminalInteractResult {
         val root = workspace.root
+        if (tabId != null && createNew) {
+            error(
+                "`id` 与 `new_session=true` 不能同时给：new_session 会新建一个终端并忽略 id。" +
+                    "要操作已有终端请去掉 new_session；要新建终端请去掉 id。"
+            )
+        }
         if (killAll) {
             val existingTabs = currentState(root).tabs
             // 先在 IO 线程把进程全杀掉，再带超时跳主线程移除标签：主线程卡死时 kill 依然生效
@@ -298,6 +450,49 @@ class WorkspaceTerminalSessionManager internal constructor(
             initialTitle = title,
         )
 
+        // 同一个终端同一时刻只允许一次调用：并发调用会把增量游标 / 尾部锚点互相写坏
+        val callLock = tabCallLocks.computeIfAbsent(targetTab.id) { Mutex() }
+        if (!callLock.tryLock()) {
+            error(
+                "终端 #${targetTab.id} 正在被另一个 workspace_terminal 调用使用。" +
+                    "请等它结束后再操作这个终端；要查看状态可用 list_only=true，要强制结束可用 kill=true。"
+            )
+        }
+        val waitToken = nextWaitToken.getAndIncrement()
+        val waitHandle = ActiveWait(
+            token = waitToken,
+            root = root,
+            workspaceId = workspace.id,
+            tabId = targetTab.id,
+        )
+        activeWaits[waitToken] = waitHandle
+        return try {
+            interactWithTab(
+                root = root,
+                targetTab = targetTab,
+                title = title,
+                input = input,
+                sendEnter = sendEnter,
+                waitMs = waitMs,
+                startedAtMs = startedAtMs,
+                waitHandle = waitHandle,
+            )
+        } finally {
+            activeWaits.remove(waitToken)
+            callLock.unlock()
+        }
+    }
+
+    private suspend fun interactWithTab(
+        root: String,
+        targetTab: WorkspaceTerminalTab,
+        title: String?,
+        input: String?,
+        sendEnter: Boolean,
+        waitMs: Long,
+        startedAtMs: Long,
+        waitHandle: ActiveWait,
+    ): WorkspaceTerminalInteractResult {
         if (!title.isNullOrBlank()) {
             updateCustomTitle(root, targetTab.id, title)
         }
@@ -341,14 +536,27 @@ class WorkspaceTerminalSessionManager internal constructor(
             }
         }
 
-        val boundedWaitMs = waitMs.coerceIn(100L, 120_000L)
+        // wait_ms=0 表示「发完 / 读完立刻返回」，由模型自己决定什么时候再读一次。
+        // 不设上限：模型愿意等多久就等多久，取消是唯一的出口（外部取消或调用被取消）。
+        val boundedWaitMs = waitMs.coerceAtLeast(0L)
         val deadline = System.currentTimeMillis() + boundedWaitMs
         var timedOut = false
         var detectedExit = false
+        var waitCancelled = false
 
         // Wait for output to settle, command to return to top-level prompt, or shell to exit
-        while (System.currentTimeMillis() < deadline) {
-            delay(50)
+        while (boundedWaitMs > 0L && System.currentTimeMillis() < deadline) {
+            if (waitHandle.wake.isCompleted) {
+                waitCancelled = true
+                break
+            }
+            // 外部取消时立刻醒来，不必等满一个轮询周期
+            withTimeoutOrNull(POLL_INTERVAL_MS) { waitHandle.wake.await() }
+            if (waitHandle.cancelled.get()) {
+                // 外部取消：立刻收手，终端本身继续跑
+                waitCancelled = true
+                break
+            }
             val latestTab = currentState(root).tabs.firstOrNull { it.id == targetTab.id }
             if (latestTab == null || latestTab.finished) {
                 detectedExit = true
@@ -403,10 +611,12 @@ class WorkspaceTerminalSessionManager internal constructor(
         val isAtPrompt = !hasExited && finalTree.isAtPrompt
         val status = when {
             hasExited -> "exited_and_closed"
+            waitCancelled -> "wait_cancelled"
             isAtPrompt -> "prompt_ready"
             else -> "running_or_waiting_input"
         }
         val activeCount = currentState(root).tabs.count { !it.finished }
+        val nowMs = System.currentTimeMillis()
 
         return WorkspaceTerminalInteractResult(
             id = finalTab.id,
@@ -421,6 +631,10 @@ class WorkspaceTerminalSessionManager internal constructor(
             screenSnapshot = snapshot,
             timedOut = timedOut,
             activeSessionsCount = activeCount,
+            cancelled = waitCancelled,
+            waitedMs = nowMs - startedAtMs,
+            idleMs = nowMs - finalTab.client.lastOutputAtMs.get(),
+            stillRunning = !hasExited && !isAtPrompt,
         )
     }
 
@@ -578,7 +792,9 @@ class WorkspaceTerminalSessionManager internal constructor(
         if (tab.session.emulator == null) {
             tab.session.updateSize(DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
         }
-        tab.session.write(bytes, 0, bytes.size)
+        appScope.launch(Dispatchers.IO) {
+            tab.session.writeNonBlocking(bytes, 0, bytes.size)
+        }
     }
 
     /**
@@ -604,8 +820,15 @@ class WorkspaceTerminalSessionManager internal constructor(
         lateinit var job: Job
         job = appScope.launch(start = CoroutineStart.LAZY) {
             try {
-                creationMutex.withLock {
-                    createTabNow(workspace = workspace, onlyIfEmpty = onlyIfEmpty)
+                // 界面侧创建同样带超时：一次创建卡住（如 prepareTerminal 阻塞）不再长期占着创建锁，
+                // 否则之后所有 workspace_terminal 调用都会一直报「终端忙」
+                val created = withTimeoutOrNull(CREATION_LOCK_TIMEOUT_MS) {
+                    creationMutex.withLock {
+                        createTabNow(workspace = workspace, onlyIfEmpty = onlyIfEmpty)
+                    }
+                }
+                if (created == null) {
+                    Log.w(TAG, "launchCreateTab: 等待终端创建锁超过 ${CREATION_LOCK_TIMEOUT_MS}ms，放弃本次创建")
                 }
             } finally {
                 creationJobs.remove(root, job)
@@ -793,6 +1016,15 @@ class WorkspaceTerminalSessionManager internal constructor(
 
         /** 往 PTY 写输入的最长等待（正常是非阻塞的，这里只是兜底）。 */
         const val WRITE_INPUT_TIMEOUT_MS = 3_000L
+
+        /** 工具未显式给 wait_ms 时的默认等待时长；模型可以自己给任意大的值，没有上限。 */
+        const val DEFAULT_WAIT_MS = 15_000L
+
+        /** 等待循环的轮询间隔；外部取消会通过 wake 让它立刻醒来。 */
+        const val POLL_INTERVAL_MS = 50L
+
+        /** 取消等待后，最多等这么久让它们把「已取消 + 快照」写回，再去取消生成任务。 */
+        const val CANCEL_SETTLE_MS = 300L
     }
 
     /**

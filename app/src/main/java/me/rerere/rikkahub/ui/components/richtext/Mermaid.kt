@@ -39,6 +39,9 @@ import me.rerere.ui.webview.WEB_VIEW_BASE_URL
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.ui.webview.rememberWebViewState
+import android.util.Log
+
+private const val TAG = "Mermaid"
 
 @Composable
 fun Mermaid(
@@ -67,7 +70,7 @@ fun Mermaid(
                                 "mermaid_${System.currentTimeMillis()}.png"
                             )
                         } catch (e: Exception) {
-                            e.printStackTrace()
+                            Log.w(TAG, "Mermaid failed", e)
                         }
                     }
                     toaster.show(
@@ -75,7 +78,7 @@ fun Mermaid(
                         type = ToastType.Success
                     )
                 }.onFailure {
-                    it.printStackTrace()
+                    Log.w(TAG, "Mermaid failed", it)
                     toaster.show(
                         context.getString(R.string.mermaid_export_failed),
                         type = ToastType.Error

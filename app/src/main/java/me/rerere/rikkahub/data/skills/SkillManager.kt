@@ -25,6 +25,13 @@ class SkillManager(
 
     private val builtinLock = Any()
     private val syncedPluginSkills = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val parsedSkillCache = java.util.concurrent.ConcurrentHashMap<String, CachedSkillParse>()
+
+    private data class CachedSkillParse(
+        val lastModified: Long,
+        val length: Long,
+        val result: Result<SkillMetadata>,
+    )
 
     @Volatile
     private var builtinExtracted = false
@@ -302,21 +309,40 @@ class SkillManager(
     }
 
     /** 解析技能目录；无法识别时为 [InvalidSkillException]，读文件失败时为 IO 异常 */
-    private fun parseSkillDir(skillDir: File, builtin: Boolean): Result<SkillMetadata> = runCatching {
+    private fun parseSkillDir(skillDir: File, builtin: Boolean): Result<SkillMetadata> {
         val skillFile = skillDir.resolve("SKILL.md")
-        if (!skillFile.isFile) throw InvalidSkillException(InvalidSkillReason.MissingSkillMd)
-        val frontmatter = SkillFrontmatterParser.parse(skillFile.readText())
-        val name = frontmatter["name"]?.takeIf { it.isNotBlank() }
-            ?: throw InvalidSkillException(InvalidSkillReason.MissingName)
-        val description = frontmatter["description"]?.takeIf { it.isNotBlank() }
-            ?: throw InvalidSkillException(InvalidSkillReason.MissingDescription)
-        SkillMetadata(
-            name = name,
-            description = description,
-            compatibility = frontmatter["compatibility"],
-            skillDir = skillDir,
-            builtin = builtin,
+        val cacheKey = "${skillDir.absolutePath}|$builtin"
+        if (!skillFile.isFile) {
+            parsedSkillCache.remove(cacheKey)
+            return Result.failure(InvalidSkillException(InvalidSkillReason.MissingSkillMd))
+        }
+        val mtime = skillFile.lastModified()
+        val len = skillFile.length()
+        parsedSkillCache[cacheKey]?.let { cached ->
+            if (cached.lastModified == mtime && cached.length == len) {
+                return cached.result
+            }
+        }
+        val computed = runCatching {
+            val frontmatter = SkillFrontmatterParser.parse(skillFile.readText())
+            val name = frontmatter["name"]?.takeIf { it.isNotBlank() }
+                ?: throw InvalidSkillException(InvalidSkillReason.MissingName)
+            val description = frontmatter["description"]?.takeIf { it.isNotBlank() }
+                ?: throw InvalidSkillException(InvalidSkillReason.MissingDescription)
+            SkillMetadata(
+                name = name,
+                description = description,
+                compatibility = frontmatter["compatibility"],
+                skillDir = skillDir,
+                builtin = builtin,
+            )
+        }
+        parsedSkillCache[cacheKey] = CachedSkillParse(
+            lastModified = mtime,
+            length = len,
+            result = computed,
         )
+        return computed
     }
 }
 

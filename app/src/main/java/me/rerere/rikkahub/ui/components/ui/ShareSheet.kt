@@ -29,6 +29,9 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.io.encoding.Base64
+import android.util.Log
+
+private const val TAG = "ShareSheet"
 
 @Composable
 fun ShareSheet(
@@ -66,7 +69,7 @@ fun ShareSheet(
                             try {
                                 context.startActivity(Intent.createChooser(intent, null))
                             } catch (e: Exception) {
-                                e.printStackTrace()
+                                Log.w(TAG, "ShareSheet failed", e)
                             }
                         }
                     ) {

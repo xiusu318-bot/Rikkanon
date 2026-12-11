@@ -122,44 +122,61 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val settingsStore = get<SettingsStore>()
-        return messages.map { message ->
-            message.copy(
-                parts = message.parts.map { part ->
-                    if (part is UIMessagePart.Text && part.text.isNotEmpty()) {
-                        part.copy(
-                            text = replacePlaceholders(text = part.text, ctx = ctx, settingsStore = settingsStore)
-                        )
-                    } else {
-                        part
-                    }
-                }
-            ).mapRawJsonStrings { str ->
-                if (str.contains('{')) replacePlaceholders(text = str, ctx = ctx, settingsStore = settingsStore) else str
-            }
+        var settingsStore: SettingsStore? = null
+        var placeholderCtx: PlaceholderCtx? = null
+        fun ensurePlaceholderCtx(): PlaceholderCtx {
+            placeholderCtx?.let { return it }
+            val store = settingsStore ?: get<SettingsStore>().also { settingsStore = it }
+            return PlaceholderCtx(
+                context = ctx.context,
+                settingsStore = store,
+                model = ctx.model,
+                assistant = ctx.assistant,
+            ).also { placeholderCtx = it }
         }
+
+        var anyMessageChanged = false
+        val result = ArrayList<UIMessage>(messages.size)
+        for (message in messages) {
+            var partsChanged = false
+            val newParts = ArrayList<UIMessagePart>(message.parts.size)
+            for (part in message.parts) {
+                if (part is UIMessagePart.Text && part.text.indexOf('{') >= 0) {
+                    val replaced = replacePlaceholders(part.text, ensurePlaceholderCtx())
+                    if (replaced != part.text) {
+                        partsChanged = true
+                        newParts.add(part.copy(text = replaced))
+                    } else {
+                        newParts.add(part)
+                    }
+                } else {
+                    newParts.add(part)
+                }
+            }
+            val baseMsg = if (partsChanged) message.copy(parts = newParts) else message
+            val mappedMsg = baseMsg.mapRawJsonStrings { str ->
+                if (str.indexOf('{') >= 0) replacePlaceholders(str, ensurePlaceholderCtx()) else str
+            }
+            if (mappedMsg !== message) anyMessageChanged = true
+            result.add(mappedMsg)
+        }
+        return if (anyMessageChanged) result else messages
     }
 
     private fun replacePlaceholders(
         text: String,
-        ctx: TransformerContext,
-        settingsStore: SettingsStore
+        pCtx: PlaceholderCtx,
     ): String {
+        if (text.indexOf('{') < 0) return text
         var result = text
-
-        val ctx = PlaceholderCtx(
-            context = ctx.context,
-            settingsStore = settingsStore,
-            model = ctx.model,
-            assistant = ctx.assistant
-        )
-        defaultProvider.placeholders.forEach { (key, placeholderInfo) ->
-            val value = placeholderInfo.resolver(ctx)
+        for ((key, placeholderInfo) in defaultProvider.placeholders) {
+            if (!result.contains(key, ignoreCase = true)) continue
+            val value = placeholderInfo.resolver(pCtx)
             result = result
                 .replace(oldValue = "{{$key}}", newValue = value, ignoreCase = true)
                 .replace(oldValue = "{$key}", newValue = value, ignoreCase = true)
+            if (result.indexOf('{') < 0) break
         }
-
         return result
     }
 }

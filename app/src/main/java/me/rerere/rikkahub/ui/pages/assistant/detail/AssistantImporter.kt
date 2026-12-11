@@ -44,6 +44,9 @@ import me.rerere.rikkahub.utils.ImageUtils
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import me.rerere.rikkahub.R
 import org.koin.compose.koinInject
+import android.util.Log
+
+private const val TAG = "AssistantImporter"
 
 @Composable
 fun AssistantImporter(
@@ -85,7 +88,7 @@ private fun SillyTavernImporter(
                             filesManager = filesManager,
                         )
                     }.onFailure { exception ->
-                        exception.printStackTrace()
+                        Log.w(TAG, "SillyTavernImporter failed", exception)
                         toaster.show(exception.message ?: context.getString(R.string.assistant_importer_import_failed))
                     }
                 } finally {
@@ -111,7 +114,7 @@ private fun SillyTavernImporter(
                             filesManager = filesManager,
                         )
                     }.onFailure { exception ->
-                        exception.printStackTrace()
+                        Log.w(TAG, "SillyTavernImporter failed", exception)
                         toaster.show(exception.message ?: context.getString(R.string.assistant_importer_import_failed))
                     }
                 } finally {
@@ -282,7 +285,7 @@ private suspend fun importAssistantFromUri(
         val assistant = parseAssistantFromJson(context = context, json = json, background = backgroundStr)
         onImport(assistant)
     } catch (exception: Exception) {
-        exception.printStackTrace()
+        Log.w(TAG, "importAssistantFromUri failed", exception)
         toaster.show(
             message = exception.message ?: context.getString(R.string.assistant_importer_import_failed),
             type = ToastType.Error

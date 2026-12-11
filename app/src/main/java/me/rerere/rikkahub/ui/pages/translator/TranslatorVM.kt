@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.TranslationHistoryEntity
 import me.rerere.rikkahub.data.repository.TranslationHistoryRepository
 import java.util.Locale
+import android.util.Log
 
 private const val TAG = "TranslatorVM"
 
@@ -132,7 +133,7 @@ class TranslatorVM(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.w(TAG, "translate failed", e)
                 errorFlow.emit(e)
             } finally {
                 // 被新任务替换掉时不能把新任务的状态改掉

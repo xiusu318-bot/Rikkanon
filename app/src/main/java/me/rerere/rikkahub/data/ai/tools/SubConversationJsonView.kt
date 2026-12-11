@@ -26,6 +26,22 @@ internal const val JSON_VIEW_MAX_CONTEXT_LINES = 10
 internal const val JSON_VIEW_DEFAULT_MAX_MATCHES = 20
 internal const val JSON_VIEW_MAX_MATCHES = 50
 private const val BASE64_FOLD_THRESHOLD = 256
+private const val JSON_VIEW_CACHE_SLOTS = 4
+
+private class CachedStorageJsonEntry(
+    val logicalId: String,
+    val messageNodesRef: List<*>,
+    val title: String,
+    val workspaceCwd: String?,
+    val status: String,
+    val processingStatus: String?,
+    val assistantName: String?,
+    val modelName: String?,
+    val pendingApprovalTools: List<SubConversationPendingToolInfo>,
+    val json: JsonObject,
+)
+
+private val storageJsonCache = ArrayDeque<CachedStorageJsonEntry>(JSON_VIEW_CACHE_SLOTS)
 
 /**
  * 将子代理对话区的底层存储构建为干净的虚拟 JSON 对象：
@@ -42,6 +58,21 @@ internal fun buildSubConversationStorageJson(
     modelName: String? = null,
     pendingApprovalTools: List<SubConversationPendingToolInfo> = emptyList(),
 ): JsonObject {
+    synchronized(storageJsonCache) {
+        val hit = storageJsonCache.firstOrNull { entry ->
+            entry.messageNodesRef === conversation.messageNodes &&
+                entry.logicalId == logicalId &&
+                entry.title == conversation.title &&
+                entry.workspaceCwd == conversation.workspaceCwd &&
+                entry.status == status &&
+                entry.processingStatus == processingStatus &&
+                entry.assistantName == assistantName &&
+                entry.modelName == modelName &&
+                entry.pendingApprovalTools == pendingApprovalTools
+        }
+        if (hit != null) return hit.json
+    }
+
     val activeDialogueNodes = conversation.messageNodes.mapNotNull { node ->
         val msg = node.messages.getOrNull(node.selectIndex) ?: return@mapNotNull null
         if (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) {
@@ -51,7 +82,7 @@ internal fun buildSubConversationStorageJson(
         }
     }
 
-    return buildJsonObject {
+    val built = buildJsonObject {
         put("conversation_id", logicalId)
         put("title", conversation.title.ifBlank { "Untitled" })
         put("status", status)
@@ -87,6 +118,27 @@ internal fun buildSubConversationStorageJson(
             }
         })
     }
+
+    synchronized(storageJsonCache) {
+        if (storageJsonCache.size >= JSON_VIEW_CACHE_SLOTS) {
+            storageJsonCache.removeLast()
+        }
+        storageJsonCache.addFirst(
+            CachedStorageJsonEntry(
+                logicalId = logicalId,
+                messageNodesRef = conversation.messageNodes,
+                title = conversation.title,
+                workspaceCwd = conversation.workspaceCwd,
+                status = status,
+                processingStatus = processingStatus,
+                assistantName = assistantName,
+                modelName = modelName,
+                pendingApprovalTools = pendingApprovalTools,
+                json = built,
+            )
+        )
+    }
+    return built
 }
 
 private fun serializeMessageForJsonView(
@@ -353,6 +405,63 @@ internal fun resolveSubConversationJsonPath(root: JsonElement, rawPath: String?)
 /** 虚拟文件的一行。[continuation] 为真表示它是上一行折出来的续行。 */
 private class VirtualLine(val text: String, val continuation: Boolean)
 
+private class PreparedVirtualLines(
+    val rootRef: JsonElement,
+    val normalizedPath: String,
+    val valueType: String,
+    val physicalLines: List<String>,
+    val physicalFirstLineNo: IntArray,
+    val lines: List<VirtualLine>,
+)
+
+private val virtualLinesCache = ArrayDeque<PreparedVirtualLines>(JSON_VIEW_CACHE_SLOTS)
+
+private fun prepareVirtualLines(root: JsonElement, jsonPath: String?): PreparedVirtualLines {
+    val normalizedPath = jsonPath?.trim()?.takeIf { it.isNotEmpty() && it != "$" && it != "." } ?: "$"
+    synchronized(virtualLinesCache) {
+        val hit = virtualLinesCache.firstOrNull { it.rootRef === root && it.normalizedPath == normalizedPath }
+        if (hit != null) return hit
+    }
+
+    val target = resolveSubConversationJsonPath(root, jsonPath)
+    val isStringTarget = target is JsonPrimitive && target.isString
+    val physicalLines = if (isStringTarget) {
+        target.content.split('\n')
+    } else {
+        JsonInstantPretty.encodeToString(JsonElement.serializer(), target).split('\n')
+    }
+    val physicalFirstLineNo = IntArray(physicalLines.size)
+    val lines = ArrayList<VirtualLine>(physicalLines.size)
+    physicalLines.forEachIndexed { idx, raw ->
+        physicalFirstLineNo[idx] = lines.size + 1
+        if (raw.length <= JSON_VIEW_WRAP_CHARS) {
+            lines.add(VirtualLine(raw, continuation = false))
+        } else {
+            var offset = 0
+            while (offset < raw.length) {
+                val end = minOf(offset + JSON_VIEW_WRAP_CHARS, raw.length)
+                lines.add(VirtualLine(raw.substring(offset, end), continuation = offset > 0))
+                offset = end
+            }
+        }
+    }
+    val prepared = PreparedVirtualLines(
+        rootRef = root,
+        normalizedPath = normalizedPath,
+        valueType = if (isStringTarget) "text" else "json",
+        physicalLines = physicalLines,
+        physicalFirstLineNo = physicalFirstLineNo,
+        lines = lines,
+    )
+    synchronized(virtualLinesCache) {
+        if (virtualLinesCache.size >= JSON_VIEW_CACHE_SLOTS) {
+            virtualLinesCache.removeLast()
+        }
+        virtualLinesCache.addFirst(prepared)
+    }
+    return prepared
+}
+
 private fun formatJsonFileLine(lineNo: Int, line: VirtualLine): String =
     if (line.continuation) "$lineNo+ ${line.text}" else "$lineNo: ${line.text}"
 
@@ -373,32 +482,13 @@ internal fun readVirtualJsonFile(
     contextLines: Int = JSON_VIEW_DEFAULT_CONTEXT_LINES,
     maxMatches: Int = JSON_VIEW_DEFAULT_MAX_MATCHES,
 ): JsonObject {
-    val target = resolveSubConversationJsonPath(root, jsonPath)
-    val isStringTarget = target is JsonPrimitive && target.isString
-    val physicalLines = if (isStringTarget) {
-        (target as JsonPrimitive).content.split('\n')
-    } else {
-        JsonInstantPretty.encodeToString(JsonElement.serializer(), target).split('\n')
-    }
-    // physicalFirstLineNo[i] = 第 i 个原始行折行后的首个行号（1 起）
-    val physicalFirstLineNo = IntArray(physicalLines.size)
-    val lines = ArrayList<VirtualLine>(physicalLines.size)
-    physicalLines.forEachIndexed { idx, raw ->
-        physicalFirstLineNo[idx] = lines.size + 1
-        if (raw.length <= JSON_VIEW_WRAP_CHARS) {
-            lines.add(VirtualLine(raw, continuation = false))
-        } else {
-            var offset = 0
-            while (offset < raw.length) {
-                val end = minOf(offset + JSON_VIEW_WRAP_CHARS, raw.length)
-                lines.add(VirtualLine(raw.substring(offset, end), continuation = offset > 0))
-                offset = end
-            }
-        }
-    }
+    val prepared = prepareVirtualLines(root, jsonPath)
+    val physicalLines = prepared.physicalLines
+    val physicalFirstLineNo = prepared.physicalFirstLineNo
+    val lines = prepared.lines
     val totalLines = lines.size
-    val normalizedPath = jsonPath?.trim()?.takeIf { it.isNotEmpty() && it != "$" && it != "." } ?: "$"
-    val valueType = if (isStringTarget) "text" else "json"
+    val normalizedPath = prepared.normalizedPath
+    val valueType = prepared.valueType
 
     val trimmedQuery = query?.trim().orEmpty()
     if (trimmedQuery.isNotEmpty()) {

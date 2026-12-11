@@ -373,10 +373,13 @@ private fun createTerminalTool(
         Interact with persistent, stateful PTY terminal sessions bound to this workspace (shared across the workspace by unique `id`).
         Unlike `workspace_shell`, each terminal preserves working directory, environment variables, background/foreground jobs, and interactive REPL/CLI state (e.g. python, node, gdb, ssh, confirmation prompts).
         Multiple terminals are supported simultaneously in the same workspace:
-        - Pass `new_session=true` (optionally with `title` and `input`) to open a new terminal tab and get its unique `id`.
+        - Pass `new_session=true` (optionally with `title` and `input`) to open a new terminal tab and get its unique `id`. Do NOT combine `new_session=true` with `id` — that is a parameter conflict and returns an error.
         - Pass `id` to operate on a specific terminal session, or omit `id` to reuse the current active session (creates #1 if none exists).
         - Pass `input` to send a command or interactive keystrokes to the PTY (e.g. `python3 -i`, `y`, `\u0003` for Ctrl+C, `\u0004` for Ctrl+D, or `exit` to close the shell itself).
         - Omit `input` to read the latest output and screen snapshot of the terminal.
+        - `wait_ms` controls how long this call waits for output to settle or return to the prompt. It defaults to 15000 and has NO upper limit: wait as long as you want. Use `wait_ms=0` to return immediately after writing / reading and poll again yourself.
+        - Waiting can be cancelled at any time (by the user or the parent agent); a cancelled call returns `cancelled: true` plus the screen snapshot at that moment, and the terminal keeps running.
+        - Only one call may operate on a given terminal at a time; a second concurrent call on the same terminal returns an error (use `list_only=true` to inspect, or `kill=true` to force it to end).
         - Set `list_only=true` to list all active terminal sessions and their IDs in this workspace.
         - Set `kill=true` (with optional `id`) to terminate and close that terminal session, or `kill_all=true` to close all terminal sessions in this workspace. Running `exit` inside the shell also closes that terminal session automatically.
     """.trimIndent().replace("\n", " "),
@@ -401,7 +404,7 @@ private fun createTerminalTool(
                 })
                 put("wait_ms", buildJsonObject {
                     put("type", "integer")
-                    put("description", "Maximum time in milliseconds to wait for output to settle or return to prompt. Defaults to 5000, max 120000.")
+                    put("description", "How long to wait (in milliseconds) for output to settle or return to the prompt. Defaults to 15000, no upper limit. Use 0 to return immediately after writing / reading and poll again yourself.")
                 })
                 put("new_session", buildJsonObject {
                     put("type", "boolean")
@@ -466,10 +469,18 @@ private fun createTerminalTool(
         val title = params["title"]?.jsonPrimitive?.contentOrNull
         val input = params["input"]?.jsonPrimitive?.contentOrNull
         val sendEnter = params["send_enter"]?.jsonPrimitive?.booleanOrNull ?: true
-        val waitMs = (params["wait_ms"]?.jsonPrimitive?.longOrNull ?: 5_000L).coerceIn(100L, 120_000L)
+        // 有默认值、不设上限：模型愿意等多久就等多久；wait_ms=0 表示发完 / 读完立刻返回，由模型自己决定什么时候再看
+        val waitMs = (params["wait_ms"]?.jsonPrimitive?.longOrNull ?: 15_000L).coerceAtLeast(0L)
         val createNew = params["new_session"]?.jsonPrimitive?.booleanOrNull ?: false
         val kill = params["kill"]?.jsonPrimitive?.booleanOrNull ?: false
         val killAll = params["kill_all"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        if (tabId != null && createNew) {
+            error(
+                "`id` 与 `new_session=true` 不能同时给：new_session 会新建一个终端并忽略 id。" +
+                    "要操作已有终端请去掉 new_session；要新建终端请去掉 id。"
+            )
+        }
 
         val guarded = WorkspaceSecretFileGuard.guardExecution(
             workspaceId = workspace.id,
@@ -517,10 +528,19 @@ private fun createTerminalTool(
                     result.foregroundCommand?.let { put("foregroundCommand", it) }
                     put("activeSessionsCount", result.activeSessionsCount)
                     put("timedOut", result.timedOut)
+                    put("cancelled", result.cancelled)
+                    put("stillRunning", result.stillRunning)
+                    put("waitedMs", result.waitedMs)
+                    put("idleMs", result.idleMs)
                     put("incrementalOutput", incrementalWithNotice)
                     put("screenSnapshot", result.screenSnapshot)
-                    if (result.timedOut || result.status == "input_not_accepted") {
-                        put(
+                    when {
+                        result.cancelled -> put(
+                            "note",
+                            "本次等待已被取消（终端本身仍在运行）。screenSnapshot 是取消那一刻的屏幕；" +
+                                "想接着等就再调一次（不带 input 读屏，或带 wait_ms 继续等），想放弃可 kill=true 关闭终端。"
+                        )
+                        result.timedOut || result.status == "input_not_accepted" -> put(
                             "note",
                             "已放弃本次等待，终端本身仍在运行；可用 list_only=true 或不带 input 的调用查看输出，或 kill=true 关闭。"
                         )

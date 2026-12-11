@@ -1,6 +1,6 @@
 # Rikkanon 功能与架构说明文档（基于 RikkaHub 二开）
 
-> **当前版本**：`v1.3.2`（优化子代理相关逻辑与界面性能、修复工作区终端等工具阻塞点；**暂时未经充分测试，请谨慎更新**）  
+> **当前版本**：`v1.3.3`（子代理嵌套主代理/子代理/嵌套子代理三层架构、LaTeX 渲染防线回退、子代理状态判据统一与面板分区折叠、插件监听可注销；**仍然未经充分测试，请谨慎更新**）  
 > **应用包名**：`me.rerere.rikkahub.rikkanon`（与原版 `me.rerere.rikkahub` 独立共存，互不覆盖）
 
 本文档介绍 **Rikkanon** 相对上游的主要二开模块设计与版本记录，包括 **界面自定义（主题美化）底座**、**高自由度 JS 插件系统**、**高级提示词模式与世界书**、**多代理分模块出站与沙盒透明出网**、**工作区持久化多终端**、**子代理（Sub-Agent）协作与主从跟随 UI**，以及 **生成控制、消息编辑器、密钥代名词脱敏与渠道继承**。
@@ -11,6 +11,7 @@
 | [**`PLUGIN_API_DOC.md`**](PLUGIN_API_DOC.md) | JS 插件开发接口文档（工具、Hook、流处理、服务同步、UI 挂载、`rikka.java`/`host`/`hook`） |
 | [**`PLUGIN_DESIGN.md`**](PLUGIN_DESIGN.md) | 插件系统运行时、权限模型与原生桥架构说明 |
 | [**`ADVANCED_PROMPT_DOCS.md`**](ADVANCED_PROMPT_DOCS.md) | 高级提示词组装、JSON 显式缓存编排、世界书引擎与深度正则说明 |
+| [**`CRASH_GUARD_DOCS.md`**](CRASH_GUARD_DOCS.md) | 防崩溃逃生出口、LaTeX 渲染防线与 adb 诊断模式的完整说明与代码索引 |
 
 > [!WARNING]
 > ### ⚠️ 稳定性与插件安全声明（必读）
@@ -93,6 +94,7 @@
 4. **非阻塞停止、插话、等待与有界删除（`v1.3.2`）**：`conversation_send` / `conversation_approve` 在 `wait=true` 时需显式传入 `timeout_sec`，到点自动转后台通知；向运行中子代理插话立即返回（`delivery: "queued"`），待审批阻塞返回 `delivery: "blocked_by_approval"`；`stopGeneration`、`conversation_stop` 与 `interrupt=true` 发出取消信号后立即返回并移至后台收尾（提供 `stopGenerationAndWait`）；`conversation_delete` 最多等待 5 秒确认停止，超时返回 `status: "not_deleted"` 且不删库；补充工具 `conversation_wait` 支持按时长、步数或 `return_on_first` 等待子代理。
 5. **后台完成通知精简与重点标记（`conversation_report`）**：后台完成通知与同步返回统一汇总状态、本轮工具调用总数、本轮最后 3 段正文、重点标记（`conversation_report`）及经 `workspace_write_file` / `workspace_edit_file` 修改的文件清单（最多列 30 个），待主代理审批工具完整列出。
 6. **复制自己为子代理（`fork_context`，`v1.3.2`）**：助手「子代理管理 → 操作权限」提供 **「允许把自己作为子代理派发」** 开关（`subAgentAllowSelfFork`，默认关）；支持在 `conversation_send` 中传 `fork_context: "task" | "full"` 克隆当前会话上下文为 `[Fork]` 分身（深拷贝当前分支与附件，跳过重复记忆整理，且不向子代理会话注入子代理控制工具提示）。
+7. **统一状态判据与面板分区折叠（`v1.3.3`）**：顶栏面板、抽屉与主代理总览共用 `ChatService.subAgentState()` / `subAgentTreeState()` 的三值判据（`Active` / `Failed` / `Done`，含一层后代 rollup），并补齐 `interrupted_by_agent`（主代理主动停止）与 `incomplete`（步数用尽）两个此前没有的状态。面板默认只列 Active + Failed，已正常结束的折进 `空闲 / 已结束 (N)`；嵌套子代理按父分组、默认折叠（`▸ N`），展开后紧跟父卡片；折叠状态持久化在 `Settings` 中。详细改动见第三章 `v1.3.3` 第 4 条。
 
 ---
 
@@ -121,6 +123,104 @@
 
 ## 三、 版本更新记录 (Changelog)
 
+### 未发布（终端工具可被打断、工具结果逐个落库、子代理「跳板」统一、压缩系统重构与任务提示词预设；基于 `v1.3.3`）
+> **提示**：本节记录尚未发布的改动。**不改动对话数据结构、不改动 Room schema**；新增的设置字段均带默认值，无需迁移。
+
+1. **工作区终端工具可以被打断**（`WorkspaceTerminalSessionManager` / `WorkspaceTools` / `ChatService`）
+   - **等待循环响应取消**：终端等待不再只能等它自己结束。取消信号一到立刻收手，返回 `status: "wait_cancelled"` + `cancelled: true` + 取消那一刻的 `screenSnapshot` + `stillRunning / waitedMs / idleMs`（终端本身继续跑）。
+   - **停止时先让等待收手**：`cancelGenerationJobs` 先置位该工作区正在进行的终端等待（`cancelWaits`），最多等 300ms 让它把「已取消 + 快照」正常写回，再取消生成任务——否则取消会把结果打成「没有结果」丢给后台收尾去补。
+   - **`id` 与 `new_session=true` 同时给 → 显式报错**：此前是静默忽略 `id`、偷偷新建一个终端。
+   - **同一终端同一时刻只允许一次调用**：并发调用会把增量游标 / 尾部锚点互相写坏。`list_only` 与 `kill` 不受限制，`kill` 仍是强制出口。
+   - **界面侧创建锁加 5 秒超时**：一次创建卡住（如 `prepareTerminal` 阻塞）不再长期占着创建锁、让之后所有终端调用一直报「终端忙」。
+   - **`wait_ms` 默认 15000、无上限**；`wait_ms=0` 表示发完 / 读完立刻返回，由模型自己决定什么时候再看。
+   - **相关代码**：`ui/pages/extensions/workspace/WorkspaceTerminalSessionManager.kt`（`interact()` 取消包装与 `cancelledResult()`、`cancelWaits()`、`interactInternal()` 的参数冲突与同终端围栏、`interactWithTab()` 的等待循环、`launchCreateTab()` 的创建锁超时）；`data/ai/tools/WorkspaceTools.kt` 的 `createTerminalTool`（`wait_ms` 默认 / 无上限、返回新增字段、参数冲突）；`service/ChatService.kt` 的 `cancelTerminalWaits()` 与 `cancelGenerationJobs()`。
+
+2. **工具结果逐个落库 + 被取消的调用也有明确结果**（`GenerationLoop` / `WorkspaceSecretFileGuard`）
+   - `GenerationLoop.generateText` 新增 `onToolCheckpoint`：**单个工具调用一完成就写回并落库**，不再等整批——一个卡住不再拖死同批其它已经跑完的调用（纯应用内部，模型无感）。
+   - 被取消的工具调用不再「没有结果」等后台收尾补：工具自己给的结果（如终端的「已取消 + 快照」）或通用的 `{"status":"cancelled"}` 会立刻写入并落库；工具返回后的后处理放进 `NonCancellable`，避免取消正好落在那一步把结果丢掉。
+   - 密钥守卫「把变动文件洗回代名词」的收尾在调用被取消时改到后台继续完成，不再挡住取消返回。
+   - **相关代码**：`data/ai/GenerationLoop.kt`（`generateText` 新增 `onToolCheckpoint` 参数、`publishToolResult()`、取消时写入 `{"status":"cancelled"}`、工具返回后的后处理包在 `withContext(NonCancellable)`）；`service/ChatService.kt` 里 `onToolCheckpoint` 的回调（`updateConversationState` + `checkpointConversationStep`）；`data/secret/WorkspaceSecretFileGuard.kt` 的 `guardExecution()`（取消时收尾改到 `scrubScope` 后台）。
+
+3. **子代理「跳板」统一到所有控制工具**（`ConversationTools`）
+   - `conversation_read` / `read_json` / `send` / `wait` / `approve` / `stop` / `delete` 统一支持 `include_nested_sub_agents`（仅在本会话授权过再派发时暴露）：把 `conversation_id` 当**跳板**，目标变成它的全部嵌套子代理；不跳层时支持显式 `sub_1.1` 精确指定。多目标统一返回 `{"conversations": [...]}`，单目标保持原返回形状。
+   - `conversation_read` 读某个子代理时附带 `nested_sub_agents` 清单（编号 + 标题 + 状态，不含步骤），不用再开开关把整棵树倒出来；每一步新增 `started_at` / `finished_at`，可区分「没启动 / 启动了但结果没落地 / 被取消收尾过」。
+   - 修掉 `conversation_read_json` 工具描述里混进一段 Kotlin 代码的 bug（`if (nestingGranted) { append(...) }` 被写进了字符串字面量）。
+   - **相关代码**：`data/ai/tools/ConversationTools.kt`（`resolveToolTargets()` / `resolveNestedChildRealIds()` / `buildNestedSubAgentsJson()`、七个工具各自的 `include_nested_sub_agents` 参数、`subConversationStepJson()` 的 `started_at` / `finished_at`）；`service/ChatService.kt` 的 `SubConversationStep`（新增 `startedAt` / `finishedAt`）。
+
+4. **压缩系统重构：三种方式 + 自动压缩 + 任务提示词预设**
+   - **压缩方式**（模型设置 → 压缩设置）：**老压缩**（默认，行为不变）/ **文档式** / **段落式**。压缩模型可选「使用对话模型」（不转换、直接顺承对话），否则把历史转成任何模型都能读的 **XML**（正文、思考、工具调用的入参与结果全部转化，**不做任何截断**——压缩输入的体积只由「每段多少条消息」控制，段太大时压缩请求会显式失败，而不是悄悄把工具调用的入参 / 结果砍掉一截）。
+   - **文档式**：在要压的那段历史末尾追加一条「压缩声明」，让模型用 `write_compression_document` 工具自己写若干份文档作为压缩结果。文档数量是强建议（超了也保存，并提示模型「你只能再写一次」；没写够会催它继续写）；单份文档的 token 上下限是硬约束（超出直接报错、不写入、让它重写这一份）；工具调用次数有上限，超过就用已保存的文档并报错告知用户。数量与字数都可留空（模型自己决定）。
+   - **段落式**：按「每段多少条消息」切开，每段转 XML 各自摘要一次再拼接。
+   - **自动压缩**：助手基础设定、每个子代理的「子代理工具管理」面板、嵌套子代理设置页各有一张卡片（开关 + 上下文消息条数上限 + token 上限 + 保留最近条数）；两个上限都可留空，任一达到即压；每轮开始前检查，正在生成就等这一轮结束；token 优先用最近一轮的实际用量，拿不到再按字符估算。
+   - **任务提示词预设**：标题 / 建议词 / 翻译 / OCR / 老压缩 / 段落式 / 文档式七种任务各有一套预设（块 + 📌「任务内容」固定块，位置即内容插入位置；支持角色、空白角色、JSON 直通）。数据复用 `PromptBlock`，**未改动高级提示词预设的任何代码**；高级提示词没打开时照常可用。现有 5 个单字符串提示词自动迁移为默认预设的一条块，行为不变。
+   - **`conversation_compress` 工具**：主代理（或被授权再派发的子代理）可以像人类点「压缩历史」一样让某个子代理压缩对话。**独立权限** `subAgentAllowCompress` / `subAgentApproveCompress`，默认关闭，不与「中途打断与停止」共用。
+   - **相关代码**：`data/datastore/CompressMode.kt`、`Settings.kt`（`compressMode` / `compressUseChatModel` / `compressDoc*` / `compressMaxToolCalls` / `compressSegmentMessages` / `taskPromptSets`）、`SettingsNormalization.kt`（任务预设迁移）、`data/model/Assistant.kt`（`autoCompress*`、`subAgentAllowCompress` / `subAgentApproveCompress`）；`data/ai/ConversationXml.kt`（`toCompressionXml()`）、`data/ai/TokenEstimate.kt`（`estimateTokens()`）；`service/ChatService.kt`（`compressConversation()` 分派、`compressLegacy` / `compressSegment` / `compressDocument`、`CompressionDocCollector`、`documentDeclarationPlaceholders()`、`maybeAutoCompress()`、`resolveContextTokens()`）；`data/model/TaskPrompt.kt`（`TaskPromptPreset` / `TaskPromptSet` / `TaskPromptKind` / `assemble()`）；`data/ai/tools/ConversationTools.kt` 的 `conversation_compress`；界面在 `ui/pages/setting/`（`TaskPromptEditor.kt`、`SettingModelPromptPage.kt`、`CompressSettingsCard.kt`）、`ui/components/ai/AutoCompressSettingsCard.kt`、`ui/pages/assistant/detail/AssistantSubAgentPage.kt`（权限开关与「子代理工具管理」里的自动压缩卡片）。
+
+### v1.3.3（子代理嵌套协作、状态判据统一与交互优化）
+
+> **说明**：本版本主要支持了子代理嵌套派发能力（支持主代理、子代理与嵌套子代理（三层级）），重构了子代理状态机模型，统一了前后端状态判据，优化了顶栏面板与抽屉列表的分区折叠，并规范了公式渲染策略。
+
+#### 1. 子代理嵌套派发（支持主代理、子代理与嵌套子代理（三层级））
+- **按需授权机制**：
+  - 主代理助手新增 `subAgentNestingIds` 权限字段。主代理可在助手设置中显式授权特定子代理拥有再派发子代理的权限；未授权子代理及第三层子代理不挂载控制工具，保证层级上限控制在主代理、子代理与嵌套子代理（三层级）。
+  - 嵌套子代理权限隔离：嵌套子代理仅保留工作区及执行工具，`fork_context` 能力仅在顶层主对话中生效。
+- **寻址与上下文隔离**：
+  - 采用多级编号方案（如 `sub_1`、`sub_1.1`），避免跨分支会话命名冲突。
+  - `conversation_read` 与 `conversation_read_json` 新增 `include_nested_sub_agents` 参数（默认为 `false`，仅读取直接子代理），避免递归读取导致上下文窗口暴涨。
+- **完成判定与同步**：
+  - 调整子代理结束判定条件：子代理回合结束时，需等待其派发的嵌套子代任务均处于非活跃状态，并预留缓冲窗口检测后续唤醒，避免过早推送完成报告。
+- **涉及代码**：
+  - `app/src/main/java/me/rerere/rikkahub/data/model/Assistant.kt`
+  - `app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`
+  - `app/src/main/java/me/rerere/rikkahub/data/ai/tools/ChatToolFactory.kt`
+  - `app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`
+  - `app/src/main/java/me/rerere/rikkahub/ui/pages/assistant/detail/AssistantSubAgentPage.kt`
+
+#### 2. 子代理状态判据统一与新增状态模型
+- **统一三值状态机**：
+  - 新增 `ChatService.subAgentState()` 与 `subAgentTreeState()` 方法，将子代理状态归一为 `Active`、`Failed`、`Done` 三态，并提供包含后代状态汇总（Rollup）的模型。
+  - 顶栏任务胶囊、抽屉会话列表与 `conversation_read` 总览统一使用该判据，消除了界面状态与后台调度状态不一致的问题。
+- **状态枚举补齐**：
+  - 补充 `interrupted_by_agent`（由主代理主动调用 stop 终止）与 `incomplete`（单轮工具执行步数达到上限但任务未完成）两种显式状态，避免此前异常或超限任务被误归为正常空闲状态。
+  - 后台完成通知、`conversation_send` 同步响应及 `conversation_wait` 状态分类器同步支持上述新状态。
+- **涉及代码**：
+  - `app/src/main/java/me/rerere/rikkahub/service/ChatService.kt`
+  - `app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt`
+  - `app/src/main/java/me/rerere/rikkahub/data/ai/tools/ConversationTools.kt`
+
+#### 3. 顶栏面板与抽屉分区折叠优化
+- **状态分组与折叠**：
+  - 顶栏面板默认展示 `Active` 与 `Failed` 状态卡片，已正常完成的任务归类至底部「空闲 / 已结束」分组中（默认折叠）。
+  - 嵌套子代理紧随其父级代理卡片显示，支持按父级分组折叠；抽屉列表同步支持嵌套折叠。
+  - 折叠状态下自动暂停对嵌套子代理的流式监听与摘要查询，降低页面重绘与调度消耗；折叠状态持久化于本地设置中。
+- **交互与视觉语义规范**：
+  - 状态指示灯采用固定语义色彩方案：运行中为呼吸绿、待审批为琥珀色、失败/未完成为红色、空闲/完成为灰色空心环，不受主题色动态取色影响。
+  - 面板卡片操作优化：单卡片仅保留停止与查看按钮，删除功能整合进长按弹出菜单，并扩大了按钮点击热区。
+- **涉及代码**：
+  - `app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt`
+  - `app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatDrawer.kt`
+  - `app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageTools.kt`
+
+#### 4. LaTeX 公式渲染管线精简与缓存优化
+- **解析规则简化**：
+  - 保留单条公式长度上限机制（行内公式 500 字符、块级公式 2000 字符），防止非公式特殊文本块触发异常长耗时解析。
+  - 移除容易产生误匹配的启发式规则，采用确定性的一次性解析与缓存。
+- **内存与性能保护**：
+  - 对公式解析结果与排版尺寸信息建立双层 LRU 缓存，避免列表滚动过程中的重复渲染计算。
+- **涉及代码**：
+  - `app/src/main/java/me/rerere/rikkahub/ui/components/richtext/LatexText.kt`
+  - `app/src/main/java/me/rerere/rikkahub/ui/components/richtext/Markdown.kt`
+
+#### 5. 插件扩展系统生命周期完善
+- **事件注销支持**：
+  - 新增 `rikka.off(id)` 接口，支持按注册 ID 显式解绑 `register*` / `on` / `onStream` / `intercept` 等各类型事件监听器，便于插件按生命周期管理资源。
+- **日志输出规范**：
+  - 将原有多处标准异常栈打印替换为带统一模块 TAG 的 `Log.w`，方便调试与日志筛选。
+- **涉及代码**：
+  - `plugin/src/main/java/me/rerere/plugin/runtime/Bootstrap.kt`
+  - 详细 API 参数见 `PLUGIN_API_DOC.md`。
+
+
 ### v1.3.2（优化子代理相关逻辑与界面性能、修复工作区终端等工具阻塞点；`versionCode = 195`）
 > **提示**：本次更新优化了子代理调度/读取/界面性能，并修复了工作区终端等工具调用阻塞点。**本版本暂时未经充分测试，请谨慎更新（升级前建议先备份数据）**。
 
@@ -141,6 +241,11 @@
 6. **多子代理界面性能、轻量摘要查询与流式缓存优化**（`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt`、`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatVM.kt`、`app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ConversationList.kt`、`app/src/main/java/me/rerere/rikkahub/data/db/dao/ConversationDAO.kt`、`app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt`、`ui/src/main/java/me/rerere/ui/markdown/Markdown.kt`、`app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt`）：
    - 子代理预览面板（`SubAgentPeekSheet`）改为 `LazyColumn` 懒加载，单条长消息默认截断可展开，并补齐引用计数使关闭后的空闲副本自动回收释放内存；
    - 数据库子代理查询跳过 `nodes` 大字段，顶栏与侧边栏改为仅对运行中子代理保持实时流订阅、空闲子代理读取轻量摘要，降低多子代理 / `[Fork]` 副本内存占用与切回前台延迟；流式输出期间跳过向全局 `MarkdownDocumentCache` 写入中间前缀。
+7. **`perf-fix` 修订包：全链路流式减负、Markdown 增量分片、多步输入缓存与子代理按需切片/混合唤醒**（`Conversation.kt`、`ChatService.kt`、`ConversationSession.kt`、`GenerationLoop.kt`、`StreamChunkHandler.kt`、`UIMessagePart.kt`、`Message.kt`、`MarkdownParser.kt`、`Markdown.kt`、`ChatMessageReasoning.kt`、`ChatMessageTools.kt`、`ChatMessageCot.kt`、`PlaceholderTransformer.kt`、`TemplateTransformer.kt`、`DocumentAsPromptTransformer.kt`、`WorkspaceReminderTransformer.kt`、`SkillManager.kt`、`SecretKeySanitizer.kt`、`SubConversationJsonView.kt`、`WorkspaceTerminalPage.kt`、`WorkspaceTerminalSessionManager.kt`、`ChatPage.kt`、`ChatList.kt`、`ChatSizeChecker.kt`、`ChatVM.kt`、`PreferencesStore.kt` 及 `:ai` 各 Provider）：
+   - **流式主链路后台化与增量更新**：`launchGenerationJob` 与 `finishGeneration` 切至 `Dispatchers.Default`；`updateCurrentMessages` 对未变历史节点按 `===` 短路跳过复制；流式帧跳过 `checkFilesDelete` 并将其差集改为 `HashSet`；`checkpointConversationStep` 仅扫描尾部脏节点；`StreamChunkHandler` 改用 `StringBuilder` 缓冲并在节流点统一 `flush`；内置 `outputTransformers` 仅处理当前步切片，未启用 `response.visual` 时短路；5 个 Provider 的请求体与 SSE 日志纳入 `BuildConfig.DEBUG` 门控并消除重复序列化；
+   - **Markdown 流式增量分片与工具 JSON 懒缓存**：新增 `StreamingMarkdownParser` 缓存已闭合前缀分片、仅重解析末尾活跃段（流结束同步写入标准缓存），思考块补齐 `useCache = !loading`；`UIMessagePart.Tool` 新增 `@Transient` 记忆化的 `inputAsJson()` / `outputAsJsonOrNull()` 并跳过未闭合流式 JSON；
+   - **多步输入转换快路径与校验缓存**：`PlaceholderTransformer` 增加 `{` 与键名快路径，`TemplateTransformer` 对默认 `{{ message }}` 零拷贝跳过；`DocumentAsPromptTransformer` 按 `(路径, 大小, mtime, mime)` 缓存文档解析结果；`WorkspaceReminderTransformer` 与 `SkillManager` 对本地 `AGENTS.md` / `os-release` / `SKILL.md` 按 `(exists, length, lastModified)` 实时校验缓存；`SecretKeySanitizer` 复用预编译指纹表；手动改标题改走单列 `UPDATE title`；
+   - **子代理混合唤醒、按需步骤切片、终端 UI 非阻塞与重组隔离**：`UIMessage` 新增 `@Transient` 已完成/待审批工具计数与前缀检查，子代理等待与后台通知改为 `subAgentStateSignal` 即时唤醒 + 1s 兜底复核；`sliceSubConversationSteps` 仅对命中分页窗口的消息展开文本与工具输出，`SubConversationJsonView` 新增 4 槽位快照折行缓存；终端 UI 按键与关标签补齐 IO 非阻塞化；`ChatPage` / `ChatList` / `ChatSizeChecker` / `ConversationList` 通过 `rememberUpdatedState` 与轻量标量 key 阻断流式无关重组。
 
 ### v1.3.1（修复多个重大 Bug：长文本防 OOM 与自适应流式、密钥双模式与熔断脱敏加固、子代理并发/精准读取/JSON 兜底/多助手归属隔离、消息编辑器防回顶与 Release 状态恢复修复）
 > **提示**：本次更新集中修复了多个较严重的重大 Bug，**虽然作者依然未做全场景充分测试，但相比 `v1.3.0` 稳定性提升明显，建议更新**（升级前仍建议做好数据备份）。

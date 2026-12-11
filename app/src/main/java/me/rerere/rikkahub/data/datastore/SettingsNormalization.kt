@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.datastore
 
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.model.TaskPromptDefaults
+import me.rerere.rikkahub.data.model.TaskPromptKind
 import me.rerere.rikkahub.data.remote.parseProxyProfileOrNull
 
 /** 读盘后和每次修改后都要过一遍，保证内存里的设置始终是规整的。 */
@@ -32,6 +34,15 @@ internal fun Settings.withBuiltInDefaults(): Settings {
     }
     val promptPresets = this.promptPresets.ifEmpty { DEFAULT_PROMPT_PRESETS }
         .map { it.ensureRequiredMarkers() }
+    // 任务提示词预设：没有就从迁移前的单字符串建默认预设（内容原样搬进一条块，行为不变）
+    val taskPromptSets = TaskPromptKind.entries.map { kind ->
+        val existing = this.taskPromptSets.firstOrNull { it.task == kind.id }
+        if (existing != null) {
+            existing.copy(presets = existing.presets.map { it.ensureContentMarker(kind.contentPlaceholder) })
+        } else {
+            TaskPromptDefaults.defaultSet(kind, legacyTaskPrompt(kind))
+        }
+    }
     val uiPresets = this.uiPresets.filterNot {
         it.id in me.rerere.rikkahub.data.model.LEGACY_BUILT_IN_UI_PRESET_IDS && !it.enabled
     }
@@ -40,8 +51,19 @@ internal fun Settings.withBuiltInDefaults(): Settings {
         assistants = assistants,
         ttsProviders = ttsProviders,
         promptPresets = promptPresets,
+        taskPromptSets = taskPromptSets,
         uiPresets = uiPresets,
     )
+}
+
+/** 迁移前各任务的单字符串提示词。 */
+private fun Settings.legacyTaskPrompt(kind: TaskPromptKind): String? = when (kind) {
+    TaskPromptKind.TITLE -> titlePrompt
+    TaskPromptKind.SUGGESTION -> suggestionPrompt
+    TaskPromptKind.TRANSLATE -> translatePrompt
+    TaskPromptKind.OCR -> ocrPrompt
+    TaskPromptKind.COMPRESS_LEGACY -> compressPrompt
+    TaskPromptKind.COMPRESS_SEGMENT, TaskPromptKind.COMPRESS_DOCUMENT -> null
 }
 
 internal fun NetworkSetting.normalized(): NetworkSetting {

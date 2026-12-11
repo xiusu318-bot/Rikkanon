@@ -25,6 +25,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -121,6 +125,7 @@ import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesThemePage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNotificationPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesGeneralPage
+import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesSafetyPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNetworkPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesUIPage
 import me.rerere.rikkahub.ui.pages.setting.SettingThemePage
@@ -143,6 +148,7 @@ import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.LaunchGuard
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
@@ -188,7 +194,12 @@ class RouteActivity : ComponentActivity() {
         enableEdgeToEdge()
         disableNavigationBarContrast()
         super.onCreate(savedInstanceState)
-        if (CrashHandler.hasCrashed(this)) {
+        // 逃生总闸关闭时整段跳过：等于没有安全模式，回到上游行为
+        if (!LaunchGuard.isHatchDisabled(this) &&
+            (CrashHandler.hasCrashed(this) || LaunchGuard.shouldEnterMinimalMode(this))
+        ) {
+            // 两条路都进安全模式：前者是上次抛了未捕获异常，后者是上次被系统杀死（ANR / 原生崩溃 / 低内存）
+            // 或主线程卡死——这些都不会写崩溃标记，只靠 CrashHandler 会一直照常进应用、无限重演。
             startActivity(Intent(this, SafeModeActivity::class.java))
             finish()
             return
@@ -279,6 +290,7 @@ class RouteActivity : ComponentActivity() {
     @Composable
     fun AppRoutes() {
         val toastState = rememberToasterState()
+        val snackbarHostState = remember { SnackbarHostState() }
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
         val tts = rememberCustomTtsState()
         val asr = rememberCustomAsrState()
@@ -294,19 +306,37 @@ class RouteActivity : ComponentActivity() {
             }
         }
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
-
         val startScreen = Screen.Chat(
             id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
                 Uuid.random().toString()
             } else {
-                readStringPreference(
-                    "lastConversationId",
-                    Uuid.random().toString()
-                ) ?: Uuid.random().toString()
+                // 被隔离的会话（上次打开它时发生了 ANR / OOM / 崩溃）不再自动打开，否则会无限重演同一次卡死
+                readStringPreference("lastConversationId", null)
+                    ?.takeIf { !LaunchGuard.isQuarantined(this, it) }
+                    ?: Uuid.random().toString()
             }
         )
+        LaunchedEffect(startScreen.id) {
+            LaunchGuard.noteOpenedConversation(this@RouteActivity, startScreen.id)
+        }
 
         val backStack = rememberNavBackStack(startScreen)
+        // 看门狗检测到主线程卡顿时主动提醒，点「查看」直达安全设置页
+        LaunchedEffect(Unit) {
+            LaunchGuard.alertEvents.collect { alert ->
+                val result = snackbarHostState.showSnackbar(
+                    message = alert.title,
+                    actionLabel = "查看",
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+                if (result == SnackbarResult.ActionPerformed) {
+                    if (backStack.lastOrNull() != Screen.SettingPreferencesSafety) {
+                        backStack.add(Screen.SettingPreferencesSafety)
+                    }
+                }
+            }
+        }
         LaunchedEffect(backStack) {
             me.rerere.rikkahub.data.plugin.PluginUiEvents.events.collect { event ->
                 when (event) {
@@ -446,7 +476,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.AssistantSubAgent> { key ->
-                                AssistantSubAgentPage(key.id)
+                                AssistantSubAgentPage(key.id, key.nested)
                             }
 
                             entry<Screen.AssistantInjections> { key ->
@@ -499,6 +529,10 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingPreferencesGeneral> {
                                 SettingPreferencesGeneralPage()
+                            }
+
+                            entry<Screen.SettingPreferencesSafety> {
+                                SettingPreferencesSafetyPage()
                             }
 
                             entry<Screen.SettingPreferencesUI> {
@@ -703,6 +737,10 @@ class RouteActivity : ComponentActivity() {
                         state = toastState,
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
                 }
             }
         }
@@ -756,7 +794,7 @@ sealed interface Screen : NavKey {
     data class AssistantLocalTool(val id: String) : Screen
 
     @Serializable
-    data class AssistantSubAgent(val id: String) : Screen
+    data class AssistantSubAgent(val id: String, val nested: Boolean = false) : Screen
 
     @Serializable
     data class AssistantInjections(val id: String) : Screen
@@ -796,6 +834,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingPreferencesGeneral : Screen
+
+    @Serializable
+    data object SettingPreferencesSafety : Screen
 
     @Serializable
     data object SettingPreferencesUI : Screen

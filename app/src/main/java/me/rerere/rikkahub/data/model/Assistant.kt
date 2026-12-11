@@ -11,6 +11,9 @@ import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.utils.SimpleCache
 import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
+import android.util.Log
+
+private const val TAG = "Assistant"
 
 @Serializable
 data class Assistant(
@@ -25,6 +28,13 @@ data class Assistant(
     val topP: Float? = null,
     // 上下文消息条数上限, 超出后阶梯式截断; 0 表示不限制
     val contextMessageLimit: Int = 0,
+    // ---- 自动压缩 ----
+    // 开启后每轮开始前检查：上下文消息条数或 token 任一达到上限就自动压缩（0 = 留空 / 不限制）
+    val autoCompressEnabled: Boolean = false,
+    val autoCompressMessageLimit: Int = 0,
+    val autoCompressTokenLimit: Int = 0,
+    // 自动压缩时保留最近多少条消息不压
+    val autoCompressKeepRecent: Int = 32,
     val streamOutput: Boolean = true,
     val enableMemory: Boolean = false,
     val useGlobalMemory: Boolean = false,
@@ -55,14 +65,20 @@ data class Assistant(
     val subAgentAllowMultiTurnAndAsync: Boolean = true, // 权限2：允许对已有子代理多轮追问 (conversation_id) 与后台异步并发 (wait=false)
     val subAgentAllowInterruptAndStop: Boolean = true,  // 权限3：允许中途打断改派 (interrupt=true) 与强制停止 (conversation_stop)
     val subAgentAllowDelete: Boolean = false,           // 权限4：最高权限，允许主代理彻底删除销毁子代理对话 (conversation_delete)
+    // 允许主代理手动压缩某个子代理对话 (conversation_compress)。平时很少用，默认关闭，与其它权限互相独立
+    val subAgentAllowCompress: Boolean = false,
     // 允许主代理把自己（当前对话的上下文）复制成一个子代理并直接指挥它 (conversation_send 的 fork_context)
     val subAgentAllowSelfFork: Boolean = false,
+    // 允许这些「已绑定的子代理助手」在作为子代理运行时再派发它们自己的子代理（按边授权，存在主代理身上）。
+    // 未授权的子代理拿不到任何子代理控制工具；嵌套子代理（父会话本身也是子代理）永远拿不到，嵌套最多到父子孙三层。
+    val subAgentNestingIds: Set<Uuid> = emptySet(),
     // 主代理调用子代理相关操作前的审批开关
     val subAgentApproveSpawn: Boolean = false,          // 派发新子代理前需用户审批
     val subAgentApproveFollowUp: Boolean = false,       // 多轮追问子代理前需用户审批
     val subAgentApproveInspect: Boolean = false,        // 窥屏读取子代理前需用户审批
     val subAgentApproveInterruptAndStop: Boolean = false, // 打断或停止子代理前需用户审批
     val subAgentApproveDelete: Boolean = true,          // 删除销毁子代理前需用户审批（默认开启）
+    val subAgentApproveCompress: Boolean = false,       // 压缩子代理对话前需用户审批
     val disabledWorkspaceTools: Set<String> = emptySet(), // 禁用的工作区工具名称集合（默认空集即全部开启）
     val enableSecretKeyAlias: Boolean = false,          // 启用密钥代名词自动替换（工具入参中的 keyName 动态替换为真实密钥）
     val enableAskKeyTool: Boolean = false,              // 启用 ask_key 询问密钥工具（在定义中告知可用代名词并支持弹窗请求/新建密钥）
@@ -416,7 +432,7 @@ private fun String.applyRegexRules(activeRegexes: List<AssistantRegex>): String 
                 expandRegexReplacement(regex.replaceString, matchResult)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w(TAG, "applyRegexRules failed", e)
             acc
         }
     }

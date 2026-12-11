@@ -150,6 +150,9 @@ import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.uuid.Uuid
+import android.util.Log
+
+private const val TAG = "PromptPage"
 
 private enum class PromptTab(
     override val icon: ImageVector,
@@ -386,7 +389,7 @@ private fun PresetComposerTab(
             lastSavedPresetIdStr = imported.id.toString()
             toaster.show("已导入预设「${imported.name}」（共 ${imported.blocks.size} 个块）")
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "persistActivePresetMetadata failed", it)
             toaster.show("导入预设失败：${it.message ?: "格式不支持"}")
         }
     }
@@ -1671,7 +1674,7 @@ private fun LorebookTab(
             onUpdate(currentLorebooks + imported)
             toaster.show("已导入世界书「${imported.name}」（共 ${imported.entries.size} 个条目）")
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "LorebookTab failed", it)
             toaster.show("导入世界书失败：${it.message ?: "格式不支持"}")
         }
     }

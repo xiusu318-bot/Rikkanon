@@ -16,6 +16,9 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.io.File
+import android.util.Log
+
+private const val TAG = "ImageUtils"
 
 /**
  * 图片处理工具类
@@ -66,7 +69,7 @@ object ImageUtils {
             // 第三步：处理图片旋转（如果需要）
             bitmap?.let { correctImageOrientation(context, uri, it) }
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "loadOptimizedBitmap failed", it)
         }.getOrNull()
     }
 
@@ -136,7 +139,7 @@ object ImageUtils {
             }
             rotatedBitmap
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "correctImageOrientation failed", it)
         }.getOrDefault(bitmap)
     }
 
@@ -161,7 +164,7 @@ object ImageUtils {
 
             result.text
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "decodeQRCodeFromBitmap failed", it)
         }.getOrNull()
     }
 
@@ -226,7 +229,7 @@ object ImageUtils {
                 null
             }
         }.onFailure {
-            it.printStackTrace()
+            Log.w(TAG, "getImageInfo failed", it)
         }.getOrNull()
     }
 

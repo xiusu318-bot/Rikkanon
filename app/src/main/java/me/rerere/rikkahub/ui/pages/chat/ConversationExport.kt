@@ -107,6 +107,9 @@ import java.io.FileOutputStream
 import java.time.LocalDateTime
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
+import android.util.Log
+
+private const val TAG = "ConversationExport"
 
 @Composable
 fun ChatExportSheet(
@@ -236,7 +239,7 @@ fun ChatExportSheet(
                                                 type = ToastType.Success
                                             )
                                         }.onFailure {
-                                            it.printStackTrace()
+                                            Log.w(TAG, "ChatExportSheet failed", it)
                                             toaster.show(
                                                 message = "Failed to export image: ${it.message}",
                                                 type = ToastType.Error
@@ -392,7 +395,7 @@ private fun exportToMarkdown(
         shareFile(context, uri, "text/markdown")
 
     } catch (e: Exception) {
-        e.printStackTrace()
+        Log.w(TAG, "exportToMarkdown failed", e)
     }
 }
 

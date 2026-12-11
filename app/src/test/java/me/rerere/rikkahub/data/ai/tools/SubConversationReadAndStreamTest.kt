@@ -28,6 +28,7 @@ import me.rerere.rikkahub.service.SUB_AGENT_INTERRUPT_NOTIFICATION_HEADER
 import me.rerere.rikkahub.service.SubConversationPendingToolInfo
 import me.rerere.rikkahub.service.buildSubConversationSteps
 import me.rerere.rikkahub.service.buildSubConversationTurnDigest
+import me.rerere.rikkahub.service.countSubConversationStepsInMessage
 import me.rerere.rikkahub.service.formatSubAgentNotification
 import me.rerere.rikkahub.service.countFinishedToolCalls
 import me.rerere.rikkahub.service.lastSubConversationStep
@@ -1046,5 +1047,97 @@ class SubConversationReadAndStreamTest {
         )
         assertFalse(noDetails.contains("Last tool call"))
         assertFalse(noDetails.contains("gradlew"))
+    }
+
+    @Test
+    fun `step counting and sliced step reads match full step build across edge cases`() {
+        val dialogue = listOf(
+            UIMessage.user("   "),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Image("file:///tmp/a.png")),
+            ),
+            UIMessage.user("first task"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Reasoning("plan 1"),
+                    UIMessagePart.Text("   "),
+                    UIMessagePart.Tool(
+                        toolCallId = "tc-1",
+                        toolName = "workspace_shell",
+                        input = "{\"command\":\"pwd\"}",
+                        output = listOf(UIMessagePart.Text("/workspace")),
+                    ),
+                    UIMessagePart.Reasoning("plan 2"),
+                    UIMessagePart.Text("done part 1"),
+                    UIMessagePart.Text("done part 2"),
+                    UIMessagePart.Reasoning("trailing thought"),
+                ),
+                usage = TokenUsage(promptTokens = 10, completionTokens = 20, totalTokens = 30),
+            ),
+            UIMessage.user("second task"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "tc-2",
+                        toolName = "workspace_read_file",
+                        input = "{\"path\":\"/workspace/a\"}",
+                        output = listOf(UIMessagePart.Text("alpha")),
+                    ),
+                    UIMessagePart.Text("final summary"),
+                ),
+            ),
+        )
+
+        dialogue.forEach { msg ->
+            assertEquals(
+                buildSubConversationSteps(listOf(msg)).size,
+                countSubConversationStepsInMessage(msg),
+            )
+        }
+
+        val fullSteps = buildSubConversationSteps(dialogue)
+        val tailSlice = me.rerere.rikkahub.service.sliceSubConversationSteps(
+            dialogue = dialogue,
+            offset = null,
+            limit = 3,
+            include = setOf("reasoning", "attachments", "usage"),
+        )
+        assertEquals(fullSteps.size, tailSlice.totalSteps)
+        assertEquals(fullSteps.takeLast(3), tailSlice.steps)
+
+        val assistantOnlySlice = me.rerere.rikkahub.service.sliceSubConversationSteps(
+            dialogue = dialogue,
+            offset = 2,
+            limit = 2,
+            roles = setOf(MessageRole.ASSISTANT),
+            include = setOf("reasoning", "usage"),
+        )
+        val manualFiltered = fullSteps.filter { it.role == MessageRole.ASSISTANT.name }
+        val expectedStart = manualFiltered.indexOfFirst { it.step >= 2 }
+        assertEquals(
+            manualFiltered.subList(expectedStart, expectedStart + 2).map { it.copy(attachments = emptyList()) },
+            assistantOnlySlice.steps,
+        )
+
+        // Verify SubConversationJsonView cache reuse & invalidation
+        val conv1 = Conversation(
+            assistantId = kotlin.uuid.Uuid.random(),
+            title = "Sub",
+            messageNodes = dialogue.map { MessageNode.of(it) },
+        )
+        val json1 = buildSubConversationStorageJson("sub_1", conv1, "completed")
+        val json2 = buildSubConversationStorageJson("sub_1", conv1, "completed")
+        assertTrue(json1 === json2)
+
+        val page1 = readVirtualJsonFile(json1, startLine = 1, lineCount = 10)
+        val page2 = readVirtualJsonFile(json2, startLine = 11, lineCount = 10)
+        assertEquals(page1["total_lines"], page2["total_lines"])
+
+        val conv2 = conv1.updateCurrentMessages(dialogue + UIMessage.user("third"))
+        val json3 = buildSubConversationStorageJson("sub_1", conv2, "running")
+        assertFalse(json1 === json3)
     }
 }

@@ -66,36 +66,50 @@ data class Conversation(
     }
 
     fun updateCurrentMessages(messages: List<UIMessage>): Conversation {
-        val newNodes = this.messageNodes.toMutableList()
+        if (messages.isEmpty()) return this
+        var newNodes: MutableList<MessageNode>? = null
 
         messages.forEachIndexed { index, message ->
-            val node = newNodes
-                .getOrElse(index) { message.toMessageNode() }
+            if (index <= this.messageNodes.lastIndex) {
+                val node = (newNodes ?: this.messageNodes)[index]
+                if (node.selectIndex in node.messages.indices && node.messages[node.selectIndex] === message) {
+                    return@forEachIndexed
+                }
+                val existingIdx = node.messages.indexOfFirst { it.id == message.id }
+                if (existingIdx >= 0 && node.messages[existingIdx] === message) {
+                    return@forEachIndexed
+                }
 
-            val newMessages = node.messages.toMutableList()
-            var newMessageIndex = node.selectIndex
-            if (newMessages.any { it.id == message.id }) {
-                newMessages[newMessages.indexOfFirst { it.id == message.id }] = message
+                val newMessages = ArrayList<UIMessage>(node.messages.size + if (existingIdx >= 0) 0 else 1)
+                newMessages.addAll(node.messages)
+                val newMessageIndex = if (existingIdx >= 0) {
+                    newMessages[existingIdx] = message
+                    node.selectIndex
+                } else {
+                    newMessages.add(message)
+                    newMessages.lastIndex
+                }
+
+                val targetNodes = newNodes ?: ArrayList<MessageNode>(maxOf(this.messageNodes.size, messages.size)).also {
+                    it.addAll(this.messageNodes)
+                    newNodes = it
+                }
+                targetNodes[index] = node.copy(
+                    messages = newMessages,
+                    selectIndex = newMessageIndex
+                )
             } else {
-                newMessages.add(message)
-                newMessageIndex = newMessages.lastIndex
-            }
-
-            val newNode = node.copy(
-                messages = newMessages,
-                selectIndex = newMessageIndex
-            )
-
-            // 更新newNodes
-            if (index > newNodes.lastIndex) {
-                newNodes.add(newNode)
-            } else {
-                newNodes[index] = newNode
+                val targetNodes = newNodes ?: ArrayList<MessageNode>(messages.size).also {
+                    it.addAll(this.messageNodes)
+                    newNodes = it
+                }
+                targetNodes.add(message.toMessageNode())
             }
         }
 
+        val updatedNodes = newNodes ?: return this
         return this.copy(
-            messageNodes = newNodes
+            messageNodes = updatedNodes
         )
     }
 
@@ -151,13 +165,53 @@ fun UIMessage.toMessageNode(): MessageNode {
  * 在保存会话时调用：新生成的消息由此带上快照，引入快照之前的旧消息也在会话下次保存时补齐。
  * 模型已经被删除的旧消息无从补起，保持原样。
  */
-fun Conversation.fillModelSnapshots(settings: Settings): Conversation {
-    val models = settings.providers.flatMap { it.models }.associateBy { it.id }
-    val nodes = messageNodes.map { node ->
-        val messages = node.messages.map { it.fillModelSnapshot(models) }
-        if (messages == node.messages) node else node.copy(messages = messages)
+fun Conversation.fillModelSnapshots(settings: Settings): Conversation =
+    fillModelSnapshots(settings = settings, fromNodeIndex = 0)
+
+internal fun Conversation.fillModelSnapshots(settings: Settings, fromNodeIndex: Int): Conversation {
+    if (messageNodes.isEmpty()) return this
+    val safeStart = fromNodeIndex.coerceIn(0, messageNodes.size)
+    var needsSnapshot = false
+    for (i in safeStart until messageNodes.size) {
+        val msgs = messageNodes[i].messages
+        for (j in msgs.indices) {
+            val m = msgs[j]
+            if (m.modelSnapshot == null && m.modelId != null) {
+                needsSnapshot = true
+                break
+            }
+        }
+        if (needsSnapshot) break
     }
-    return if (nodes == messageNodes) this else copy(messageNodes = nodes)
+    if (!needsSnapshot) return this
+
+    val models = settings.providers.flatMap { it.models }.associateBy { it.id }
+    if (models.isEmpty()) return this
+
+    var updatedNodes: MutableList<MessageNode>? = null
+    for (i in safeStart until messageNodes.size) {
+        val node = messageNodes[i]
+        var updatedMessages: MutableList<UIMessage>? = null
+        for (j in node.messages.indices) {
+            val msg = node.messages[j]
+            val filled = msg.fillModelSnapshot(models)
+            if (filled !== msg) {
+                val targetMsgs = updatedMessages ?: ArrayList<UIMessage>(node.messages.size).also {
+                    it.addAll(node.messages)
+                    updatedMessages = it
+                }
+                targetMsgs[j] = filled
+            }
+        }
+        if (updatedMessages != null) {
+            val targetNodes = updatedNodes ?: ArrayList<MessageNode>(messageNodes.size).also {
+                it.addAll(messageNodes)
+                updatedNodes = it
+            }
+            targetNodes[i] = node.copy(messages = updatedMessages)
+        }
+    }
+    return updatedNodes?.let { copy(messageNodes = it) } ?: this
 }
 
 private fun UIMessage.fillModelSnapshot(models: Map<Uuid, Model>): UIMessage {
@@ -225,6 +279,16 @@ fun Conversation.resolveLogicalSubAgentId(realChildId: Uuid): String {
     idMap.entries.firstOrNull { (k, v) -> v == realChildId && k.startsWith("sub_") }?.key?.let { return it }
     return realChildId.toString()
 }
+
+/**
+ * 从根对话视角拼出层级编号，避免不同父会话下的局部编号撞名：
+ * - 子代理（父会话就是根对话）：`parentLabel` 为空 → `"sub_1"`
+ * - 嵌套子代理（父会话本身是子代理）：`parentLabel = "sub_1"`、局部编号 `"sub_1"` → `"sub_1.1"`
+ *
+ * [localLabel] 是父会话视角下的局部编号（[resolveLogicalSubAgentId] 的结果）。
+ */
+fun hierarchicalSubAgentLabel(parentLabel: String?, localLabel: String): String =
+    if (parentLabel.isNullOrBlank()) localLabel else "$parentLabel.${localLabel.removePrefix("sub_")}"
 
 /**
  * 提取当前主对话所关联/操控的所有真实子对话 UUID：

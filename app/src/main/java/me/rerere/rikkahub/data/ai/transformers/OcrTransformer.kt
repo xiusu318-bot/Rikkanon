@@ -27,6 +27,10 @@ import me.rerere.plugin.http.PluginRequestContexts
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.taskPromptPreset
+import me.rerere.rikkahub.data.model.TaskContent
+import me.rerere.rikkahub.data.model.TaskPromptKind
+import me.rerere.rikkahub.data.model.assemble
 import me.rerere.rikkahub.data.plugin.PluginBridge
 import me.rerere.rikkahub.data.plugin.PluginCtx
 import me.rerere.rikkahub.data.plugin.TaskBeforeResult
@@ -112,8 +116,18 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
                     Log.i(TAG, "performOcr: Using cached result for ${part.url}")
                     return cachedResult
                 }
-                val before = pluginBridge?.taskBeforePrompt("ocr", settings.ocrPrompt, extra, ocrCtx)
-                    ?: TaskBeforeResult.Proceed(settings.ocrPrompt)
+                val imageMessage = UIMessage(
+                    role = MessageRole.USER,
+                    parts = listOf(UIMessagePart.Image(part.url))
+                )
+                val assembled = settings.taskPromptPreset(TaskPromptKind.OCR).assemble(
+                    content = TaskContent.Messages(listOf(imageMessage)),
+                    contentPlaceholder = null,
+                )
+                // 插件钩子拿到的仍然是一整段文本
+                val defaultPrompt = assembled.joinToString("\n\n") { it.toText() }
+                val before = pluginBridge?.taskBeforePrompt("ocr", defaultPrompt, extra, ocrCtx)
+                    ?: TaskBeforeResult.Proceed(defaultPrompt)
                 when (before) {
                     is TaskBeforeResult.ShortCircuit -> before.output
                     is TaskBeforeResult.Proceed -> {
@@ -124,13 +138,11 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
                         try {
                             val result = provider.generateText(
                                 providerSetting = providerSetting,
-                                messages = listOf(
-                                    UIMessage.system(before.value),
-                                    UIMessage(
-                                        role = MessageRole.USER,
-                                        parts = listOf(UIMessagePart.Image(part.url))
-                                    )
-                                ),
+                                messages = if (before.value == defaultPrompt) {
+                                    assembled
+                                } else {
+                                    listOf(UIMessage.system(before.value), imageMessage)
+                                },
                                 params = TextGenerationParams(
                                     model = targetModel,
                                     customHeaders = targetModel.customHeaders + CustomHeader(PluginRequestContexts.HEADER, token),

@@ -16,13 +16,49 @@ import org.koin.core.component.get
 import java.io.File
 
 object DocumentAsPromptTransformer : InputMessageTransformer, KoinComponent {
+    private const val MAX_CACHE_ENTRIES = 16
+    private const val MAX_CACHE_TOTAL_CHARS = 4 * 1024 * 1024
+
+    private data class DocCacheKey(
+        val absolutePath: String,
+        val length: Long,
+        val lastModified: Long,
+        val mime: String,
+    )
+
+    private val parsedDocCache = LinkedHashMap<DocCacheKey, String>(16, 0.75f, true)
+    private var cachedTotalChars = 0
+
+    @Synchronized
+    private fun getCachedDoc(key: DocCacheKey): String? = parsedDocCache[key]
+
+    @Synchronized
+    private fun putCachedDoc(key: DocCacheKey, content: String) {
+        if (content.length > MAX_CACHE_TOTAL_CHARS / 2) return
+        parsedDocCache.remove(key)?.let { old -> cachedTotalChars -= old.length }
+        parsedDocCache[key] = content
+        cachedTotalChars += content.length
+        val iter = parsedDocCache.entries.iterator()
+        while ((parsedDocCache.size > MAX_CACHE_ENTRIES || cachedTotalChars > MAX_CACHE_TOTAL_CHARS) && iter.hasNext()) {
+            val evicted = iter.next()
+            cachedTotalChars -= evicted.value.length
+            iter.remove()
+        }
+    }
+
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
+        if (messages.none { it.hasPart<UIMessagePart.Document>() }) {
+            return messages
+        }
         val pluginBridge = runCatching { get<PluginBridge>() }.getOrNull()
         return withContext(Dispatchers.IO) {
             messages.map { message ->
+                if (!message.hasPart<UIMessagePart.Document>()) {
+                    return@map message
+                }
                 message.copy(
                     parts = message.parts.toMutableList().apply {
                         val documents = filterIsInstance<UIMessagePart.Document>()
@@ -78,14 +114,23 @@ object DocumentAsPromptTransformer : InputMessageTransformer, KoinComponent {
         if (!file.exists() || !file.isFile) {
             return "[ERROR, file not found: ${document.fileName}]"
         }
+        val cacheKey = DocCacheKey(
+            absolutePath = file.absolutePath,
+            length = file.length(),
+            lastModified = file.lastModified(),
+            mime = document.mime,
+        )
+        getCachedDoc(cacheKey)?.let { return it }
         return runCatching {
-            when (document.mime) {
+            val parsed = when (document.mime) {
                 "application/pdf" -> parsePdfAsText(file)
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> parseDocxAsText(file)
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> parsePptxAsText(file)
                 "application/epub+zip" -> parseEpubAsText(file)
                 else -> file.readText()
             }
+            putCachedDoc(cacheKey, parsed)
+            parsed
         }.getOrElse {
             "[ERROR, failed to read file: ${document.fileName}]"
         }

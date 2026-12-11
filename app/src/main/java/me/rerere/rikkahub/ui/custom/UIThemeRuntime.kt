@@ -792,8 +792,8 @@ class UIThemeRuntime(
             })();
         """
 
-        private const val CACHE_SIZE = 2048
-        private const val ITEM_CACHE_SIZE = 2048
+        internal const val CACHE_SIZE = 2048
+        internal const val ITEM_CACHE_SIZE = 2048
         private const val SYNC_WAIT_MS = 48L
         private const val SYNC_WINDOW_MS = 250L
         private const val SYNC_WINDOW_BUDGET_MS = 48L

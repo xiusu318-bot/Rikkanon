@@ -155,7 +155,7 @@ rikka.registerTool({
 
 ### 2. 请求/响应与工具链生命周期 Hook：`rikka.on(hookName, fn)`
 
-通过 `rikka.on(hookName, fn)` 注册。返回 `null` 或 `undefined` 表示不修改、沿用原值。
+通过 `rikka.on(hookName, fn)` 注册。返回 `null` 或 `undefined` 表示不修改、沿用原值。**返回值是注册 id，可用 [`rikka.off(id)`](#10-注销已注册项rikkaoffid) 注销**（见第四章第 10 节）。
 
 #### (1) 工具与请求参数 Hook
 | Hook 名称 | 函数签名 | 说明 |
@@ -315,7 +315,7 @@ rikka.intercept(async (req, next, ctx) => {
 
 ### 6. 只读事件订阅：`rikka.on("event:<name>", fn)`
 
-异步触发，不阻塞主流程：
+异步触发，不阻塞主流程（返回值是注册 id，可用 `rikka.off(id)` 注销）：
 - 生成事件：`event:generation.start`、`event:generation.step`、`event:generation.finish`、`event:generation.error`、`event:generation.stopped`
 - 会话与消息事件：`event:conversation.create`、`event:conversation.fork`、`event:conversation.delete`、`event:message.send`、`event:steer.injected`、`event:context.compressed`
 - 子代理与生命周期：`event:subagent.status`、`event:app.foreground`、`event:app.background`、`event:usage`
@@ -424,6 +424,60 @@ rikka.intercept(async (req, next, ctx) => {
   - `await window.rikka.call(exposedMethodName, args)`：调用插件在 `main.js` 中通过 `rikka.expose(name, fn)` 暴露的方法；
   - `window.rikka.on(event, fn)`：监听插件通过 `rikka.ui.emit(event, data, { path? })` 推送的事件；
   - `window.rikka.resize(heightDp)` / `window.rikka.close()`：调整面板高度 / 关闭当前面板。
+
+---
+
+### 10. 注销已注册项：`rikka.off(id)`
+
+第四章里所有 `register*` / `on` / `onStream` / `intercept` / `expose` **都返回注册 id**，用 `rikka.off(id)` 注销：
+
+```js
+const h = rikka.on("chat.history", (history, ctx) => history);
+// ……只在某个条件下才需要监听时
+rikka.off(h);        // 返回 true = 确实注销了；false = id 不存在
+```
+
+| 行为 | 说明 |
+|---|---|
+| 覆盖范围 | `registerTool` / `on` / `onStream` / `intercept` / `registerMacro` / `expose` / `registerPromptBlock` / `registerRegex` / `registerProvider` · `registerSearch` · `registerTTS` · `registerASR` · `registerMediaGen` / `onUnload` / `ui.mount` 返回的 id 全部可用 |
+| 多方法注册 | `registerProvider` 等把方法存成 `id + ":" + 方法名`，`off` 会连前缀匹配的键一起清掉，不会留下方法残留 |
+| 重复调用 | 幂等：同一个 id 调两次，第二次返回 `false` |
+| 参数校验 | `id` 不是非空字符串时抛 `TypeError` |
+| 与 `ui.unmount` 的关系 | `rikka.ui.unmount(id)` 现在内部走同一个注销函数，行为等价 |
+| 宿主侧 | 无论 JS 侧有没有对应 handler 都会通知宿主删除登记（handler-less 的 `ui.mount` 也能注销）；纯 UI 类注册触发界面刷新，其它走后台服务同步 |
+
+> 之前只有 `rikka.ui.unmount` 能注销，Hook 类监听一旦注册就挂到插件卸载或热重载为止，无法做「只在某个条件下监听」。
+
+---
+
+### 11. 注销方式一览（`off` / `unmount` / `unhook` 分别管什么）
+
+插件里有三套互不相干的注册机制，各自的注销接口也不同，**不能互相替代**：
+
+| 注册方式 | 注销接口 | 底层 | 插件停止时 |
+|---|---|---|---|
+| `rikka.on` / `onStream` / `intercept` / `registerTool` / `registerMacro` / `expose` / `registerPromptBlock` / `registerRegex` / `registerProvider` · `registerSearch` · `registerTTS` · `registerASR` · `registerMediaGen` / `onUnload` | **`rikka.off(id)`** | 宿主注册表 `_registrations`，按 `handlerId` 删 | 自动全部移除 |
+| `rikka.ui.mount(slot, spec, handler?)` | **`rikka.ui.unmount(id)`**（内部走同一个注销函数） | 同上，kind 为 `ui`；纯 UI 类触发界面刷新，其它走后台服务同步 | 自动全部移除 |
+| `rikka.hook.method(...)` / `rikka.hook.constructor(...)` | **`h.unhook()`** 或 **`rikka.hook.unhook(h)`**（可传句柄或 id 字符串） | ART 方法替换（Pine），宿主侧 `hooks: hookId -> 解除函数列表`；一个 hookId 可能对应多个重载 | `dispose()` 里全部 `unhook()` |
+
+```js
+// 注册表类
+const hid = rikka.on("chat.history", fn);
+rikka.off(hid);
+
+// UI 挂载
+const mid = rikka.ui.mount("chat.topbar", { type: "badge", text: "1" });
+rikka.ui.unmount(mid);
+
+// ART 方法 Hook：句柄自带 unhook，也有独立入口
+const h = rikka.hook.method("android.widget.Toast", "makeText", [...], { before(p) {} });
+h.unhook();                    // 等价于 rikka.hook.unhook(h)
+rikka.hook.unhook(h.id);       // 传 id 字符串也行
+```
+
+三条路各有各的生命周期管理，**不需要也不应该合并**：`rikka.off` 只管注册表，管不到已经替换掉 ART 方法入口的 Hook；反过来 `unhook` 也不影响注册表里的监听。
+
+> **WebView 面板里的 `window.rikka.on(event, fn)` 是第四套**（面板内事件订阅，见第四章第 9 节），只在那个面板的 window 生命周期内有效，面板关闭即失效，没有也不需要注销接口。
 
 ---
 

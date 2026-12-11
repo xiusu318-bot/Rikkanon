@@ -41,6 +41,7 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.ui.components.ai.AutoCompressSettingsCard
 import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ReasoningButton
@@ -441,6 +442,12 @@ internal fun AssistantBasicContent(
                 )
             }
         }
+
+        // 自动压缩：每轮开始前检查上下文消息条数 / token，任一达到上限就自动压缩
+        AutoCompressSettingsCard(
+            assistant = assistant,
+            onUpdate = onUpdate,
+        )
 
         CardGroup {
             switchItem(

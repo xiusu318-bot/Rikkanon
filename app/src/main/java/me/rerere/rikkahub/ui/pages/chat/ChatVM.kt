@@ -43,6 +43,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.SubAgentState
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.utils.UiState
@@ -237,13 +238,12 @@ class ChatVM(
         }
     }
 
-    fun handleCompressContext(additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int): Job {
+    fun handleCompressContext(additionalPrompt: String, keepRecentMessages: Int): Job {
         return viewModelScope.launch {
             chatService.compressConversation(
                 _conversationId,
                 conversation.value,
                 additionalPrompt,
-                targetTokens,
                 keepRecentMessages
             ).onFailure {
                 chatService.addError(it, title = context.getString(R.string.error_title_compress_conversation))
@@ -310,6 +310,13 @@ class ChatVM(
 
     suspend fun getSubConversationSummaries(ids: Collection<Uuid>): Map<Uuid, Conversation> =
         chatService.getSubConversationSummaries(ids)
+
+    /** 子代理（含它自己派发的嵌套子代理）的三值状态，判据见 [ChatService.subAgentTreeState]。 */
+    suspend fun getSubAgentTreeState(
+        childId: Uuid,
+        persisted: Conversation? = null,
+        nestedSummaries: Map<Uuid, Conversation> = emptyMap(),
+    ): SubAgentState = chatService.subAgentTreeState(childId, persisted, nestedSummaries)
 
     fun addSubConversationReference(childId: Uuid) = chatService.addConversationReference(childId)
 
@@ -400,8 +407,7 @@ class ChatVM(
 
     fun updateTitle(title: String) {
         viewModelScope.launch {
-            val updatedConversation = conversation.value.copy(title = title)
-            chatService.saveConversation(_conversationId, updatedConversation)
+            chatService.renameConversation(_conversationId, title)
         }
     }
 
@@ -417,6 +423,8 @@ class ChatVM(
             } else {
                 conversationRepo.deleteConversation(conversation)
             }
+            // 对话没了，隔离名单里那条记录也该跟着消失，否则会攒下一堆死 UUID
+            me.rerere.rikkahub.utils.LaunchGuard.unquarantine(context, conversation.id.toString())
         }
 
     fun updatePinnedStatus(conversation: Conversation) {

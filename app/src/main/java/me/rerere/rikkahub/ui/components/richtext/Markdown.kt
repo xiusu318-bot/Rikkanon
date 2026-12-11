@@ -78,6 +78,9 @@ import me.rerere.ui.markdown.plainText
 import me.rerere.ui.markdown.rememberMarkdownDocument
 import org.koin.compose.koinInject
 import kotlin.time.Clock
+import android.util.Log
+
+private const val TAG = "Markdown"
 
 @Preview(showBackground = true)
 @Composable
@@ -390,7 +393,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
                         outputStream.write(tableCsv.toByteArray())
                     }
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.w(TAG, "TableCard failed", e)
                 }
             }
         }

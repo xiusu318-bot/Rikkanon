@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.Dispatchers
@@ -157,6 +158,15 @@ class GenerationLoop(
         parentConversationId: Uuid? = null,
         subAgentCode: String? = null,
         pluginTask: String = "chat",
+        // 本次生成是否给该会话挂载了子代理控制工具（主对话 true；被授权「再派发」的子代理 true；嵌套子代理 false）。
+        // 默认沿用旧行为：不是子代理就允许
+        canUseSubAgentTools: Boolean = !isSubAgent,
+        // 本轮因「单轮工具调用步数上限」而没能继续调用工具时回调一次。
+        // 步数耗尽不会留下任何稳定的状态标记（有正文时连提示文本都不追加），调用方需要靠这个回调记住「这一轮没干完」。
+        onStepLimitReached: (() -> Unit)? = null,
+        // 单个工具调用一完成就把「当前消息快照」交给调用方立刻落库（逐个落库，不等整批）。
+        // 被取消的工具调用同样会走这里，所以被打断的调用也有明确结果，不会丢给后台收尾去补。
+        onToolCheckpoint: (suspend (List<UIMessage>) -> Unit)? = null,
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
@@ -170,6 +180,7 @@ class GenerationLoop(
             stepIndex = step,
             model = model,
             workspaceId = assistant.workspaceId,
+            canUseSubAgentTools = canUseSubAgentTools,
         )
 
         var messages: List<UIMessage> = messages
@@ -217,32 +228,45 @@ class GenerationLoop(
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
                 val curCtx = pluginCtx(stepIndex)
+                val stepStartIndex = if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
+                    messages.lastIndex
+                } else {
+                    messages.size
+                }
+                val hasResponseVisualHook = pluginBridge.hasHook(PluginHookKind.RESPONSE_VISUAL, assistant)
                 var lastUiEmitNanos = 0L
                 generateInternal(
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
+                    lastUiEmitNanosGetter = { lastUiEmitNanos },
                     onUpdateMessages = { updated, forceEmit ->
-                        messages = updated.transforms(
-                            transformers = outputTransformers,
-                            context = context,
-                            model = model,
-                            assistant = assistant,
-                            settings = settings,
-                            pluginCtx = curCtx,
-                        )
-                        val uiEmitIntervalNanos = streamingUiEmitIntervalNanos(estimateStreamingUiChars(messages))
-                        val nowNanos = System.nanoTime()
-                        if (forceEmit || uiEmitIntervalNanos == 0L || nowNanos - lastUiEmitNanos >= uiEmitIntervalNanos) {
-                            lastUiEmitNanos = nowNanos
-                            val visual = messages.visualTransforms(
+                        messages = updated.transformSliceFrom(stepStartIndex) { tail ->
+                            tail.transforms(
                                 transformers = outputTransformers,
                                 context = context,
                                 model = model,
                                 assistant = assistant,
                                 settings = settings,
                                 pluginCtx = curCtx,
-                            ).let { vm -> pluginBridge.responseVisual(vm, assistant, curCtx) }
+                            )
+                        }
+                        val uiEmitIntervalNanos = streamingUiEmitIntervalNanos(estimateStreamingUiChars(messages))
+                        val nowNanos = System.nanoTime()
+                        if (forceEmit || uiEmitIntervalNanos == 0L || nowNanos - lastUiEmitNanos >= uiEmitIntervalNanos) {
+                            lastUiEmitNanos = nowNanos
+                            val visual = messages.transformSliceFrom(stepStartIndex) { tail ->
+                                tail.visualTransforms(
+                                    transformers = outputTransformers,
+                                    context = context,
+                                    model = model,
+                                    assistant = assistant,
+                                    settings = settings,
+                                    pluginCtx = curCtx,
+                                )
+                            }.let { vm ->
+                                if (hasResponseVisualHook) pluginBridge.responseVisual(vm, assistant, curCtx) else vm
+                            }
                             emit(GenerationChunk.Messages(visual))
                         }
                     },
@@ -259,22 +283,28 @@ class GenerationLoop(
                     workspaceCwd = workspaceCwd,
                     pluginCtx = curCtx,
                 )
-                messages = messages.visualTransforms(
-                    transformers = outputTransformers,
-                    context = context,
-                    model = model,
-                    assistant = assistant,
-                    settings = settings,
-                    pluginCtx = curCtx,
-                ).let { vm -> pluginBridge.responseVisual(vm, assistant, curCtx) }
-                messages = messages.onGenerationFinish(
-                    transformers = outputTransformers,
-                    context = context,
-                    model = model,
-                    assistant = assistant,
-                    settings = settings,
-                    pluginCtx = curCtx,
-                )
+                messages = messages.transformSliceFrom(stepStartIndex) { tail ->
+                    tail.visualTransforms(
+                        transformers = outputTransformers,
+                        context = context,
+                        model = model,
+                        assistant = assistant,
+                        settings = settings,
+                        pluginCtx = curCtx,
+                    )
+                }.let { vm ->
+                    if (hasResponseVisualHook) pluginBridge.responseVisual(vm, assistant, curCtx) else vm
+                }
+                messages = messages.transformSliceFrom(stepStartIndex) { tail ->
+                    tail.onGenerationFinish(
+                        transformers = outputTransformers,
+                        context = context,
+                        model = model,
+                        assistant = assistant,
+                        settings = settings,
+                        pluginCtx = curCtx,
+                    )
+                }
                 messages = pluginBridge.responseFinish(messages, assistant, curCtx)
                 messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
                     finishedAt = Clock.System.now()
@@ -307,6 +337,7 @@ class GenerationLoop(
                 // 不再执行新的工具调用，剥离未执行的悬挂工具块以保持会话历史合法并结束本轮
                 if (hasCustomStepLimit && stepIndex >= maxToolRounds) {
                     Log.i(TAG, "generateText: tool step limit ($maxToolRounds) reached, stopping further tool calls")
+                    runCatching { onStepLimitReached?.invoke() }
                     val lastMsg = messages.last()
                     val cleanedParts = lastMsg.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted }
                     val finalParts = if (cleanedParts.any { it is UIMessagePart.Text && it.text.isNotBlank() }) {
@@ -413,10 +444,30 @@ class GenerationLoop(
             // 工具执行期间的中间状态（插件 ctx.progress / ctx.askUser）只写入这里，由下方循环在
             // 生成流程自身的协程里 emit：flow {} 不允许从其他协程（工具的 async / launch、插件运行时）发射
             val liveUpdates = Channel<List<UIMessage>>(Channel.CONFLATED)
+
+            // 单个工具调用一完成就把结果并入消息并立刻落库：不等整批，避免一个卡住拖死同批其他调用，
+            // 也保证被取消的调用同样留下明确结果。整段在 NonCancellable 里跑，取消来了也要写完。
+            suspend fun publishToolResult(finishedTool: UIMessagePart.Tool) {
+                val snapshot = withContext(NonCancellable) {
+                    progressMutex.withLock {
+                        val lastMsg = messages.last()
+                        val newParts = lastMsg.parts.map { p ->
+                            if (p is UIMessagePart.Tool && p.toolCallId == finishedTool.toolCallId) finishedTool else p
+                        }
+                        messages = messages.dropLast(1) + lastMsg.copy(parts = newParts)
+                        messages
+                    }
+                }
+                val checkpoint = onToolCheckpoint
+                if (checkpoint != null) {
+                    withContext(NonCancellable) { checkpoint(snapshot) }
+                }
+            }
+
             val executedTools = coroutineScope {
                 val toolJobs = toolsToProcess.map { tool ->
                     async(start = CoroutineStart.UNDISPATCHED) {
-                        when (tool.approvalState) {
+                        val finishedTool: UIMessagePart.Tool? = when (tool.approvalState) {
                             is ToolApprovalState.Denied -> {
                                 val reason = (tool.approvalState as ToolApprovalState.Denied).reason
                                 tool.copy(
@@ -549,59 +600,84 @@ class GenerationLoop(
                                             )
                                         )
                                     }
-                                    val redacted = if (useSecretAlias) {
-                                        rawResult.map { part ->
-                                            me.rerere.rikkahub.data.secret.SecretKeySanitizer.redactMessagePart(part, settings.secretKeys)
+                                    // 工具已经返回（被取消的终端调用也会返回「已取消 + 快照」）：
+                                    // 后处理放进 NonCancellable，避免取消正好落在这里把结果丢掉
+                                    withContext(NonCancellable) {
+                                        val redacted = if (useSecretAlias) {
+                                            rawResult.map { part ->
+                                                me.rerere.rikkahub.data.secret.SecretKeySanitizer.redactMessagePart(part, settings.secretKeys)
+                                            }
+                                        } else {
+                                            rawResult
                                         }
-                                    } else {
-                                        rawResult
-                                    }
-                                    val afterHookRaw = pluginBridge.toolAfter(tool, rawArgs, redacted, assistant, toolCtx)
-                                    val afterHook = if (useSecretAlias) {
-                                        afterHookRaw.map { part ->
-                                            me.rerere.rikkahub.data.secret.SecretKeySanitizer.redactMessagePart(part, settings.secretKeys)
+                                        val afterHookRaw = pluginBridge.toolAfter(tool, rawArgs, redacted, assistant, toolCtx)
+                                        val afterHook = if (useSecretAlias) {
+                                            afterHookRaw.map { part ->
+                                                me.rerere.rikkahub.data.secret.SecretKeySanitizer.redactMessagePart(part, settings.secretKeys)
+                                            }
+                                        } else {
+                                            afterHookRaw
                                         }
-                                    } else {
-                                        afterHookRaw
+                                        // 仅展示部件（插件 display / MCP _meta.rikka/display）移入 metadata，不发给模型
+                                        val (displayOnly, result) = afterHook.partition {
+                                            (it.metadata?.get(DISPLAY_ONLY_PART_KEY) as? JsonPrimitive)?.content == "true"
+                                        }
+                                        val toolMetadata = if (displayOnly.isEmpty()) tool.metadata else JsonObject(
+                                            (tool.metadata ?: JsonObject(emptyMap())) + (TOOL_DISPLAY_PARTS_KEY to JsonArray(
+                                                displayOnly.map { json.encodeToJsonElement(UIMessagePart.serializer(), it) }
+                                            ))
+                                        )
+                                        val hasShellAccess = tools.any { it.name == "workspace_write_file" || it.name == "workspace_edit_file" }
+                                        tool.copy(
+                                            output = maybeTruncateToolOutput(tool, result.ifEmpty { listOf(UIMessagePart.Text("")) }, hasShellAccess),
+                                            finishedAt = Clock.System.now(),
+                                            metadata = toolMetadata,
+                                        )
                                     }
-                                    // 仅展示部件（插件 display / MCP _meta.rikka/display）移入 metadata，不发给模型
-                                    val (displayOnly, result) = afterHook.partition {
-                                        (it.metadata?.get(DISPLAY_ONLY_PART_KEY) as? JsonPrimitive)?.content == "true"
-                                    }
-                                    val toolMetadata = if (displayOnly.isEmpty()) tool.metadata else JsonObject(
-                                        (tool.metadata ?: JsonObject(emptyMap())) + (TOOL_DISPLAY_PARTS_KEY to JsonArray(
-                                            displayOnly.map { json.encodeToJsonElement(UIMessagePart.serializer(), it) }
-                                        ))
-                                    )
-                                    val hasShellAccess = tools.any { it.name == "workspace_write_file" || it.name == "workspace_edit_file" }
-                                    tool.copy(
-                                        output = maybeTruncateToolOutput(tool, result.ifEmpty { listOf(UIMessagePart.Text("")) }, hasShellAccess),
-                                        finishedAt = Clock.System.now(),
-                                        metadata = toolMetadata,
-                                    )
-                                }.getOrElse {
-                                    if (it is CancellationException) throw it
-                                    it.printStackTrace()
-                                    val rawErrText = buildString {
-                                        append("[${it.javaClass.name}] ${it.message}")
-                                        append("\n${it.stackTraceToString()}")
-                                    }
-                                    val safeErrText = settings.redactSecretKeyValues(rawErrText, useSecretAlias)
-                                    tool.copy(
-                                        output = listOf(
-                                            UIMessagePart.Text(
-                                                json.encodeToString(
-                                                    buildJsonObject {
-                                                        put("error", JsonPrimitive(safeErrText))
-                                                    }
+                                }.getOrElse { error ->
+                                    if (error is CancellationException) {
+                                        // 工具调用被取消：仍然给出明确结果（而不是把这次调用丢成「没有结果」等后台收尾去补）
+                                        tool.copy(
+                                            output = listOf(
+                                                UIMessagePart.Text(
+                                                    json.encodeToString(
+                                                        buildJsonObject {
+                                                            put("status", JsonPrimitive("cancelled"))
+                                                            put(
+                                                                "error",
+                                                                JsonPrimitive("Tool call was cancelled before it finished.")
+                                                            )
+                                                        }
+                                                    )
                                                 )
-                                            )
-                                        ),
-                                        finishedAt = Clock.System.now(),
-                                    )
+                                            ),
+                                            finishedAt = Clock.System.now(),
+                                        )
+                                    } else {
+                                        Log.w(TAG, "tool execution failed: ${error.javaClass.simpleName}", error)
+                                        val rawErrText = buildString {
+                                            append("[${error.javaClass.name}] ${error.message}")
+                                            append("\n${error.stackTraceToString()}")
+                                        }
+                                        val safeErrText = settings.redactSecretKeyValues(rawErrText, useSecretAlias)
+                                        tool.copy(
+                                            output = listOf(
+                                                UIMessagePart.Text(
+                                                    json.encodeToString(
+                                                        buildJsonObject {
+                                                            put("error", JsonPrimitive(safeErrText))
+                                                        }
+                                                    )
+                                                )
+                                            ),
+                                            finishedAt = Clock.System.now(),
+                                        )
+                                    }
                                 }
                             }
                         }
+                        if (finishedTool != null) publishToolResult(finishedTool)
+                        finishedTool
                     }
                 }
                 val allToolsDone = async { toolJobs.awaitAll() }
@@ -623,6 +699,10 @@ class GenerationLoop(
             // Update last message with executed tools (NOT create TOOL message)
             val lastMessage = messages.last()
             val reachedStepLimitNow = hasCustomStepLimit && (stepIndex + 1 >= maxToolRounds)
+            if (reachedStepLimitNow) {
+                // 已用完本轮允许的最后一次工具调用：模型接下来只能总结，不能再调工具 —— 同样算「这一轮没干完」
+                runCatching { onStepLimitReached?.invoke() }
+            }
             val lastExecutedToolId = executedTools.lastOrNull()?.toolCallId
             val updatedParts = lastMessage.parts.map { part ->
                 if (part is UIMessagePart.Tool) {
@@ -682,6 +762,7 @@ class GenerationLoop(
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
+        lastUiEmitNanosGetter: () -> Long = { 0L },
         onUpdateMessages: suspend (messages: List<UIMessage>, forceEmit: Boolean) -> Unit,
         transformers: List<MessageTransformer>,
         model: Model,
@@ -774,6 +855,7 @@ class GenerationLoop(
             },
             sessionId = (conversationId ?: Uuid.random()).toString(),
         ).let { pluginBridge.paramsBeforeSend(it, assistant, pluginCtx) }
+        val toolDisplays = tools.mapNotNull { t -> t.display?.let { t.name to it } }.toMap()
         try {
             if (stream) {
                 // 每次重试都从本次模型调用开始前的消息快照重新合并，避免将重试响应
@@ -809,7 +891,7 @@ class GenerationLoop(
                                 val chunks = pluginStream?.process(chunk) ?: listOf(chunk)
                                 var isBoundaryChunk = false
                                 for (c in chunks) {
-                                    attemptMessages = streamChunkHandler.handle(attemptMessages, c)
+                                    attemptMessages = streamChunkHandler.ingest(attemptMessages, c, flush = false)
                                     if (c is me.rerere.ai.ui.StreamChunk.Finish ||
                                         c is me.rerere.ai.ui.StreamChunk.ReasoningEnd ||
                                         c is me.rerere.ai.ui.StreamChunk.TextEnd ||
@@ -818,8 +900,18 @@ class GenerationLoop(
                                         isBoundaryChunk = true
                                     }
                                 }
-                                attemptMessages = applyToolDisplays(attemptMessages, tools)
-                                onUpdateMessages(attemptMessages, isBoundaryChunk)
+                                val uiEmitIntervalNanos = streamingUiEmitIntervalNanos(
+                                    streamChunkHandler.estimateStreamingChars(attemptMessages)
+                                )
+                                val nowNanos = System.nanoTime()
+                                if (isBoundaryChunk ||
+                                    uiEmitIntervalNanos == 0L ||
+                                    nowNanos - lastUiEmitNanosGetter() >= uiEmitIntervalNanos
+                                ) {
+                                    attemptMessages = streamChunkHandler.flush(attemptMessages)
+                                    attemptMessages = applyToolDisplaysWithMap(attemptMessages, toolDisplays)
+                                    onUpdateMessages(attemptMessages, isBoundaryChunk)
+                                }
                             } catch (error: CancellationException) {
                                 throw error
                             } catch (error: Throwable) {
@@ -830,11 +922,12 @@ class GenerationLoop(
                         val tail = pluginStream?.end().orEmpty()
                         if (tail.isNotEmpty()) {
                             for (c in tail) {
-                                attemptMessages = streamChunkHandler.handle(attemptMessages, c)
+                                attemptMessages = streamChunkHandler.ingest(attemptMessages, c, flush = false)
                             }
-                            attemptMessages = applyToolDisplays(attemptMessages, tools)
                         }
                         // 流结束时强制刷新一次最终状态，确保节流窗口内最后一个 token 立即呈现
+                        attemptMessages = streamChunkHandler.flush(attemptMessages)
+                        attemptMessages = applyToolDisplaysWithMap(attemptMessages, toolDisplays)
                         onUpdateMessages(attemptMessages, true)
                         messages = attemptMessages
                         break
@@ -875,8 +968,31 @@ class GenerationLoop(
     }
 
     /** 给声明了 display 的工具调用部件写入显示声明（流式期间持续补齐，provider 可能覆盖 metadata）。 */
+    private suspend inline fun List<UIMessage>.transformSliceFrom(
+        startIndex: Int,
+        block: (List<UIMessage>) -> List<UIMessage>,
+    ): List<UIMessage> {
+        val safeStart = startIndex.coerceIn(0, size)
+        if (safeStart == 0) return block(this)
+        if (safeStart >= size) return this
+        val tail = subList(safeStart, size)
+        val transformedTail = block(tail)
+        if (transformedTail === tail || transformedTail == tail) return this
+        val out = ArrayList<UIMessage>(safeStart + transformedTail.size)
+        out.addAll(subList(0, safeStart))
+        out.addAll(transformedTail)
+        return out
+    }
+
     private fun applyToolDisplays(messages: List<UIMessage>, tools: List<Tool>): List<UIMessage> {
         val displays = tools.mapNotNull { t -> t.display?.let { t.name to it } }.toMap()
+        return applyToolDisplaysWithMap(messages, displays)
+    }
+
+    private fun applyToolDisplaysWithMap(
+        messages: List<UIMessage>,
+        displays: Map<String, JsonObject>,
+    ): List<UIMessage> {
         if (displays.isEmpty()) return messages
         val last = messages.lastOrNull() ?: return messages
         var changed = false

@@ -37,6 +37,64 @@ data class UIMessage(
     @Transient
     val isSynthetic: Boolean = false,
 ) {
+    @Transient
+    private var cachedFinishedToolCount: Int = -1
+
+    @Transient
+    private var cachedPendingTools: List<UIMessagePart.Tool>? = null
+
+    fun finishedToolCountCached(): Int {
+        val existing = cachedFinishedToolCount
+        if (existing >= 0) return existing
+        val count = parts.count { part ->
+            (part is UIMessagePart.Tool && part.isExecuted) ||
+                (part is UIMessagePart.ServerTool && part.isFinished)
+        }
+        cachedFinishedToolCount = count
+        return count
+    }
+
+    fun pendingToolsCached(): List<UIMessagePart.Tool> {
+        cachedPendingTools?.let { return it }
+        var list: ArrayList<UIMessagePart.Tool>? = null
+        for (part in parts) {
+            if (part is UIMessagePart.Tool && part.isPending) {
+                if (list == null) list = ArrayList(2)
+                list.add(part)
+            }
+        }
+        val built: List<UIMessagePart.Tool> = list ?: emptyList()
+        cachedPendingTools = built
+        return built
+    }
+
+    fun startsWithTextPrefix(prefix: String): Boolean {
+        if (prefix.isEmpty()) return true
+        var offset = 0
+        var firstSeg = true
+        for (part in parts) {
+            val seg = when (part) {
+                is UIMessagePart.Text -> part.text
+                is UIMessagePart.Tool -> part.displayText() ?: continue
+                else -> continue
+            }
+            if (!firstSeg) {
+                if (offset < prefix.length) {
+                    if (prefix[offset] != '\n') return false
+                    offset++
+                }
+            }
+            firstSeg = false
+            var i = 0
+            while (i < seg.length && offset < prefix.length) {
+                if (seg[i] != prefix[offset]) return false
+                i++
+                offset++
+            }
+            if (offset >= prefix.length) return true
+        }
+        return false
+    }
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->
             when (part) {
@@ -379,6 +437,21 @@ fun UIMessage.finalizeInterruptedParts(
     errorMessage: String = "Generation interrupted before tool execution completed.",
     stripMetadataKeys: Set<String> = emptySet(),
 ): UIMessage {
+    val needsWork = parts.any { part ->
+        when (part) {
+            is UIMessagePart.Reasoning -> part.finishedAt == null
+            is UIMessagePart.ServerTool -> !part.isFinished
+            is UIMessagePart.Tool -> {
+                val hasStripMeta = stripMetadataKeys.isNotEmpty() &&
+                    part.metadata != null &&
+                    stripMetadataKeys.any { it in part.metadata!! }
+                hasStripMeta || !part.isExecuted || (part.startedAt != null && part.finishedAt == null)
+            }
+            else -> false
+        }
+    }
+    if (!needsWork) return this
+
     val now = Clock.System.now()
     val updatedParts = parts.mapNotNull { part ->
         when (part) {

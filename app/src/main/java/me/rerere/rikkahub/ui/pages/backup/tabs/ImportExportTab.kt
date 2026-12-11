@@ -39,6 +39,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import android.util.Log
+
+private const val TAG = "ImportExportTab"
 
 @Composable
 fun ImportExportTab(
@@ -82,7 +85,7 @@ fun ImportExportTab(
                         type = ToastType.Success
                     )
                 }.onFailure { e ->
-                    e.printStackTrace()
+                    Log.w(TAG, "ImportExportTab failed", e)
                     toaster.show(
                         context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error
@@ -163,7 +166,7 @@ fun ImportExportTab(
                     )
                     onShowRestartDialog()
                 }.onFailure { e ->
-                    e.printStackTrace()
+                    Log.w(TAG, "ImportExportTab failed", e)
                     toaster.show(
                         context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error

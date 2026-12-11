@@ -4,9 +4,17 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.TaskPromptDefaults
+import me.rerere.rikkahub.data.model.TaskPromptKind
+import me.rerere.rikkahub.data.model.TaskPromptPreset
 import me.rerere.tts.provider.TTSProviderSetting
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.uuid.Uuid
+
+/** 某个任务当前选中的提示词预设（设置里还没有就现建一个默认的）。 */
+fun Settings.taskPromptPreset(kind: TaskPromptKind): TaskPromptPreset =
+    taskPromptSets.firstOrNull { it.task == kind.id }?.selected
+        ?: TaskPromptDefaults.defaultPreset(kind)
 
 /** 所有提供商都还没有添加模型，视为尚未完成配置。 */
 fun Settings.isNotConfigured() = providers.all { it.models.isEmpty() }

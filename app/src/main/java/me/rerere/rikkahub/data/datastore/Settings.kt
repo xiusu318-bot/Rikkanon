@@ -64,6 +64,25 @@ data class Settings(
     val ocrPrompt: String = DEFAULT_OCR_PROMPT,
     val compressModelId: Uuid = Uuid.random(),
     val compressPrompt: String = DEFAULT_COMPRESS_PROMPT,
+    // 各任务（标题 / 建议词 / 翻译 / OCR / 三种压缩）的提示词预设；为空时由 normalized() 从上面的单字符串迁移
+    val taskPromptSets: List<me.rerere.rikkahub.data.model.TaskPromptSet> = emptyList(),
+    // ---- 压缩设置 ----
+    // 默认保持老压缩；文档式 / 段落式需要用户自己开
+    val compressMode: CompressMode = CompressMode.LEGACY,
+    // 压缩模型选「使用对话模型」：不转换成 XML，直接顺承对话（上下文内压缩）
+    val compressUseChatModel: Boolean = false,
+    // 老压缩提示词里的目标 token（原先在压缩对话框里选，现在挪到设置）
+    val compressTargetTokens: Int = 2000,
+    // 文档式：文档数量（0 = 留空，模型自己决定）
+    val compressDocMinCount: Int = 0,
+    val compressDocMaxCount: Int = 0,
+    // 文档式：单份文档的 token 上下限（0 = 留空，模型自己决定；超出范围会报错让模型重写）
+    val compressDocMinTokens: Int = 0,
+    val compressDocMaxTokens: Int = 0,
+    // 文档式：最多允许多少次「写文档」工具调用，超过就用已保存的文档并报错告知用户
+    val compressMaxToolCalls: Int = 12,
+    // 段落式：每段多少条消息
+    val compressSegmentMessages: Int = 64,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
     val assistants: List<Assistant> = DEFAULT_ASSISTANTS,
@@ -98,6 +117,25 @@ data class Settings(
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val sponsorAlertDismissedAt: Int = 0,
+
+    // ---- 启动健康度与逃生出口（全部可在设置里单独关掉）----
+    // 这些值会被镜像进独立的 escape_hatch SharedPreferences：启动时 SettingsStore 还不存在，
+    // 而且设置文件本身可能已经损坏，逃生出口不能依赖 DataStore。
+    val enableLaunchGuard: Boolean = true,
+    // 看门狗默认关闭：纯诊断，只记录卡顿次数和时长供查看，不影响坏启动判定。
+    val launchGuardWatchdog: Boolean = false,
+    val launchGuardAutoMinimalMode: Boolean = true,
+    val launchGuardStallTimeoutSec: Int = 10,
+    val launchGuardBadLaunchThreshold: Int = 2,
+
+    // ---- 子代理面板 / 抽屉的折叠状态（纯显示偏好，不影响任何派发与完成判定）----
+    // 默认全部折叠：子代理多了以后铺开整棵树会把聊天区挤没。
+    // 顶栏面板里「展开了哪些父会话的嵌套子代理」：空集合 = 全部折叠。
+    val subAgentPanelExpandedNestedIds: Set<Uuid> = emptySet(),
+    // 顶栏面板里「空闲 / 已结束」区是否展开：默认折叠，只显示活跃与失败的。
+    val subAgentPanelShowInactive: Boolean = false,
+    // 抽屉里「展开了哪些子代理的嵌套子代理」：空集合 = 全部折叠。
+    val subAgentDrawerExpandedNestedIds: Set<Uuid> = emptySet(),
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储

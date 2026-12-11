@@ -32,6 +32,9 @@ import me.rerere.rikkahub.ui.pages.backup.components.BackupFilesSheet
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupLayout
 import me.rerere.rikkahub.ui.pages.backup.components.RemoteBackupStatus
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
+import android.util.Log
+
+private const val TAG = "WebDavTab"
 
 @Composable
 fun WebDavTab(
@@ -63,7 +66,7 @@ fun WebDavTab(
                         type = ToastType.Success
                     )
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.w(TAG, "updateWebDavConfig failed", e)
                     toaster.show(
                         context.getString(
                             R.string.backup_page_connection_failed,
@@ -85,7 +88,7 @@ fun WebDavTab(
                         type = ToastType.Success
                     )
                 }.onFailure {
-                    it.printStackTrace()
+                    Log.w(TAG, "updateWebDavConfig failed", it)
                     toaster.show(
                         it.message ?: context.getString(R.string.backup_page_unknown_error),
                         type = ToastType.Error
@@ -190,7 +193,7 @@ fun WebDavTab(
                         )
                         vm.loadBackupFileItems()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        Log.w(TAG, "updateWebDavConfig failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_delete_failed,
@@ -213,7 +216,7 @@ fun WebDavTab(
                         showBackupFiles = false
                         onShowRestartDialog()
                     }.onFailure { err ->
-                        err.printStackTrace()
+                        Log.w(TAG, "updateWebDavConfig failed", err)
                         toaster.show(
                             context.getString(
                                 R.string.backup_page_restore_failed,

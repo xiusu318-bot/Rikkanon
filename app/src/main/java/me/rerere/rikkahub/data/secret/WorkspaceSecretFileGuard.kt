@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.data.secret
 
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -31,8 +37,12 @@ import kotlin.coroutines.CoroutineContext
  */
 object WorkspaceSecretFileGuard {
 
+    private const val TAG = "WorkspaceSecretFileGuard"
     private const val MAX_CHECK_FILE_BYTES = 512L * 1024L
     private const val MAX_INCREMENTAL_SCAN_FILES = 2_000
+
+    /** 调用被取消后，把「把变动文件洗回代名词」的收尾放到这里继续完成，不挡住取消返回。 */
+    private val scrubScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val IGNORED_DIR_SEGMENTS = setOf(
         ".git",
@@ -175,7 +185,7 @@ object WorkspaceSecretFileGuard {
             block()
         } finally {
             if (callTouchedSecrets) {
-                withContext(NonCancellable) {
+                val scrub: suspend () -> Unit = {
                     state.mutex.withLock {
                         scrubNewlyModifiedFiles(
                             workspaceId = workspaceId,
@@ -186,6 +196,15 @@ object WorkspaceSecretFileGuard {
                             execEntries = execEntries,
                             trackedOut = state.trackedAliasFiles,
                         )
+                    }
+                }
+                if (currentCoroutineContext().isActive) {
+                    withContext(NonCancellable) { scrub() }
+                } else {
+                    // 调用已被取消：不要用不可取消的收尾挡住取消返回，洗回动作改到后台继续完成
+                    scrubScope.launch {
+                        runCatching { scrub() }
+                            .onFailure { Log.w(TAG, "background scrubNewlyModifiedFiles failed", it) }
                     }
                 }
             }

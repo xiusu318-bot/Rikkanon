@@ -35,6 +35,19 @@ internal val PLUGIN_BOOTSTRAP_JS = """
     sync("register", { kind: kind, id: id, meta: meta === undefined ? null : meta });
     return id;
   };
+  // 注销一条注册。register / registerMethods 返回的 id 都能用。
+  // registerMethods 把方法存成 id + ":" + name，所以前缀匹配的键要一起清掉，否则方法残留在 handlers 里。
+  const unregister = (id) => {
+    if (typeof id !== "string" || id.length === 0) throw new TypeError("off: id is required");
+    let found = false;
+    Object.keys(handlers).forEach((k) => {
+      if (k === id || k.indexOf(id + ":") === 0) { delete handlers[k]; found = true; }
+    });
+    // 无条件通知宿主：没有 handler 的注册（如 handler-less 的 ui.mount）不在 handlers 里，
+    // 但宿主侧仍然有登记，必须照样删掉。
+    sync("unregister", { id: id });
+    return found;
+  };
   // 多方法注册（provider / search / tts ...）：方法存为 handlers[id + ":" + name]
   const registerMethods = (kind, def, required, optionalNames) => {
     if (!def || typeof def.name !== "string" || def.name.length === 0) throw new TypeError(kind + ".name is required");
@@ -95,6 +108,9 @@ internal val PLUGIN_BOOTSTRAP_JS = """
     },
     on(hook, fn) { return register("hook", { hook: hook }, fn); },
     onUnload(fn) { return register("unload", null, fn); },
+    // 注销上面任何一个 register* / on / onStream / intercept 返回的 id；返回是否真的注销掉了。
+    // 之前只有 ui.unmount 能注销，hook 类监听一旦注册就挂到插件卸载为止。
+    off(id) { return unregister(id); },
     registerMacro(name, fn) { return register("macro", { name: name }, fn); },
     // 暴露方法给自己的面板（window.rikka.call）与其他插件调用
     expose(name, fn) {
@@ -215,7 +231,7 @@ internal val PLUGIN_BOOTSTRAP_JS = """
         if (!partialSpec || typeof partialSpec !== "object") throw new TypeError("ui.update: partialSpec must be an object");
         sync("ui.update", { id: id, spec: partialSpec });
       },
-      unmount(id) { delete handlers[id]; sync("unregister", { id: id }); },
+      unmount(id) { unregister(id); },
       // 打开插件自带的 HTML 面板：presentation = page | sheet | dialog | floating
       open(path, options) {
         const opts = options || {};

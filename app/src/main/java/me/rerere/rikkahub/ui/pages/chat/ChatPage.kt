@@ -3,7 +3,9 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.data.model.allChildConversationIds
+import me.rerere.rikkahub.data.model.hierarchicalSubAgentLabel
 import me.rerere.rikkahub.data.model.resolveLogicalSubAgentId
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.ui.components.DotLoading
@@ -107,6 +111,7 @@ import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSession
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalTab
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalTabInfo
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.SubAgentState
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.FilesPickerSheet
@@ -361,6 +366,7 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val latestConversation by androidx.compose.runtime.rememberUpdatedState(conversation)
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
@@ -468,7 +474,7 @@ private fun ChatPageContent(
                         vm.handleMessageSend(inputState.getContents())
                         scope.launch {
                             delay(100.milliseconds)
-                            chatListState.scrollToItem(conversation.currentMessages.size + 5)
+                            chatListState.scrollToItem(latestConversation.currentMessages.size + 5)
                         }
                     }
                     inputState.clearInput()
@@ -483,7 +489,7 @@ private fun ChatPageContent(
                 } else {
                     vm.handleMessageSend(content = inputState.getContents(), answer = false)
                     scope.launch {
-                        chatListState.scrollToItem(conversation.currentMessages.size + 5)
+                        chatListState.scrollToItem(latestConversation.currentMessages.size + 5)
                     }
                 }
                 inputState.clearInput()
@@ -833,8 +839,8 @@ private fun ChatFilesPickerSheet(
         assistant = assistant,
         chatModel = chatModel,
         mcpManager = vm.mcpManager,
-        onCompressContext = { additionalPrompt, targetTokens, keepRecentMessages ->
-            vm.handleCompressContext(additionalPrompt, targetTokens, keepRecentMessages)
+        onCompressContext = { additionalPrompt, keepRecentMessages ->
+            vm.handleCompressContext(additionalPrompt, keepRecentMessages)
         },
         onUpdateAssistant = vm::updateAssistant,
         onUpdateConversation = {
@@ -1109,6 +1115,12 @@ private data class SubAgentItemStatus(
     val modelName: String?,
     val isRunning: Boolean,
     val pendingUserApprovalCount: Int,
+    // 1 = 子代理，2 = 嵌套子代理（仅在开启嵌套后出现）
+    val level: Int = 1,
+    // 统一三值判据（含后代 rollup），与主代理侧 conversation_read 总览共用
+    val state: SubAgentState = SubAgentState.Active,
+    // 该条目自己派发的嵌套子代理（level 1 才有）；空表示没有嵌套
+    val nestedIds: List<Uuid> = emptyList(),
 )
 
 /**
@@ -1129,7 +1141,15 @@ private fun TopBarFollowerActions(
     navController: Navigator,
 ) {
     val parentId = conversation.config?.parentConversationId
-    val childIds = remember(conversation) { conversation.allChildConversationIds.toList() }
+    val lastMainToolCount = conversation.messageNodes.lastOrNull()?.currentMessage?.finishedToolCountCached() ?: 0
+    val childIds = remember(
+        conversation.id,
+        conversation.config,
+        conversation.messageNodes.size,
+        lastMainToolCount,
+    ) {
+        conversation.allChildConversationIds.toList()
+    }
     LaunchedEffect(conversation.id, parentId) {
         if (parentId == null) {
             vm.reconcileSubAgents()
@@ -1182,10 +1202,137 @@ private fun TopBarFollowerActions(
         }
     }
 
-    val subAgentItems = remember(
+    // 嵌套子代理（子代理自己派发的子代理）：仅在主代理授权了「再派发」且真的派发过之后才非空
+    val nestedSubIds = remember(childIds, liveRunningConvs, subAgentSummaries) {
+        buildSet {
+            childIds.forEach { childId ->
+                val childConv = liveRunningConvs[childId] ?: subAgentSummaries[childId] ?: return@forEach
+                childConv.allChildConversationIds
+                    .minus(childConv.config?.deletedChildConversationIds.orEmpty())
+                    .forEach { add(it) }
+            }
+        }.toList()
+    }
+    val runningNestedSubIds = remember(nestedSubIds, conversationJobs) {
+        nestedSubIds.filter { it in conversationJobs }
+    }
+    val liveRunningNestedConvs = buildMap<Uuid, Conversation>(runningNestedSubIds.size) {
+        runningNestedSubIds.forEach { nestedSubId ->
+            androidx.compose.runtime.key(nestedSubId) {
+                val nestedSubFlow = remember(nestedSubId) { vm.getSubConversationFlow(nestedSubId) }
+                val nestedSubConv by nestedSubFlow.collectAsStateWithLifecycle()
+                put(nestedSubId, nestedSubConv)
+            }
+        }
+    }
+    var nestedSubSummaries by remember(conversation.id) {
+        mutableStateOf<Map<Uuid, Conversation>>(emptyMap())
+    }
+    LaunchedEffect(nestedSubIds, runningNestedSubIds, showSubAgentPanel, peekingChildId) {
+        nestedSubSummaries = if (nestedSubIds.isEmpty()) {
+            emptyMap()
+        } else {
+            vm.getSubConversationSummaries(nestedSubIds)
+        }
+    }
+
+    fun buildSubAgentItem(
+        id: Uuid,
+        conv: Conversation?,
+        parentConv: Conversation,
+        parentLabel: String?,
+        level: Int,
+        state: SubAgentState,
+        nestedIds: List<Uuid> = emptyList(),
+    ): SubAgentItemStatus {
+        val itemAssistant = if (conv != null) settings.getAssistantOf(conv) else assistant
+        val itemModel = conv?.let { settings.getChatModelOf(it) }
+        val pendingUserApprovalCount = if (conv != null && conv.messageNodes.isNotEmpty()) {
+            var count = 0
+            for (node in conv.messageNodes) {
+                val msg = node.messages.getOrNull(node.selectIndex) ?: continue
+                for (tool in msg.pendingToolsCached()) {
+                    if (itemAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
+                        !itemAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
+                    ) {
+                        count++
+                    }
+                }
+            }
+            count
+        } else {
+            0
+        }
+        val rawTitle = conv?.title?.trim().orEmpty()
+        val baseTitle = when {
+            rawTitle.isBlank() || rawTitle.startsWith("Sub-", ignoreCase = true) ->
+                "子代理-${id.toString().take(4)}"
+            else -> rawTitle
+        }
+        // 层级编号：子代理 sub_1、嵌套子代理 sub_1.1，避免不同父会话下的 sub_1 撞名
+        val logicalId = hierarchicalSubAgentLabel(parentLabel, parentConv.resolveLogicalSubAgentId(id))
+            .takeIf { it.startsWith("sub_") }
+        return SubAgentItemStatus(
+            childId = id,
+            logicalId = logicalId,
+            title = baseTitle,
+            assistantName = itemAssistant.name.ifBlank { "默认助手" },
+            modelName = itemModel?.displayName,
+            isRunning = id in conversationJobs,
+            pendingUserApprovalCount = pendingUserApprovalCount,
+            level = level,
+            state = state,
+            nestedIds = nestedIds,
+        )
+    }
+
+    // 统一三值判据（含后代 rollup）：与主代理侧 conversation_read 总览走同一个 ChatService 实现。
+    // 判据是 suspend 的（可能需要读库），所以单独用 LaunchedEffect 算，不塞进下面的 remember。
+    var subAgentStates by remember(conversation.id) { mutableStateOf<Map<Uuid, SubAgentState>>(emptyMap()) }
+    LaunchedEffect(
+        childIds,
+        nestedSubIds,
+        liveRunningConvs,
+        subAgentSummaries,
+        liveRunningNestedConvs,
+        nestedSubSummaries,
+        conversationJobs,
+    ) {
+        val states = mutableMapOf<Uuid, SubAgentState>()
+        childIds.forEach { childId ->
+            states[childId] = vm.getSubAgentTreeState(
+                childId,
+                liveRunningConvs[childId] ?: subAgentSummaries[childId],
+                nestedSubSummaries,
+            )
+        }
+        // 嵌套最多到父子孙三层，嵌套子代理自己不会再有后代
+        nestedSubIds.forEach { nestedSubId ->
+            states[nestedSubId] = vm.getSubAgentTreeState(
+                nestedSubId,
+                liveRunningNestedConvs[nestedSubId] ?: nestedSubSummaries[nestedSubId],
+            )
+        }
+        subAgentStates = states
+    }
+
+    // 嵌套子代理按「它的直接父」分组：展开后要紧跟父卡片，而不是像以前那样全堆在列表末尾
+    val nestedIdsByParent = remember(nestedSubIds, liveRunningNestedConvs, nestedSubSummaries) {
+        buildMap<Uuid, MutableList<Uuid>> {
+            nestedSubIds.forEach { nestedSubId ->
+                val parentId = (liveRunningNestedConvs[nestedSubId] ?: nestedSubSummaries[nestedSubId])
+                    ?.config?.parentConversationId ?: return@forEach
+                getOrPut(parentId) { mutableListOf() }.add(nestedSubId)
+            }
+        }
+    }
+
+    val rootSubAgentItems = remember(
         childIds,
         liveRunningConvs,
         subAgentSummaries,
+        nestedIdsByParent,
+        subAgentStates,
         conversationJobs,
         settings,
         mcpServerNameToId,
@@ -1193,45 +1340,51 @@ private fun TopBarFollowerActions(
         assistant,
     ) {
         childIds.map { childId ->
-            val childConv = liveRunningConvs[childId] ?: subAgentSummaries[childId]
-            val isRunning = childId in conversationJobs
-            val childAssistant = if (childConv != null) {
-                settings.getAssistantOf(childConv)
-            } else {
-                assistant
-            }
-            val childModel = childConv?.let { settings.getChatModelOf(it) }
-            val pendingUserApprovalCount = if (childConv != null && childConv.messageNodes.isNotEmpty()) {
-                childConv.currentMessages
-                    .flatMap { it.parts }
-                    .filterIsInstance<UIMessagePart.Tool>()
-                    .count { tool ->
-                        tool.isPending && (
-                            childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
-                                !childAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
-                            )
-                    }
-            } else {
-                0
-            }
-            val rawTitle = childConv?.title?.trim().orEmpty()
-            val baseTitle = when {
-                rawTitle.isBlank() || rawTitle.startsWith("Sub-", ignoreCase = true) ->
-                    "子代理-${childId.toString().take(4)}"
-                else -> rawTitle
-            }
-            val logicalId = conversation.resolveLogicalSubAgentId(childId).takeIf { it.startsWith("sub_") }
-            SubAgentItemStatus(
-                childId = childId,
-                logicalId = logicalId,
-                title = baseTitle,
-                assistantName = childAssistant.name.ifBlank { "默认助手" },
-                modelName = childModel?.displayName,
-                isRunning = isRunning,
-                pendingUserApprovalCount = pendingUserApprovalCount,
+            buildSubAgentItem(
+                id = childId,
+                conv = liveRunningConvs[childId] ?: subAgentSummaries[childId],
+                parentConv = conversation,
+                parentLabel = null,
+                level = 1,
+                state = subAgentStates[childId] ?: SubAgentState.Active,
+                nestedIds = nestedIdsByParent[childId].orEmpty(),
             )
         }
     }
+
+    val nestedSubAgentItems = remember(
+        nestedIdsByParent,
+        liveRunningConvs,
+        subAgentSummaries,
+        liveRunningNestedConvs,
+        nestedSubSummaries,
+        subAgentStates,
+        conversationJobs,
+        settings,
+        mcpServerNameToId,
+        conversation.config,
+        assistant,
+    ) {
+        nestedIdsByParent.mapValues { (parentId, ids) ->
+            val parentConv = liveRunningConvs[parentId] ?: subAgentSummaries[parentId]
+                ?: return@mapValues emptyList()
+            ids.mapNotNull { nestedSubId ->
+                val nestedSubConv = liveRunningNestedConvs[nestedSubId] ?: nestedSubSummaries[nestedSubId]
+                buildSubAgentItem(
+                    id = nestedSubId,
+                    conv = nestedSubConv,
+                    parentConv = parentConv,
+                    parentLabel = conversation.resolveLogicalSubAgentId(parentId).takeIf { it.startsWith("sub_") },
+                    level = 2,
+                    state = subAgentStates[nestedSubId] ?: SubAgentState.Active,
+                )
+            }
+        }
+    }
+
+    // 需要你 / 还没干完的（活跃 + 失败）与已经正常结束的分开摆；后者默认折起来
+    val activeSubAgentItems = rootSubAgentItems.filter { it.state != SubAgentState.Done }
+    val inactiveSubAgentItems = rootSubAgentItems.filter { it.state == SubAgentState.Done }
 
     LaunchedEffect(childIds.size) {
         if (childIds.isEmpty()) {
@@ -1430,14 +1583,36 @@ private fun TopBarFollowerActions(
             }
         }
 
-        if (subAgentItems.isNotEmpty()) {
-            val runningCount = subAgentItems.count { it.isRunning }
-            val pendingApprovalSubAgents = subAgentItems.count { it.pendingUserApprovalCount > 0 }
+        if (rootSubAgentItems.isNotEmpty()) {
+            val runningCount = activeSubAgentItems.count { it.isRunning }
+            val pendingApprovalSubAgents = activeSubAgentItems.count { it.pendingUserApprovalCount > 0 }
+            val expandedNestedIds = settings.subAgentPanelExpandedNestedIds
+            val showInactive = settings.subAgentPanelShowInactive
+            val toggleNested: (Uuid) -> Unit = { childId ->
+                vm.updateSettings { s ->
+                    s.copy(
+                        subAgentPanelExpandedNestedIds = if (childId in s.subAgentPanelExpandedNestedIds) {
+                            s.subAgentPanelExpandedNestedIds - childId
+                        } else {
+                            s.subAgentPanelExpandedNestedIds + childId
+                        }
+                    )
+                }
+            }
+            val peek: (Uuid) -> Unit = { childId ->
+                showSubAgentPanel = false
+                peekingChildId = childId
+            }
+            val openFullPage: (Uuid) -> Unit = { childId ->
+                showSubAgentPanel = false
+                navigateToChatPage(navController, chatId = childId)
+            }
             Box {
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = when {
-                        pendingApprovalSubAgents > 0 -> MaterialTheme.colorScheme.errorContainer
+                        // 待你审批是「轮到你了」不是「出错了」：用琥珀色，不用 errorContainer
+                        pendingApprovalSubAgents > 0 -> MaterialTheme.extendColors.orange6.copy(alpha = 0.22f)
                         runningCount > 0 -> MaterialTheme.colorScheme.primaryContainer
                         else -> MaterialTheme.colorScheme.surfaceContainerHigh
                     },
@@ -1456,30 +1631,39 @@ private fun TopBarFollowerActions(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.error)
+                                        .background(MaterialTheme.extendColors.orange6)
                                 )
                             }
                             runningCount > 0 -> {
-                                DotLoading(size = 8.dp)
+                                DotLoading(
+                                    size = 8.dp,
+                                    color = MaterialTheme.extendColors.green6,
+                                    animationDuration = 1000,
+                                )
                             }
                             else -> {
+                                // 空心环 = 这个位置没人在跑。用形状而不是灰色实心点，避免「灯灭了」的观感
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.extendColors.green6)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                            shape = CircleShape,
+                                        )
                                 )
                             }
                         }
+                        // 只数「还需要你 / 还没干完」的；已正常结束的折在面板底部，不占胶囊
                         Text(
                             text = if (pendingApprovalSubAgents > 0) {
-                                "⚠️ ${subAgentItems.size}"
+                                "⚠️ ${activeSubAgentItems.size}"
                             } else {
-                                "🤖 ${subAgentItems.size}"
+                                "🤖 ${activeSubAgentItems.size}"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
-                                pendingApprovalSubAgents > 0 -> MaterialTheme.colorScheme.onErrorContainer
+                                pendingApprovalSubAgents > 0 -> MaterialTheme.colorScheme.onSurface
                                 runningCount > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
                                 else -> MaterialTheme.colorScheme.onSurface
                             },
@@ -1505,12 +1689,13 @@ private fun TopBarFollowerActions(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "🤖 子代理 (${subAgentItems.size})",
+                            text = "🤖 子代理 (${activeSubAgentItems.size})",
                             style = MaterialTheme.typography.titleSmall,
                         )
                         val summaryText = when {
                             pendingApprovalSubAgents > 0 -> "⚠️ $pendingApprovalSubAgents 个待审批"
                             runningCount > 0 -> "$runningCount 个运行中"
+                            activeSubAgentItems.isEmpty() -> "全部已结束"
                             else -> "点击卡片窥屏"
                         }
                         Text(
@@ -1524,155 +1709,55 @@ private fun TopBarFollowerActions(
                         )
                     }
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-                    subAgentItems.forEach { item ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = when {
-                                item.pendingUserApprovalCount > 0 ->
-                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
-                                item.isRunning ->
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                else ->
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
+                    activeSubAgentItems.forEach { item ->
+                        SubAgentPanelCard(
+                            item = item,
+                            nestedItems = nestedSubAgentItems[item.childId].orEmpty(),
+                            nestedExpanded = item.childId in expandedNestedIds,
+                            onToggleNested = toggleNested,
+                            onPeek = peek,
+                            onOpenFullPage = openFullPage,
+                            onStop = { vm.stopSubAgent(it) },
+                            onDelete = { vm.deleteSubAgent(it) },
+                        )
+                    }
+                    if (inactiveSubAgentItems.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .clickable {
-                                    showSubAgentPanel = false
-                                    peekingChildId = item.childId
-                                },
+                                    vm.updateSettings { it.copy(subAgentPanelShowInactive = !it.subAgentPanelShowInactive) }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (item.isRunning) {
-                                        DotLoading(size = 8.dp)
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (item.pendingUserApprovalCount > 0) {
-                                                        MaterialTheme.colorScheme.error
-                                                    } else {
-                                                        MaterialTheme.extendColors.green6
-                                                    }
-                                                )
-                                        )
-                                    }
-                                    if (item.logicalId != null) {
-                                        Surface(
-                                            shape = RoundedCornerShape(4.dp),
-                                            color = MaterialTheme.colorScheme.secondaryContainer,
-                                        ) {
-                                            Text(
-                                                text = item.logicalId,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                        color = if (item.pendingUserApprovalCount > 0) {
-                                            MaterialTheme.colorScheme.onErrorContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    val subMeta = buildString {
-                                        append(item.assistantName)
-                                        if (!item.modelName.isNullOrBlank()) {
-                                            append(" · ${item.modelName}")
-                                        }
-                                        if (item.pendingUserApprovalCount > 0) {
-                                            append(" · ⚠️待审批(${item.pendingUserApprovalCount})")
-                                        }
-                                    }
-                                    Text(
-                                        text = subMeta,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(end = 6.dp),
-                                    )
-
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        if (item.isRunning) {
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.errorContainer,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .clickable { vm.stopSubAgent(item.childId) },
-                                            ) {
-                                                Text(
-                                                    text = "停止",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        }
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = MaterialTheme.colorScheme.secondaryContainer,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .clickable {
-                                                    showSubAgentPanel = false
-                                                    navigateToChatPage(navController, chatId = item.childId)
-                                                },
-                                        ) {
-                                            Text(
-                                                text = "↗ 全屏",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
-                                        }
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .clickable { vm.deleteSubAgent(item.childId) },
-                                        ) {
-                                            Text(
-                                                text = "删除",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
-                                        }
-                                    }
-                                }
+                            Text(
+                                text = if (showInactive) "▾" else "▸",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "空闲 / 已结束 (${inactiveSubAgentItems.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (showInactive) {
+                            inactiveSubAgentItems.forEach { item ->
+                                SubAgentPanelCard(
+                                    item = item,
+                                    nestedItems = nestedSubAgentItems[item.childId].orEmpty(),
+                                    nestedExpanded = item.childId in expandedNestedIds,
+                                    onToggleNested = toggleNested,
+                                    onPeek = peek,
+                                    onOpenFullPage = openFullPage,
+                                    onStop = { vm.stopSubAgent(it) },
+                                    onDelete = { vm.deleteSubAgent(it) },
+                                )
                             }
                         }
                     }
@@ -1687,7 +1772,8 @@ private fun TopBarFollowerActions(
             settings = settings,
             vm = vm,
             onDismiss = { peekingChildId = null },
-            onBackToList = if (subAgentItems.size > 1) {
+            // 「回到列表」只在列表里还有别的东西可看时才有意义：多于一个根，或某个根带嵌套子代理
+            onBackToList = if (rootSubAgentItems.size > 1 || rootSubAgentItems.any { it.nestedIds.isNotEmpty() }) {
                 {
                     peekingChildId = null
                     showSubAgentPanel = true
@@ -1718,6 +1804,245 @@ private fun TopBarFollowerActions(
                 navController.navigate(Screen.WorkspaceTerminal(boundWorkspace.id))
             },
         )
+    }
+}
+
+/**
+ * 顶栏子代理面板里的一张卡片。
+ *
+ * - 折叠态只显示一行标题 + 一行元信息；有嵌套子代理时在 `sub_N` 旁边给 `▸ N` / `▾ N` 开关（默认折叠）。
+ * - 展开后嵌套子代理卡片紧跟在父卡片下方，而不是像以前那样全部堆在列表末尾。
+ * - 单击进窥屏半窗，长按出菜单（进入完整对话 / 删除）；卡片上只留「停止」「全屏」两个非破坏性按钮。
+ * - 回调都带 [Uuid]，这样嵌套层可以复用同一组回调，不需要再往里传 lambda 闭包。
+ */
+@Composable
+private fun SubAgentPanelCard(
+    item: SubAgentItemStatus,
+    nestedItems: List<SubAgentItemStatus>,
+    nestedExpanded: Boolean,
+    onToggleNested: (Uuid) -> Unit,
+    onPeek: (Uuid) -> Unit,
+    onOpenFullPage: (Uuid) -> Unit,
+    onStop: (Uuid) -> Unit,
+    onDelete: (Uuid) -> Unit,
+) {
+    val isFailed = item.state == SubAgentState.Failed
+    var showMenu by remember(item.childId) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = when {
+                    // 待你审批是「轮到你了」：琥珀色；失败才是 error
+                    item.pendingUserApprovalCount > 0 ->
+                        MaterialTheme.extendColors.orange6.copy(alpha = 0.25f)
+                    isFailed ->
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    item.isRunning ->
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    else ->
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .combinedClickable(
+                        // 单击进窥屏半窗；长按才出菜单（与抽屉树状行一致），破坏性操作不再是单击直达
+                        onClick = { onPeek(item.childId) },
+                        onLongClick = { showMenu = true },
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (item.isRunning) {
+                            DotLoading(
+                                size = 8.dp,
+                                color = MaterialTheme.extendColors.green6,
+                                animationDuration = 1000,
+                            )
+                        } else if (item.pendingUserApprovalCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.extendColors.orange6)
+                            )
+                        } else if (isFailed) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.error)
+                            )
+                        } else {
+                            // 空心环 = 没人在跑；用形状区分，避免「灰色实心点 = 灯灭了」的观感
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .border(
+                                        width = 1.5.dp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                        shape = CircleShape,
+                                    )
+                            )
+                        }
+                        if (item.logicalId != null) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = item.logicalId,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        // 折叠开关紧跟 sub_N：层级信息归一组，右边缘只留给操作按钮
+                        if (nestedItems.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onToggleNested(item.childId) },
+                            ) {
+                                Text(
+                                    text = "${if (nestedExpanded) "▾" else "▸"} ${nestedItems.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = if (isFailed) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val subMeta = buildString {
+                            append(item.assistantName)
+                            if (!item.modelName.isNullOrBlank()) {
+                                append(" · ${item.modelName}")
+                            }
+                            if (item.pendingUserApprovalCount > 0) {
+                                append(" · ⚠️待审批(${item.pendingUserApprovalCount})")
+                            }
+                            if (isFailed) {
+                                append(" · ⚠️未完成")
+                            }
+                        }
+                        Text(
+                            text = subMeta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 6.dp),
+                        )
+
+                        // 卡片上只留非破坏性操作：停止可恢复（conversation_send 能把它叫回来），删除不可逆
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (item.isRunning) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onStop(item.childId) },
+                                ) {
+                                    Text(
+                                        text = "停止",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onOpenFullPage(item.childId) },
+                            ) {
+                                Text(
+                                    text = "↗ 全屏",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("进入完整对话 ↗") },
+                    onClick = {
+                        showMenu = false
+                        onOpenFullPage(item.childId)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        showMenu = false
+                        onDelete(item.childId)
+                    },
+                )
+            }
+        }
+
+        if (nestedExpanded) {
+            nestedItems.forEach { nested ->
+                Box(modifier = Modifier.padding(start = 18.dp)) {
+                    SubAgentPanelCard(
+                        item = nested,
+                        // 嵌套最多到父子孙三层，嵌套子代理自己不会再有后代
+                        nestedItems = emptyList(),
+                        nestedExpanded = false,
+                        onToggleNested = onToggleNested,
+                        onPeek = onPeek,
+                        onOpenFullPage = onOpenFullPage,
+                        onStop = onStop,
+                        onDelete = onDelete,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1988,15 +2313,17 @@ private fun SubAgentPeekSheet(
     }
     // 仅筛选出允许【用户审批】的待审批工具（只开主代理审批的工具不对用户弹出审批卡片）
     val userApprovablePendingTools = remember(messages, childAssistant, mcpServerNameToId) {
-        messages
-            .flatMap { it.parts }
-            .filterIsInstance<UIMessagePart.Tool>()
-            .filter { tool ->
-                tool.isPending && (
-                    childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
+        buildList {
+            for (msg in messages) {
+                for (tool in msg.pendingToolsCached()) {
+                    if (childAssistant.requiresSubAgentUserApproval(tool.toolName, mcpServerNameToId) ||
                         !childAssistant.requiresSubAgentAgentApproval(tool, mcpServerNameToId)
-                    )
+                    ) {
+                        add(tool)
+                    }
+                }
             }
+        }
     }
     val peekListState = rememberLazyListState()
 
@@ -2014,63 +2341,63 @@ private fun SubAgentPeekSheet(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // 标题 / 助手 / 状态独占整行：和按钮挤在同一行时会被砍成「[Sub] 嵌套…」「助手: de…」
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = childConv.title.trim().takeIf { it.isNotEmpty() && !it.startsWith("Sub-", ignoreCase = true) }
+                        ?: "子代理-${childId.toString().take(4)}",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append("助手: ${childAssistant.name.ifBlank { "默认助手" }}")
+                        if (childModel != null) append(" · 模型: ${childModel.displayName}")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append(if (isRunning) "🟢 运行中" else "⚪ 已就绪/空闲")
+                        if (!procStatus.isNullOrBlank()) append(" · $procStatus")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            // 按钮单独一行：左侧操作、右侧只放「全屏」，不再挤压标题
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = childConv.title.trim().takeIf { it.isNotEmpty() && !it.startsWith("Sub-", ignoreCase = true) }
-                            ?: "子代理-${childId.toString().take(4)}",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = buildString {
-                            append("助手: ${childAssistant.name.ifBlank { "默认助手" }}")
-                            if (childModel != null) append(" · 模型: ${childModel.displayName}")
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = buildString {
-                            append(if (isRunning) "🟢 运行中" else "⚪ 已就绪/空闲")
-                            if (!procStatus.isNullOrBlank()) append(" · $procStatus")
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                if (onBackToList != null) {
+                    TextButton(onClick = onBackToList) {
+                        Text("← 列表")
+                    }
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                if (isRunning) {
+                    TextButton(onClick = { vm.stopSubAgent(childId) }) {
+                        Text("停止", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        vm.deleteSubAgent(childId)
+                    }
                 ) {
-                    if (onBackToList != null) {
-                        TextButton(onClick = onBackToList) {
-                            Text("⬅ 列表")
-                        }
-                    }
-                    if (isRunning) {
-                        TextButton(onClick = { vm.stopSubAgent(childId) }) {
-                            Text("停止", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                    TextButton(
-                        onClick = {
-                            onDismiss()
-                            vm.deleteSubAgent(childId)
-                        }
-                    ) {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
-                    }
-                    FilledTonalButton(onClick = onOpenFullPage) {
-                        Text("进入完整对话 ↗", style = MaterialTheme.typography.labelSmall)
-                    }
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                FilledTonalButton(onClick = onOpenFullPage) {
+                    Text("全屏 ↗", style = MaterialTheme.typography.labelSmall)
                 }
             }
 

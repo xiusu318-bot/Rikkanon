@@ -49,6 +49,9 @@ import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.modifier.onClick
+import android.util.Log
+
+private const val TAG = "TextArea"
 
 /**
  * A multi-line text input component with a header and file import functionality.
@@ -98,7 +101,7 @@ fun TextArea(
                     state.setTextAndPlaceCursorAtEnd(content)
                     toaster.show(context.getString(R.string.text_area_import_success), type = ToastType.Success)
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.w(TAG, "TextArea failed", e)
                     val errorMessage = e.message ?: context.getString(R.string.text_area_import_failed)
                     onImportError?.invoke(errorMessage) ?: toaster.show(
                         message = errorMessage,

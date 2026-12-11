@@ -23,6 +23,10 @@ import me.rerere.plugin.http.PluginRequestContexts
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.taskPromptPreset
+import me.rerere.rikkahub.data.model.TaskContent
+import me.rerere.rikkahub.data.model.TaskPromptKind
+import me.rerere.rikkahub.data.model.assemble
 import me.rerere.rikkahub.data.plugin.PluginBridge
 import me.rerere.rikkahub.data.plugin.PluginCtx
 import me.rerere.rikkahub.data.plugin.TaskBeforeResult
@@ -68,10 +72,13 @@ class TranslationHandler(
             return@flow
         }
 
-        val defaultPrompt = settings.translatePrompt.applyPlaceholders(
-            "source_text" to sourceText,
-            "target_lang" to targetLanguage.toString(),
+        val assembled = settings.taskPromptPreset(TaskPromptKind.TRANSLATE).assemble(
+            content = TaskContent.Text(sourceText),
+            contentPlaceholder = "{source_text}",
+            placeholders = mapOf("target_lang" to targetLanguage.toString()),
         )
+        // 插件钩子拿到的仍然是一整段文本
+        val defaultPrompt = assembled.joinToString("\n\n") { it.toText() }
         val before = pluginBridge?.taskBeforePrompt("translate", defaultPrompt, extra, ctx)
             ?: TaskBeforeResult.Proceed(defaultPrompt)
         if (before is TaskBeforeResult.ShortCircuit) {
@@ -94,7 +101,7 @@ class TranslationHandler(
         try {
             var latestText = ""
             if (!ModelRegistry.QWEN_MT.match(resolvedModel.modelId)) {
-                var messages = listOf(UIMessage.user(effectivePrompt))
+                var messages = if (effectivePrompt == defaultPrompt) assembled else listOf(UIMessage.user(effectivePrompt))
                 val streamChunkHandler = StreamChunkHandler(resolvedModel)
 
                 providerHandler.streamText(

@@ -52,4 +52,81 @@ class UIMessagePartTest {
         assertEquals(ServerToolStatus.IN_PROGRESS, part.status)
         assertFalse(part.isFinished)
     }
+
+    @Test
+    fun `tool memoizes parsed json without polluting serialized payload`() {
+        val incomplete = UIMessagePart.Tool(
+            toolCallId = "c1",
+            toolName = "workspace_write_file",
+            input = "{\"path\":\"/workspace/a.txt\",\"text\":\"unclosed",
+        )
+        val incompleteJson = incomplete.inputAsJson()
+        assertTrue(incompleteJson.jsonObject.isEmpty())
+        assertTrue(incompleteJson === incomplete.inputAsJson())
+        assertEquals(null, incomplete.outputAsJsonOrNull())
+
+        val executed = UIMessagePart.Tool(
+            toolCallId = "c2",
+            toolName = "workspace_shell",
+            input = "{\"command\":\"echo hi\"}",
+            output = listOf(UIMessagePart.Text("{\"exitCode\":0,\"stdout\":\"hi\"}")),
+        )
+        val in1 = executed.inputAsJson()
+        val in2 = executed.inputAsJson()
+        assertTrue(in1 === in2)
+        assertEquals("echo hi", in1.jsonObject["command"]?.jsonPrimitive?.content)
+
+        val out1 = executed.outputAsJsonOrNull()
+        val out2 = executed.outputAsJsonOrNull()
+        assertTrue(out1 != null && out1 === out2)
+        assertEquals("0", out1?.jsonObject?.get("exitCode")?.jsonPrimitive?.content)
+
+        val encoded = json.encodeToString<UIMessagePart>(executed)
+        val encodedObj = json.parseToJsonElement(encoded).jsonObject
+        assertFalse("cachedInputJson" in encodedObj)
+        assertFalse("cachedOutputJson" in encodedObj)
+    }
+
+    @Test
+    fun `message transient tool and prefix helpers match ground truth`() {
+        val pendingTool = UIMessagePart.Tool(
+            toolCallId = "p1",
+            toolName = "workspace_shell",
+            input = "{}",
+            approvalState = ToolApprovalState.Pending,
+        )
+        val doneTool = UIMessagePart.Tool(
+            toolCallId = "d1",
+            toolName = "workspace_read_file",
+            input = "{}",
+            output = listOf(UIMessagePart.Text("ok")),
+        )
+        val doneServer = UIMessagePart.ServerTool(
+            toolCallId = "s1",
+            toolName = "web_search",
+            status = ServerToolStatus.COMPLETED,
+        )
+        val msg = UIMessage(
+            role = me.rerere.ai.core.MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning("thinking"),
+                UIMessagePart.Text("⚠️ 子代理执行失败: timeout"),
+                pendingTool,
+                doneTool,
+                doneServer,
+            ),
+        )
+
+        assertEquals(2, msg.finishedToolCountCached())
+        assertEquals(2, msg.finishedToolCountCached())
+        assertEquals(listOf(pendingTool), msg.pendingToolsCached())
+        assertTrue(msg.pendingToolsCached() === msg.pendingToolsCached())
+        assertTrue(msg.startsWithTextPrefix("⚠️ 子代理执行失败:"))
+        assertFalse(msg.startsWithTextPrefix("⚠️ 其他前缀"))
+
+        val msgJson = json.encodeToString(msg)
+        val obj = json.parseToJsonElement(msgJson).jsonObject
+        assertFalse("cachedFinishedToolCount" in obj)
+        assertFalse("cachedPendingTools" in obj)
+    }
 }

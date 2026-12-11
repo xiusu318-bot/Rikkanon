@@ -85,6 +85,11 @@ data class PluginCtx(
     val stepIndex: Int? = null,
     val model: Model? = null,
     val workspaceId: Uuid? = null,
+    /**
+     * 本次生成是否挂载了子代理控制工具（主对话恒为 true；子代理仅在被主代理授权「再派发」时为 true；嵌套子代理恒为 false）。
+     * 仅供宿主内部（工具挂载、工作区提示词）判断，不随 [toJson] 暴露给插件。
+     */
+    val canUseSubAgentTools: Boolean = !isSubAgent,
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("task", task)

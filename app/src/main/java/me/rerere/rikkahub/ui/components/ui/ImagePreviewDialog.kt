@@ -31,6 +31,9 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.context.LocalToaster
 import org.koin.compose.koinInject
+import android.util.Log
+
+private const val TAG = "ImagePreviewDialog"
 
 @Composable
 fun ImagePreviewDialog(
@@ -83,7 +86,7 @@ fun ImagePreviewDialog(
                                 toaster.show(message = resources.getString(R.string.image_preview_saved), type = ToastType.Success)
                             }.onFailure {
                                 saving.dismiss()
-                                it.printStackTrace()
+                                Log.w(TAG, "ImagePreviewDialog failed", it)
                                 toaster.show(
                                     message = it.toString(),
                                     type = ToastType.Error

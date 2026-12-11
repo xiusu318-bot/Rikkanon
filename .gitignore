@@ -20,3 +20,6 @@ local.properties
 workspace/src/main/jniLibs/*/libtermux.so
 workspace/src/main/jniLibs/*/libworkspace.so
 terminal/src/main/jniLibs/*/libtermux.so
+
+*.apk.sha256
+github_docs_prep/

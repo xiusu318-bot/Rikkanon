@@ -22,6 +22,10 @@ class TemplateTransformer(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
+        val rawTemplate = ctx.assistant.messageTemplate.trim()
+        if (rawTemplate == "{{ message }}" || rawTemplate == "{{message}}") {
+            return messages
+        }
         val template = engine.getTemplate(ctx.assistant.id.toString())
         val timeZone = TimeZone.currentSystemDefault()
         return messages.map { message ->

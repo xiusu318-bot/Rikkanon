@@ -123,7 +123,7 @@ fun Context.openUrl(url: String) {
             .build()
         intent.launchUrl(this, url.toUri())
     }.onFailure {
-        it.printStackTrace()
+        Log.w(TAG, "openUrl failed", it)
         Toast.makeText(this, "Failed to open URL: $url", Toast.LENGTH_SHORT).show()
     }
 }

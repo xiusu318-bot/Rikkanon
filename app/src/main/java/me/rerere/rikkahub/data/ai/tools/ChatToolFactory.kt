@@ -48,6 +48,9 @@ class ChatToolFactory(
         isSubConversation: Boolean = false,
         parentConversationId: Uuid? = null,
         subAgentCode: String? = null,
+        // 是否允许本次生成挂载子代理控制工具：主对话恒为 true；子代理仅在被主代理授权「再派发」时为 true；嵌套子代理恒为 false。
+        // 默认沿用旧行为：不是子代理就允许
+        canUseSubAgentTools: Boolean = !isSubConversation,
     ): List<Tool> {
         val rawTools = buildList {
             if (assistant.enableMemory) {
@@ -68,8 +71,9 @@ class ChatToolFactory(
             }
 
             if (assistant.enableRecentChatsReference ||
-                (assistant.isSubAgentEnabled && !isSubConversation) ||
-                // 开启「允许把自己作为子代理派发」后，没绑定子代理助手也要能拿到 conversation_send
+                (assistant.isSubAgentEnabled && canUseSubAgentTools) ||
+                // 开启「允许把自己作为子代理派发」后，没绑定子代理助手也要能拿到 conversation_send。
+                // fork 只属于主对话：子代理（哪怕被授权再派发）永远拿不到 fork_context
                 (assistant.subAgentAllowSelfFork && !isSubConversation)
             ) {
                 addAll(
@@ -79,6 +83,7 @@ class ChatToolFactory(
                         currentConversationId = conversationId,
                         chatService = chatService,
                         isSubConversation = isSubConversation,
+                        canActAsParent = canUseSubAgentTools,
                         enableSubAgent = assistant.isSubAgentEnabled,
                         boundSubAgentIds = assistant.effectiveSubAgentIds,
                         settings = settings,
@@ -142,6 +147,7 @@ class ChatToolFactory(
                 subAgentCode = subAgentCode,
                 model = model,
                 workspaceId = assistant.workspaceId,
+                canUseSubAgentTools = canUseSubAgentTools,
             )
             val withPluginTools = builtIn + pluginBridge.createTools(pluginCtx, builtIn.map { it.name }.toSet())
             pluginBridge.filterToolsList(withPluginTools, pluginCtx)

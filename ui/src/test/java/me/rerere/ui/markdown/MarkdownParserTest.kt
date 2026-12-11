@@ -385,4 +385,49 @@ class MarkdownParserTest {
         assertTrue(details.open)
         assertEquals(2, details.children.size)
     }
+
+    @Test
+    fun `streaming incremental parser matches full parse with html box and code fences`() {
+        val sections = buildList {
+            for (i in 1..15) {
+                add("Section $i paragraph with **bold** and `inline` text that grows steadily during streaming. ".repeat(8))
+            }
+            add(
+                """
+                <div style="padding: 12px; border: 1px solid #888; border-radius: 8px;">
+
+                Box paragraph 1.
+
+                Box paragraph 2.
+
+                </div>
+                """.trimIndent()
+            )
+            add(
+                """
+                ```python
+                def compute(x):
+
+                    return x * 2
+                ```
+                """.trimIndent()
+            )
+            for (i in 16..25) {
+                add("Tail section $i with *italic* text and math ${'$'}a + b = c${'$'}. ".repeat(8))
+            }
+        }
+        val fullText = sections.joinToString("\n\n")
+        assertTrue(fullText.length > STREAM_INCREMENTAL_THRESHOLD * 2)
+
+        val incremental = StreamingMarkdownParser()
+        var cursor = 300
+        while (cursor < fullText.length) {
+            incremental.parseIncremental(fullText.substring(0, cursor))
+            cursor += 450
+        }
+        val streamFinal = incremental.parseIncremental(fullText)
+        val expected = parseMarkdown(fullText)
+
+        assertEquals(expected.blocks, streamFinal.blocks)
+    }
 }

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -27,6 +28,8 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
 import java.time.Instant
 import kotlin.uuid.Uuid
+
+private const val TAG = "ConversationRepository"
 
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
@@ -658,7 +661,7 @@ class ConversationRepository(
                                     isFavorite = favoriteNodeIds.contains(nodeId)
                                 )
                             )
-                        }.onFailure { it.printStackTrace() }
+                        }.onFailure { Log.w(TAG, "loadMessageNodes failed", it) }
                     }
                     offset += metas.size
                 }

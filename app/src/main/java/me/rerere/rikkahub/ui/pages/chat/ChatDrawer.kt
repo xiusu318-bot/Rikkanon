@@ -385,6 +385,19 @@ fun ChatDrawerContent(
                     conversations = conversations,
                     conversationJobs = conversationJobs.keys,
                     listState = conversationListState,
+                    drawerExpandedNestedIds = settings.subAgentDrawerExpandedNestedIds,
+                    onToggleDrawerNested = { childId ->
+                        vm.updateSettings { s ->
+                            s.copy(
+                                subAgentDrawerExpandedNestedIds =
+                                    if (childId in s.subAgentDrawerExpandedNestedIds) {
+                                        s.subAgentDrawerExpandedNestedIds - childId
+                                    } else {
+                                        s.subAgentDrawerExpandedNestedIds + childId
+                                    }
+                            )
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -1082,6 +1095,19 @@ private fun rememberDrawerParts(
                         conversations = conversations,
                         conversationJobs = conversationJobs,
                         listState = conversationListState,
+                        drawerExpandedNestedIds = settings.subAgentDrawerExpandedNestedIds,
+                        onToggleDrawerNested = { childId ->
+                            vm.updateSettings { s ->
+                                s.copy(
+                                    subAgentDrawerExpandedNestedIds =
+                                        if (childId in s.subAgentDrawerExpandedNestedIds) {
+                                            s.subAgentDrawerExpandedNestedIds - childId
+                                        } else {
+                                            s.subAgentDrawerExpandedNestedIds + childId
+                                        }
+                                )
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),

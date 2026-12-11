@@ -59,8 +59,11 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.allChildConversationIds
+import me.rerere.rikkahub.data.model.hierarchicalSubAgentLabel
+import me.rerere.rikkahub.data.model.resolveLogicalSubAgentId
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.theme.extendColors
+import me.rerere.ui.components.DotLoading
 import me.rerere.rikkahub.utils.mirrorForRtl
 import me.rerere.rikkahub.utils.toLocalString
 import org.koin.compose.koinInject
@@ -97,7 +100,10 @@ fun ColumnScope.ConversationList(
     onRegenerateTitle: (Conversation) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
-    onMoveToFolder: (Conversation) -> Unit = {}
+    onMoveToFolder: (Conversation) -> Unit = {},
+    // 抽屉里展开了哪些子代理的嵌套子代理（默认全折叠）；与顶栏面板各自独立记忆
+    drawerExpandedNestedIds: Set<Uuid> = emptySet(),
+    onToggleDrawerNested: (Uuid) -> Unit = {},
 ) {
     var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
     val chatService: ChatService = koinInject()
@@ -109,7 +115,18 @@ fun ColumnScope.ConversationList(
     }
     val activeMainFlow = remember(activeMainId) { chatService.getConversationFlow(activeMainId) }
     val activeMainConv by activeMainFlow.collectAsStateWithLifecycle()
-    val currentChildIds = remember(current, activeMainConv) {
+    val currentLastToolCount = current.messageNodes.lastOrNull()?.currentMessage?.finishedToolCountCached() ?: 0
+    val mainLastToolCount = activeMainConv.messageNodes.lastOrNull()?.currentMessage?.finishedToolCountCached() ?: 0
+    val currentChildIds = remember(
+        current.id,
+        current.config,
+        current.messageNodes.size,
+        currentLastToolCount,
+        activeMainConv.id,
+        activeMainConv.config,
+        activeMainConv.messageNodes.size,
+        mainLastToolCount,
+    ) {
         if (current.config?.parentConversationId != null) {
             activeMainConv.allChildConversationIds + current.id
         } else {
@@ -145,6 +162,13 @@ fun ColumnScope.ConversationList(
                             conv.config?.deletedChildConversationIds.orEmpty()
                     )
                 }
+            }
+            // 第二层（嵌套子代理）：父会话本身是上面已挂载的子代理的那些会话，同样以树状子项展示，不再重复出现独立行
+            val firstLevel = toSet()
+            conversations.itemSnapshotList.items.forEach { entry ->
+                val conv = (entry as? ConversationListItem.Item)?.conversation ?: return@forEach
+                val parent = conv.config?.parentConversationId ?: return@forEach
+                if (parent in firstLevel) add(conv.id)
             }
         }
     }
@@ -278,12 +302,22 @@ fun ColumnScope.ConversationList(
                                 itemChildIds.forEach { childId ->
                                     val childConv = liveTreeChildConvs[childId] ?: childSummaries[childId]
                                     if (childConv != null) {
-                                        SubConversationTreeItem(
+                                        SubConversationTreeBranch(
                                             conversation = childConv,
+                                            level = 1,
+                                            label = hierarchicalSubAgentLabel(
+                                                parentLabel = null,
+                                                localLabel = item.conversation.resolveLogicalSubAgentId(childId),
+                                            ),
                                             selected = childId == current.id,
                                             loading = childId in conversationJobs,
-                                            onClick = { onClick(childConv) },
-                                            onDelete = { onDelete(childConv) },
+                                            chatService = chatService,
+                                            conversationJobs = conversationJobs,
+                                            currentId = current.id,
+                                            nestedExpanded = childId in drawerExpandedNestedIds,
+                                            onToggleNested = { onToggleDrawerNested(childId) },
+                                            onClick = onClick,
+                                            onDelete = onDelete,
                                         )
                                     }
                                 }
@@ -348,11 +382,94 @@ private fun PinnedHeader(
     }
 }
 
+/**
+ * 抽屉里的一棵子代理子树：第一层是子代理，它下面再挂一层嵌套子代理（嵌套最多到父子孙）。
+ * 每行都带从根对话视角拼出来的层级编号（`sub_1` / `sub_1.1`），避免不同父会话下的 `sub_1` 撞名。
+ */
+@Composable
+private fun SubConversationTreeBranch(
+    conversation: Conversation,
+    level: Int,
+    label: String,
+    selected: Boolean,
+    loading: Boolean,
+    chatService: ChatService,
+    conversationJobs: Collection<Uuid>,
+    currentId: Uuid,
+    nestedExpanded: Boolean = false,
+    onToggleNested: () -> Unit = {},
+    onClick: (Conversation) -> Unit,
+    onDelete: (Conversation) -> Unit,
+) {
+    val nestedSubIds = remember(conversation.id, conversation.config, conversation.messageNodes.size) {
+        conversation.allChildConversationIds - conversation.config?.deletedChildConversationIds.orEmpty()
+    }
+    // 嵌套最多到父子孙三层，所以第二层不会再有后代
+    val canHaveNested = level < 2
+    SubConversationTreeItem(
+        conversation = conversation,
+        selected = selected,
+        loading = loading,
+        level = level,
+        label = label,
+        nestedCount = if (canHaveNested) nestedSubIds.size else 0,
+        nestedExpanded = nestedExpanded,
+        onToggleNested = onToggleNested,
+        onClick = { onClick(conversation) },
+        onDelete = { onDelete(conversation) },
+    )
+    // 折叠时直接不订阅嵌套子代理的实时流、也不拉摘要：抽屉里子代理一多，这是白烧的内存和重组
+    if (!canHaveNested || nestedSubIds.isEmpty() || !nestedExpanded) return
+
+    // 仅对运行中 / 当前会话建立实时流订阅，其余走轻量摘要，避免大量空闲副本常驻内存
+    val activeIds = remember(nestedSubIds, conversationJobs, currentId) {
+        nestedSubIds.filter { it in conversationJobs || it == currentId }
+    }
+    val liveConvs = buildMap<Uuid, Conversation>(activeIds.size) {
+        activeIds.forEach { id ->
+            androidx.compose.runtime.key(id) {
+                val flow = remember(id) { chatService.getConversationFlow(id) }
+                val conv by flow.collectAsStateWithLifecycle()
+                put(id, conv)
+            }
+        }
+    }
+    var summaries by remember(conversation.id) { mutableStateOf<Map<Uuid, Conversation>>(emptyMap()) }
+    LaunchedEffect(nestedSubIds, activeIds) {
+        summaries = chatService.getSubConversationSummaries(nestedSubIds)
+    }
+    nestedSubIds.forEach { nestedSubId ->
+        val nestedSubConv = liveConvs[nestedSubId] ?: summaries[nestedSubId]
+        if (nestedSubConv != null) {
+            SubConversationTreeBranch(
+                conversation = nestedSubConv,
+                level = level + 1,
+                label = hierarchicalSubAgentLabel(
+                    parentLabel = label,
+                    localLabel = conversation.resolveLogicalSubAgentId(nestedSubId),
+                ),
+                selected = nestedSubId == currentId,
+                loading = nestedSubId in conversationJobs,
+                chatService = chatService,
+                conversationJobs = conversationJobs,
+                currentId = currentId,
+                onClick = onClick,
+                onDelete = onDelete,
+            )
+        }
+    }
+}
+
 @Composable
 private fun SubConversationTreeItem(
     conversation: Conversation,
     selected: Boolean = false,
     loading: Boolean,
+    level: Int = 1,
+    label: String? = null,
+    nestedCount: Int = 0,
+    nestedExpanded: Boolean = false,
+    onToggleNested: () -> Unit = {},
     onClick: () -> Unit,
     onDelete: (() -> Unit)? = null,
 ) {
@@ -361,7 +478,7 @@ private fun SubConversationTreeItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 20.dp)
+                .padding(start = (20 * level).dp)
                 .clip(RoundedCornerShape(50f))
                 .combinedClickable(
                     onClick = onClick,
@@ -379,10 +496,18 @@ private fun SubConversationTreeItem(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = "├─ 🤖",
+                text = if (level <= 1) "├─ 🤖" else "│  ├─ 🤖",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
             )
+            if (!label.isNullOrBlank()) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
             Text(
                 text = conversation.title.trim().takeIf { it.isNotEmpty() && !it.startsWith("Sub-", ignoreCase = true) }
                     ?: "子代理-${conversation.id.toString().take(4)}",
@@ -391,12 +516,23 @@ private fun SubConversationTreeItem(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            AnimatedVisibility(loading) {
-                Box(
+            if (nestedCount > 0) {
+                Text(
+                    text = "${if (nestedExpanded) "▾" else "▸"} $nestedCount",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(MaterialTheme.extendColors.green6)
-                        .size(5.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onToggleNested)
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
+            AnimatedVisibility(loading) {
+                // 运行中 = 固定绿呼吸，与顶栏面板的状态点保持同一套语义
+                DotLoading(
+                    size = 5.dp,
+                    color = MaterialTheme.extendColors.green6,
+                    animationDuration = 1000,
                 )
             }
         }

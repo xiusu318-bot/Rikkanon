@@ -37,6 +37,9 @@ private val markdownParser = MarkdownParser(flavour)
 private const val CHUNK_PARSE_THRESHOLD = 20_000
 private const val TARGET_CHUNK_CHARS = 16_000
 private const val MAX_LIST_CHUNK_CHARS = 48_000
+internal const val STREAM_INCREMENTAL_THRESHOLD = 2_400
+private const val STREAM_TARGET_CHUNK_CHARS = 1_600
+private const val STREAM_MAX_LIST_CHUNK_CHARS = 6_400
 
 /**
  * 把 Markdown 文本解析成 [MarkdownDocument]。纯计算、线程安全，长文本建议放在后台线程调用。
@@ -92,10 +95,88 @@ private val CONTAINER_HTML_TAGS = setOf(
 private val HTML_TAG_SCAN_REGEX = Regex("""<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?(/?)>""")
 
 /**
+ * 流式输出期间使用的增量 Markdown 解析器：
+ * 利用 [splitSafeMarkdownChunks] 将已完成的前缀段落按安全顶层空行切分并缓存其 [MarkdownBlock] 列表，
+ * 每次新 chunk 到达时仅对末尾正在增长的最后一个分片执行 AST + HTML + Jsoup 解析，避免 O(n²) 全量重解析。
+ */
+internal class StreamingMarkdownParser {
+    private var cachedSoftBreak: Boolean = true
+    private val closedChunks = ArrayList<Pair<String, List<MarkdownBlock>>>()
+
+    fun reset() {
+        closedChunks.clear()
+    }
+
+    fun parseIncremental(content: String, softBreakAsLineBreak: Boolean = true): MarkdownDocument {
+        if (content.isEmpty()) {
+            closedChunks.clear()
+            return MarkdownDocument(source = content, blocks = emptyList())
+        }
+        val normalizedLf = if ('\r' in content) content.replace(LINE_ENDING_REGEX, "\n") else content
+        val text = normalizeLatexDelimiters(normalizedLf)
+        if (text.length <= STREAM_INCREMENTAL_THRESHOLD || hasLinkReferenceDefinitions(text)) {
+            closedChunks.clear()
+            return MarkdownDocument(
+                source = content,
+                blocks = parseMarkdownSlice(text, softBreakAsLineBreak),
+            )
+        }
+
+        val ranges = splitSafeMarkdownChunks(
+            text = text,
+            targetChunkChars = STREAM_TARGET_CHUNK_CHARS,
+            maxListChunkChars = STREAM_MAX_LIST_CHUNK_CHARS,
+        )
+        if (ranges.size <= 1) {
+            closedChunks.clear()
+            return MarkdownDocument(
+                source = content,
+                blocks = parseMarkdownSlice(text, softBreakAsLineBreak),
+            )
+        }
+
+        if (cachedSoftBreak != softBreakAsLineBreak) {
+            closedChunks.clear()
+            cachedSoftBreak = softBreakAsLineBreak
+        }
+
+        val closedCount = ranges.lastIndex
+        val allBlocks = ArrayList<MarkdownBlock>(ranges.size * 4)
+        for (i in 0 until closedCount) {
+            val r = ranges[i]
+            val slice = text.substring(r.first, r.last + 1)
+            val cachedBlocks = if (i < closedChunks.size && closedChunks[i].first == slice) {
+                closedChunks[i].second
+            } else {
+                while (closedChunks.size > i) {
+                    closedChunks.removeAt(closedChunks.lastIndex)
+                }
+                parseMarkdownSlice(slice, softBreakAsLineBreak).also { parsed ->
+                    closedChunks.add(slice to parsed)
+                }
+            }
+            allBlocks.addAll(cachedBlocks)
+        }
+        while (closedChunks.size > closedCount) {
+            closedChunks.removeAt(closedChunks.lastIndex)
+        }
+
+        val tailRange = ranges.last()
+        val tailSlice = text.substring(tailRange.first, tailRange.last + 1)
+        allBlocks.addAll(parseMarkdownSlice(tailSlice, softBreakAsLineBreak))
+        return MarkdownDocument(source = content, blocks = allBlocks)
+    }
+}
+
+/**
  * 将超长 Markdown 按安全的顶层空行边界切分为多个 ~16KB 分片，避免一次性构建百兆级 AST + HTML + Jsoup DOM。
  * 切分点保证不在代码围栏、`$$` 块级公式、未闭合的 HTML 块级容器或缩进续行内部。
  */
-internal fun splitSafeMarkdownChunks(text: String): List<IntRange> {
+internal fun splitSafeMarkdownChunks(
+    text: String,
+    targetChunkChars: Int = TARGET_CHUNK_CHARS,
+    maxListChunkChars: Int = MAX_LIST_CHUNK_CHARS,
+): List<IntRange> {
     val ranges = mutableListOf<IntRange>()
     val len = text.length
     var chunkStart = 0
@@ -175,7 +256,7 @@ internal fun splitSafeMarkdownChunks(text: String): List<IntRange> {
             fenceChar == null &&
             !inMathFence &&
             htmlDepth == 0 &&
-            lineEnd - chunkStart >= TARGET_CHUNK_CHARS &&
+            lineEnd - chunkStart >= targetChunkChars &&
             nextLineStart < len
         ) {
             // 向前看下一个非空行，确保不切断缩进续行、表格或短松散列表
@@ -209,7 +290,7 @@ internal fun splitSafeMarkdownChunks(text: String): List<IntRange> {
                 val hasTabIndent = ns < len && text[ns] == '\t'
                 val nextCh = if (ns < len) text[ns] else '\u0000'
                 val looksLikeListOrQuote = nextCh == '-' || nextCh == '*' || nextCh == '+' || nextCh == '>' || nextCh in '0'..'9'
-                val forceSplitLongList = lineEnd - chunkStart >= MAX_LIST_CHUNK_CHARS
+                val forceSplitLongList = lineEnd - chunkStart >= maxListChunkChars
                 if (!hasTabIndent && indent < 4 && (!looksLikeListOrQuote || forceSplitLongList)) {
                     ranges += chunkStart..lineEnd
                     chunkStart = nextNonBlankLineStart

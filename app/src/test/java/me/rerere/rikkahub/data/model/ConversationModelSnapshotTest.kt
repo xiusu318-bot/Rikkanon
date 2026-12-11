@@ -62,4 +62,36 @@ class ConversationModelSnapshotTest {
 
         assertSame(conversation, conversation.fillModelSnapshots(settings))
     }
+
+    @Test
+    fun `updateCurrentMessages reuses unchanged historical MessageNode instances`() {
+        val u1 = UIMessage.user("first")
+        val a1 = UIMessage.assistant("reply 1")
+        val u2 = UIMessage.user("second")
+        val a2Initial = UIMessage.assistant("streaming...")
+        val conv = conversation(u1, a1, u2, a2Initial)
+
+        val a2Updated = a2Initial.copy(parts = listOf(me.rerere.ai.ui.UIMessagePart.Text("streaming... more")))
+        val next = conv.updateCurrentMessages(listOf(u1, a1, u2, a2Updated))
+
+        assertSame(conv.messageNodes[0], next.messageNodes[0])
+        assertSame(conv.messageNodes[1], next.messageNodes[1])
+        assertSame(conv.messageNodes[2], next.messageNodes[2])
+        assertEquals("streaming... more", next.messageNodes[3].currentMessage.toText())
+
+        // Idempotent when nothing changed
+        assertSame(next, next.updateCurrentMessages(next.currentMessages))
+    }
+
+    @Test
+    fun `fillModelSnapshots fromNodeIndex only touches dirty tail`() {
+        val oldAssistant = assistantMessage(model.id)
+        val newAssistant = assistantMessage(model.id)
+        val conv = conversation(UIMessage.user("q1"), oldAssistant, UIMessage.user("q2"), newAssistant)
+
+        val partial = conv.fillModelSnapshots(settings, fromNodeIndex = 2)
+        assertSame(conv.messageNodes[1], partial.messageNodes[1])
+        assertNull(partial.currentMessages[1].modelSnapshot)
+        assertEquals(ModelSnapshot("model-a", "Model A"), partial.currentMessages[3].modelSnapshot)
+    }
 }

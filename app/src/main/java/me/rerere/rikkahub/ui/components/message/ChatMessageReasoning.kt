@@ -242,7 +242,7 @@ private fun ReasoningContent(
             )
         }
         // 将 MarkdownDocument 状态提升到 SelectionContainer 分支之外，避免 loading 结束瞬间整树重跑同步解析
-        val document = rememberMarkdownDocument(displayReasoning)
+        val document = rememberMarkdownDocument(displayReasoning, useCache = !loading)
         val reasoningContent = @Composable {
             MarkdownBlock(
                 document = document,

@@ -91,8 +91,15 @@ private fun createSettingsDataStore(context: Context): DataStore<Preferences> {
 class SettingsStore internal constructor(
     private val dataStore: DataStore<Preferences>,
     scope: CoroutineScope,
+    private val appContext: Context? = null,
+    private val settingsFile: File? = null,
 ) {
-    constructor(context: Context, scope: AppScope) : this(context.settingsStore, scope)
+    constructor(context: Context, scope: AppScope) : this(
+        context.settingsStore,
+        scope,
+        context.applicationContext,
+        context.preferencesDataStoreFile(SETTINGS_STORE_NAME),
+    )
 
     companion object {
         // 版本号
@@ -105,6 +112,18 @@ class SettingsStore internal constructor(
         val DISPLAY_SETTING = stringPreferencesKey("display_setting")
         val NETWORK_SETTING = stringPreferencesKey("network_setting")
         val DEVELOPER_MODE = booleanPreferencesKey("developer_mode")
+
+        // 启动健康度与逃生出口
+        val ENABLE_LAUNCH_GUARD = booleanPreferencesKey("enable_launch_guard")
+        val LAUNCH_GUARD_WATCHDOG = booleanPreferencesKey("launch_guard_watchdog")
+        val LAUNCH_GUARD_AUTO_MINIMAL_MODE = booleanPreferencesKey("launch_guard_auto_minimal_mode")
+        val LAUNCH_GUARD_STALL_TIMEOUT_SEC = intPreferencesKey("launch_guard_stall_timeout_sec")
+        val LAUNCH_GUARD_BAD_LAUNCH_THRESHOLD = intPreferencesKey("launch_guard_bad_launch_threshold")
+
+        // 子代理面板 / 抽屉折叠状态
+        val SUB_AGENT_PANEL_EXPANDED_NESTED_IDS = stringPreferencesKey("sub_agent_panel_expanded_nested_ids")
+        val SUB_AGENT_PANEL_SHOW_INACTIVE = booleanPreferencesKey("sub_agent_panel_show_inactive")
+        val SUB_AGENT_DRAWER_EXPANDED_NESTED_IDS = stringPreferencesKey("sub_agent_drawer_expanded_nested_ids")
 
         // 模型选择
         val FAVORITE_MODELS = stringPreferencesKey("favorite_models")
@@ -126,6 +145,16 @@ class SettingsStore internal constructor(
         val OCR_PROMPT = stringPreferencesKey("ocr_prompt")
         val COMPRESS_MODEL = stringPreferencesKey("compress_model")
         val COMPRESS_PROMPT = stringPreferencesKey("compress_prompt")
+        val COMPRESS_MODE = stringPreferencesKey("compress_mode")
+        val COMPRESS_USE_CHAT_MODEL = booleanPreferencesKey("compress_use_chat_model")
+        val COMPRESS_TARGET_TOKENS = intPreferencesKey("compress_target_tokens")
+        val COMPRESS_DOC_MIN_COUNT = intPreferencesKey("compress_doc_min_count")
+        val COMPRESS_DOC_MAX_COUNT = intPreferencesKey("compress_doc_max_count")
+        val COMPRESS_DOC_MIN_TOKENS = intPreferencesKey("compress_doc_min_tokens")
+        val COMPRESS_DOC_MAX_TOKENS = intPreferencesKey("compress_doc_max_tokens")
+        val COMPRESS_MAX_TOOL_CALLS = intPreferencesKey("compress_max_tool_calls")
+        val COMPRESS_SEGMENT_MESSAGES = intPreferencesKey("compress_segment_messages")
+        val TASK_PROMPT_SETS = stringPreferencesKey("task_prompt_sets")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
@@ -217,6 +246,11 @@ class SettingsStore internal constructor(
     /** 当前设置。加载完成前是 [Settings.dummy]，需要真实设置时用 [awaitLoaded]。 */
     val settingsFlow: StateFlow<Settings> = state.asStateFlow()
 
+    private val _loadFailed = MutableStateFlow(false)
+
+    /** 盘上的设置读不出来、本次是用默认值启动的。界面应当据此提示用户，并提供「导出损坏文件 / 重置」。 */
+    val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
+
     /** 等启动时的读盘完成后返回当前设置，不会返回 [Settings.dummy]。已经加载完时直接返回。 */
     suspend fun awaitLoaded(): Settings = state.first { !it.init }
 
@@ -235,10 +269,21 @@ class SettingsStore internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 读不出设置就不能带着占位值继续运行：界面上是一份默认设置，而任何修改都落不了盘
-                Log.e(TAG, "Failed to load settings", e)
-                Runtime.getRuntime().halt(1)
-                throw e
+                // 原来这里是 halt(1)：读不出设置就硬杀进程。但 halt 不是未捕获异常，CrashHandler 不会执行，
+                // 崩溃标记永远写不上 → 下次启动走同一条路 → 应用永久打不开，且没有任何 UI 出口。
+                // 改成：先把坏文件另存一份（保住用户数据），再用默认值启动，并把「设置读取失败」标记到
+                // 独立于 DataStore 的逃生出口里，由安全模式 / 主界面提示并提供导出与重置。
+                Log.e(TAG, "Failed to load settings, falling back to defaults", e)
+                runCatching {
+                    settingsFile?.let { file ->
+                        if (file.exists()) {
+                            file.copyTo(File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}"))
+                        }
+                    }
+                }.onFailure { Log.e(TAG, "Failed to back up the unreadable settings file", it) }
+                appContext?.let { me.rerere.rikkahub.utils.LaunchGuard.setSettingsLoadFailed(it, true) }
+                _loadFailed.value = true
+                MISSING_KEY_DEFAULTS.normalized()
             }
         }
     }
@@ -268,6 +313,9 @@ class SettingsStore internal constructor(
             }
             if (updated.init) {
                 Log.w(TAG, "Cannot update dummy settings")
+                return
+            }
+            if (updated === state.value) {
                 return
             }
             // 规整会重建提供商、助手等对象，而界面按引用判断它们有没有变：规整没改动任何东西时保留传入的实例
@@ -309,7 +357,9 @@ class SettingsStore internal constructor(
 
     /** 切换当前选中的助手。 */
     suspend fun selectAssistant(assistantId: Uuid) {
-        update { it.copy(assistantId = assistantId) }
+        val current = state.value
+        if (!current.init && current.assistantId == assistantId) return
+        update { if (it.assistantId == assistantId) it else it.copy(assistantId = assistantId) }
     }
 
     private suspend fun updateAssistant(assistantId: Uuid, transform: (Assistant) -> Assistant) {

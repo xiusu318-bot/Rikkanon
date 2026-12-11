@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.datastore
 
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
+import android.util.Log
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.reflect.KProperty1
@@ -24,7 +25,11 @@ internal class SettingsField<T, P : Any>(
     /** key 不存在时保留 [settings] 里原有的值。 */
     fun read(preferences: Preferences, settings: Settings): Settings {
         val stored = preferences[key] ?: return settings
-        return settings.set(decode(stored))
+        // 单个字段解码失败不能拖垮整份设置：SettingsStore 读盘失败会 halt(1)，应用直接永久打不开。
+        // 这里回落到默认值并记一条日志，坏值仍留在盘上（putSettings 只写变化字段，不主动清它）。
+        return runCatching { settings.set(decode(stored)) }
+            .onFailure { Log.w("SettingsField", "failed to decode ${key.name}, falling back to default", it) }
+            .getOrDefault(settings)
     }
 
     /** 编码结果为 null 时删除 key。 */
@@ -83,6 +88,30 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         json(NETWORK_SETTING, Settings::networkSetting) { copy(networkSetting = it) },
         plain(DEVELOPER_MODE, Settings::developerMode) { copy(developerMode = it) },
 
+        // 启动健康度与逃生出口
+        plain(ENABLE_LAUNCH_GUARD, Settings::enableLaunchGuard) { copy(enableLaunchGuard = it) },
+        plain(LAUNCH_GUARD_WATCHDOG, Settings::launchGuardWatchdog) { copy(launchGuardWatchdog = it) },
+        plain(LAUNCH_GUARD_AUTO_MINIMAL_MODE, Settings::launchGuardAutoMinimalMode) {
+            copy(launchGuardAutoMinimalMode = it)
+        },
+        plain(LAUNCH_GUARD_STALL_TIMEOUT_SEC, Settings::launchGuardStallTimeoutSec) {
+            copy(launchGuardStallTimeoutSec = it)
+        },
+        plain(LAUNCH_GUARD_BAD_LAUNCH_THRESHOLD, Settings::launchGuardBadLaunchThreshold) {
+            copy(launchGuardBadLaunchThreshold = it)
+        },
+
+        // 子代理面板 / 抽屉折叠状态（纯显示偏好）
+        json(SUB_AGENT_PANEL_EXPANDED_NESTED_IDS, Settings::subAgentPanelExpandedNestedIds) {
+            copy(subAgentPanelExpandedNestedIds = it)
+        },
+        plain(SUB_AGENT_PANEL_SHOW_INACTIVE, Settings::subAgentPanelShowInactive) {
+            copy(subAgentPanelShowInactive = it)
+        },
+        json(SUB_AGENT_DRAWER_EXPANDED_NESTED_IDS, Settings::subAgentDrawerExpandedNestedIds) {
+            copy(subAgentDrawerExpandedNestedIds = it)
+        },
+
         // 模型选择
         json(FAVORITE_MODELS, Settings::favoriteModels) { copy(favoriteModels = it) },
         uuid(SELECT_MODEL, Settings::chatModelId) { copy(chatModelId = it) },
@@ -114,6 +143,16 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         plain(OCR_PROMPT, Settings::ocrPrompt) { copy(ocrPrompt = it) },
         uuid(COMPRESS_MODEL, Settings::compressModelId) { copy(compressModelId = it) },
         plain(COMPRESS_PROMPT, Settings::compressPrompt) { copy(compressPrompt = it) },
+        json(COMPRESS_MODE, Settings::compressMode) { copy(compressMode = it) },
+        plain(COMPRESS_USE_CHAT_MODEL, Settings::compressUseChatModel) { copy(compressUseChatModel = it) },
+        plain(COMPRESS_TARGET_TOKENS, Settings::compressTargetTokens) { copy(compressTargetTokens = it) },
+        plain(COMPRESS_DOC_MIN_COUNT, Settings::compressDocMinCount) { copy(compressDocMinCount = it) },
+        plain(COMPRESS_DOC_MAX_COUNT, Settings::compressDocMaxCount) { copy(compressDocMaxCount = it) },
+        plain(COMPRESS_DOC_MIN_TOKENS, Settings::compressDocMinTokens) { copy(compressDocMinTokens = it) },
+        plain(COMPRESS_DOC_MAX_TOKENS, Settings::compressDocMaxTokens) { copy(compressDocMaxTokens = it) },
+        plain(COMPRESS_MAX_TOOL_CALLS, Settings::compressMaxToolCalls) { copy(compressMaxToolCalls = it) },
+        plain(COMPRESS_SEGMENT_MESSAGES, Settings::compressSegmentMessages) { copy(compressSegmentMessages = it) },
+        json(TASK_PROMPT_SETS, Settings::taskPromptSets) { copy(taskPromptSets = it) },
 
         // 提供商
         json(PROVIDERS, Settings::providers) { copy(providers = it) },
@@ -188,7 +227,7 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
  *
  * 和 [Settings] 构造函数的默认值只有一处不同，沿用的是一直以来的读取行为：没选过的模型指向内置的自动模型。
  */
-private val MISSING_KEY_DEFAULTS = Settings(
+internal val MISSING_KEY_DEFAULTS = Settings(
     chatModelId = DEFAULT_AUTO_MODEL_ID,
     fastModelId = DEFAULT_AUTO_MODEL_ID,
     translateModeId = DEFAULT_AUTO_MODEL_ID,

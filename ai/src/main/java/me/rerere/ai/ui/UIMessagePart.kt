@@ -2,11 +2,14 @@ package me.rerere.ai.ui
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.util.json
 import kotlin.time.Clock
 import kotlin.time.Instant
+
+private object UninitializedJsonCache
 
 @Serializable
 sealed class ToolApprovalState {
@@ -201,10 +204,46 @@ sealed class UIMessagePart {
         /** Whether generation can resume and handle this tool immediately */
         val canResumeExecution: Boolean get() = !isExecuted && approvalState.canResumeToolExecution()
 
-        /** Parse input string as JsonElement */
-        fun inputAsJson(): JsonElement = runCatching {
-            json.parseToJsonElement(input.ifBlank { "{}" })
-        }.getOrElse { JsonObject(emptyMap()) }
+        @Transient
+        private var cachedInputJson: Any? = UninitializedJsonCache
+
+        @Transient
+        private var cachedOutputJson: Any? = UninitializedJsonCache
+
+        /** Parse input string as JsonElement (memoized per immutable Tool instance) */
+        fun inputAsJson(): JsonElement {
+            val existing = cachedInputJson
+            if (existing !== UninitializedJsonCache) return existing as JsonElement
+            val trimmed = input.trim()
+            if (trimmed.isEmpty() ||
+                (trimmed.startsWith("{") && !trimmed.endsWith("}")) ||
+                (trimmed.startsWith("[") && !trimmed.endsWith("]"))
+            ) {
+                val empty = JsonObject(emptyMap())
+                cachedInputJson = empty
+                return empty
+            }
+            val parsed = runCatching {
+                json.parseToJsonElement(trimmed)
+            }.getOrElse { JsonObject(emptyMap()) }
+            cachedInputJson = parsed
+            return parsed
+        }
+
+        /** Parse executed tool text output as JsonElement once per Tool instance, or null if not valid JSON. */
+        fun outputAsJsonOrNull(): JsonElement? {
+            if (!isExecuted) return null
+            val existing = cachedOutputJson
+            if (existing !== UninitializedJsonCache) return existing as? JsonElement
+            val text = output.filterIsInstance<Text>().joinToString("\n") { it.text }.trim()
+            val parsed = if (text.isEmpty() || !isPotentialJsonStart(text[0])) {
+                null
+            } else {
+                runCatching { json.parseToJsonElement(text) }.getOrNull()
+            }
+            cachedOutputJson = parsed
+            return parsed
+        }
 
         fun merge(other: Tool): Tool {
             return Tool(
@@ -220,3 +259,6 @@ sealed class UIMessagePart {
         }
     }
 }
+
+private fun isPotentialJsonStart(ch: Char): Boolean =
+    ch == '{' || ch == '[' || ch == '"' || ch == '-' || ch in '0'..'9' || ch == 't' || ch == 'f' || ch == 'n'

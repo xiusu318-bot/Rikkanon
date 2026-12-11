@@ -64,6 +64,18 @@
       android:exported="false"
       android:label="@string/title_activity_safe_mode"
       android:theme="@style/Theme.Rikkahub" />
+
+    <!--
+      诊断模式：不注册 launcher intent-filter，桌面和应用列表里都看不到，只能 adb 进入。
+      exported 必须为 true：adb 以 shell UID 运行，非 exported 组件多数 ROM 进不去。
+      入口带 PIN 校验（DiagAuth），未设 PIN 时不校验。
+      用法：adb shell am start -n 包名/.ui.activity.DiagnosticActivity，后面可带 pin 额外参数。
+    -->
+    <activity
+      android:name=".ui.activity.DiagnosticActivity"
+      android:exported="true"
+      android:label="诊断模式"
+      android:theme="@style/Theme.Rikkahub" />
     <activity
       android:name=".RouteActivity"
       android:configChanges="keyboardHidden|orientation|screenSize"
