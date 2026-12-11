@@ -96,15 +96,12 @@
 
 ## 🚀 安装包下载
 
-前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**本版本暂时未经充分测试，请谨慎更新，升级前请先备份数据**）：
+前往 [**GitHub Releases 页面**](https://github.com/xiusu318-bot/Rikkanon/releases/latest) 获取安装包（独立包名，可与原版 RikkaHub 共存；**升级前建议先备份数据**）：
 
-- 📱 **ARM64 性能优化修订包（推荐）**：[`Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk)
-  - `versionCode = 195`，约 `20M`，签名证书与 `v1.3.1` / `v1.3.2` 一致，可直接覆盖安装
-  - **SHA-256**：`58470bc5fe0f53e48537a53b9e8ba202707b17358dd150a3e186f99e3b838342`
-- 📱 **ARM64 原版包**：[`Rikkanon_v1.3.2_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a.apk)
-  - `versionCode = 195`，约 `20M`
-  - **SHA-256**：`d7caf93b9ce930b5658de8bd9d7e813cac2a38f85a7c61e14d42c83951570b92`
-- 📦 上一版：[`Rikkanon_v1.3.1_Release_arm64-v8a.apk`](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.1/Rikkanon_v1.3.1_Release_arm64-v8a.apk)
+- 📱 **ARM64 正式发布包（推荐）**：[](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.3/Rikkanon_v1.3.3_Release_arm64-v8a_noxmlcap.apk)
+  - ，约 ，签名证书与此前版本一致，可直接覆盖安装
+  - **SHA-256**：
+- 📦 上一版：[](https://github.com/xiusu318-bot/Rikkanon/releases/download/v1.3.2/Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk)
 
 ---
 
