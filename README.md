@@ -62,6 +62,12 @@
    - 设置读取失败容灾：移除异常强退逻辑，增加降级载入与自动备份恢复机制，杜绝配置解析异常导致应用变砖。
    - 新增独立 adb 诊断模式（`DiagnosticActivity`）：零框架依赖，可通过 adb 命令配合 PIN 码唤起，支持一键脱敏导出日志、恢复设置备份及清理异常数据。
    - 入口：`设置 → 数据设置 → 防崩溃设置`（详见 [`CRASH_GUARD_DOCS.md`](CRASH_GUARD_DOCS.md)）。
+7. **工作区终端 Pty 工具优化（支持取消打断与同终端互斥）**：
+   - **等待循环可打断**：终端等待逻辑响应生成中断信号；主代理或用户停止生成时优先中断等待并捕获当前终端屏幕快照（返回 `status: "wait_cancelled"`），预留最多 300ms 写入快照数据，避免阻塞停止链路或丢失输出。
+   - **并发围栏保护**：同一终端会话在同一时刻限制并发调用，防止并发执行破坏增量输出游标与尾部锚点（`list_only` 与 `kill` 保持无限制通道）。
+   - **参数校验与创建锁超时**：`id` 与 `new_session=true` 同时传入时增加显式冲突校验；界面侧创建锁增加 5 秒超时保护，避免初始化阻塞导致终端持续报忙。
+   - **等待参数弹性化**：`wait_ms` 默认调整为 15000ms 且取消上限限制，传入 `wait_ms=0` 可立即返回结果。
+   - **涉及代码**：`app/src/main/java/me/rerere/rikkahub/ui/pages/extensions/workspace/WorkspaceTerminalSessionManager.kt`、`data/ai/tools/WorkspaceTools.kt`、`service/ChatService.kt`。
 
 ---
 
