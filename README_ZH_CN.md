@@ -86,6 +86,21 @@
    - **会话并发保护与防踩踏围栏**：同一终端会话在同一时刻限制并发交互，防止多个操作并发读写破坏增量输出游标与尾部锚点；`list_only`（列表查看）与 `kill`（终止会话）走无阻塞专用通道。
    - **参数冲突防御与创建锁保护**：显式拦截 `id` 与 `new_session=true` 冲突传参；界面侧创建锁增加 5 秒超时保护，彻底消除初始化卡死导致终端长期假死报忙的问题。
    - **涉及代码**：`app/src/main/java/me/rerere/rikkahub/ui/pages/extensions/workspace/WorkspaceTerminalSessionManager.kt`、`data/ai/tools/WorkspaceTools.kt`、`service/ChatService.kt`。
+
+8. **压缩上下文模式与自动压缩系统重构**：
+   - **三种压缩模式可选（模型设置 → 压缩设置）**：
+     - **常规模式（Legacy）**：保留原有对话压缩链路，行为兼容；
+     - **文档式压缩（Document-based）**：通过引导模型调用 `write_compression_document` 工具，将长上下文提炼为若干结构化文档，支持设定文档数量建议与单份 Token 上下限约束；
+     - **段落式压缩（Segment-based）**：根据设定的消息步长分段，将历史上下文完整转为无损 XML（含正文、思考过程、工具入参与调用结果，杜绝静默截断）分别摘要后合并。
+   - **多层级自动压缩触发**：在助手基础配置、子代理工具管理面板与嵌套子代理设置中提供自动化压缩卡片。支持按消息条数上限或 Token 上限双阈值触发，仅在轮次间隙调度，保障对话连续性。
+   - **子代理压缩授权（`conversation_compress` 工具）**：主代理可按需向子代理下发压缩指令，新增独立权限开关（`subAgentAllowCompress` / `subAgentApproveCompress`），与常规打断停止权限隔离。
+   - **涉及代码**：`app/src/main/java/me/rerere/rikkahub/data/datastore/CompressMode.kt`、`data/ai/ConversationXml.kt`、`data/ai/TokenEstimate.kt`、`data/ai/tools/ConversationTools.kt`、`service/ChatService.kt`、`ui/pages/setting/CompressSettingsCard.kt`、`ui/components/ai/AutoCompressSettingsCard.kt`。
+
+9. **默认模型与提示词拼装架构更新（任务提示词预设系统）**：
+   - **提示词组装模式规范化**：解耦原有单一硬编码提示词逻辑，为标题生成、建议词推荐、全文翻译、OCR 识别及三种压缩模式等 7 类特定子任务提供独立的提示词拼装预设。
+   - **预设积木式编排**：复用 `PromptBlock` 底座，提供固定的 `📌 任务内容` 锚点块，支持灵活拖拽调整指令与注入位置，兼容角色定制、空白角色继承以及原生 JSON 块直通。
+   - **平滑迁移保障**：旧版单一字符串提示词在初次载入时自动迁移为标准预设块，高级提示词模式关闭时仍可独立正常运作。
+   - **涉及代码**：`app/src/main/java/me/rerere/rikkahub/data/model/TaskPrompt.kt`、`data/datastore/SettingsNormalization.kt`、`ui/pages/setting/TaskPromptEditor.kt`、`ui/pages/setting/SettingModelPromptPage.kt`、`SettingModelPage.kt`。
 ---
 
 ## 📌 v1.3.2 更新内容（优化子代理相关逻辑与界面性能、修复工具阻塞点）
