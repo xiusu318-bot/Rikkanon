@@ -30,7 +30,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,7 +52,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import androidx.core.net.toUri
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -61,9 +59,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.context.LocalSettings
-import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.ui.markdown.Markdown
@@ -76,7 +72,6 @@ import me.rerere.ui.markdown.MarkdownInlineScope
 import me.rerere.ui.markdown.MarkdownInlineWidget
 import me.rerere.ui.markdown.plainText
 import me.rerere.ui.markdown.rememberMarkdownDocument
-import org.koin.compose.koinInject
 import kotlin.time.Clock
 import android.util.Log
 
@@ -140,13 +135,15 @@ fun MarkdownBlock(
     content: String,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
-    onClickCitation: (String) -> Unit = {}
+    onClickCitation: (String) -> Unit = {},
+    onLinkClick: ((url: String) -> Unit)? = null,
 ) {
     MarkdownBlock(
         document = rememberMarkdownDocument(content),
         modifier = modifier,
         style = style,
         onClickCitation = onClickCitation,
+        onLinkClick = onLinkClick,
     )
 }
 
@@ -155,7 +152,8 @@ fun MarkdownBlock(
     document: MarkdownDocument,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
-    onClickCitation: (String) -> Unit = {}
+    onClickCitation: (String) -> Unit = {},
+    onLinkClick: ((url: String) -> Unit)? = null,
 ) {
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
     val enableQuoteHighlight = LocalSettings.current.displaySetting.enableQuoteHighlight
@@ -261,31 +259,15 @@ fun MarkdownBlock(
         )
     }
 
+    val defaultOnLinkClick = rememberWorkspaceLinkClickHandler()
     Markdown(
         document = document,
         modifier = modifier.padding(horizontal = 4.dp),
         style = baseStyle,
         theme = theme,
         components = components,
+        onLinkClick = onLinkClick ?: defaultOnLinkClick,
     )
-}
-
-/**
- * 绑定了工作区时, 把 Rootfs 绝对路径 (如 /workspace/out.png) 解析成宿主机上的文件路径;
- * 解析期间返回 null 显示占位图, 找不到文件时原样返回交给 Coil
- *
- * Markdown 解析器会对 src 做百分号编码 (空格、中文等), 需取解码后的 path 并丢掉 query/fragment
- */
-@Composable
-private fun rememberWorkspaceImageUrl(url: String): String? {
-    val workspaceId = LocalWorkspaceId.current
-    if (workspaceId == null || !url.startsWith("/") || url.startsWith("//")) return url
-    val path = remember(url) { url.toUri().path } ?: return url
-    val workspaceRepository: WorkspaceRepository = koinInject()
-    val resolved by produceState<String?>(initialValue = null, workspaceId, path) {
-        value = workspaceRepository.resolveAbsoluteFile(workspaceId, path)?.absolutePath ?: url
-    }
-    return resolved
 }
 
 private fun MarkdownInlineScope.inlineMathWidgets(formula: String): List<MarkdownInlineWidget> {

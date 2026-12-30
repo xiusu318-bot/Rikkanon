@@ -247,7 +247,8 @@ fun AssistantSubAgentPage(id: String, nested: Boolean = false) {
                     } else {
                         append("已开启: ${enabledPerms.joinToString("、")}")
                     }
-                    if (enabledApprovals.isNotEmpty()) {
+                    // 嵌套页面不显示审批（那一组开关对子代理无效），摘要里也不带
+                    if (!nested && enabledApprovals.isNotEmpty()) {
                         append(" · 需审批: ${enabledApprovals.joinToString("、")}")
                     }
                 }
@@ -269,7 +270,7 @@ fun AssistantSubAgentPage(id: String, nested: Boolean = false) {
                             },
                         )
                     },
-                    headlineContent = { Text("主代理控制权限与审批") },
+                    headlineContent = { Text(if (nested) "对嵌套子代理的控制权限" else "主代理控制权限与审批") },
                     supportingContent = { Text(permSummary) },
                 )
 
@@ -358,15 +359,6 @@ fun AssistantSubAgentPage(id: String, nested: Boolean = false) {
                         },
                     )
                 }
-            }
-
-            // 自动压缩：只在「嵌套子代理设置」页出现（那一页编辑的是具体某个子代理助手）；
-            // 主代理自己的自动压缩在基础设定里，子代理各自的在「子代理工具管理」面板里
-            if (nested) {
-                AutoCompressSettingsCard(
-                    assistant = assistant,
-                    onUpdate = { vm.update(it) },
-                )
             }
 
             CardGroup(
@@ -610,12 +602,16 @@ private fun MainAgentPermissionsSheet(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "主代理控制权限与审批",
+                    text = if (nested) "对嵌套子代理的控制权限" else "主代理控制权限与审批",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "设置主代理可对子代理执行的操作及审批要求。全部关闭时仅支持派发任务并获取最终回复。",
+                    text = if (nested) {
+                        "设置本助手可对自己的嵌套子代理执行的操作。全部关闭时仅支持派发任务并获取最终回复。"
+                    } else {
+                        "设置主代理可对子代理执行的操作及审批要求。全部关闭时仅支持派发任务并获取最终回复。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -784,95 +780,99 @@ private fun MainAgentPermissionsSheet(
                 }
             }
 
-            CardGroup(
-                title = { Text("操作审批（开启后主代理执行前需你确认）") }
-            ) {
-                switchItem(
-                    checked = assistant.subAgentApproveSpawn,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveSpawn = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("派发新子代理需审批") },
-                    supportingContent = { Text("创建新子代理并派发任务前需确认") },
-                )
+            // 操作审批只在主对话里被读到：子代理会话中所有工具的审批都只认上一级
+            // 「子代理工具管理」里按工具名勾的名单。嵌套页面里不显示，避免摆出无效开关。
+            if (!nested) {
+                CardGroup(
+                    title = { Text("操作审批（开启后主代理执行前需你确认）") }
+                ) {
+                    switchItem(
+                        checked = assistant.subAgentApproveSpawn,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveSpawn = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("派发新子代理需审批") },
+                        supportingContent = { Text("创建新子代理并派发任务前需确认") },
+                    )
 
-                switchItem(
-                    checked = assistant.subAgentApproveFollowUp,
-                    enabled = assistant.subAgentAllowMultiTurnAndAsync,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveFollowUp = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("多轮追问子代理需审批") },
-                    supportingContent = {
-                        Text(
-                            if (assistant.subAgentAllowMultiTurnAndAsync) {
-                                "向已有子代理继续发送消息前需确认"
-                            } else {
-                                "未开启多轮追问权限"
-                            }
-                        )
-                    },
-                )
+                    switchItem(
+                        checked = assistant.subAgentApproveFollowUp,
+                        enabled = assistant.subAgentAllowMultiTurnAndAsync,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveFollowUp = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("多轮追问子代理需审批") },
+                        supportingContent = {
+                            Text(
+                                if (assistant.subAgentAllowMultiTurnAndAsync) {
+                                    "向已有子代理继续发送消息前需确认"
+                                } else {
+                                    "未开启多轮追问权限"
+                                }
+                            )
+                        },
+                    )
 
-                switchItem(
-                    checked = assistant.subAgentApproveInspect,
-                    enabled = assistant.subAgentAllowInspect,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveInspect = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("查看子代理状态需审批") },
-                    supportingContent = {
-                        Text(if (assistant.subAgentAllowInspect) "读取子代理对话记录与进度前需确认" else "未开启查看状态权限")
-                    },
-                )
+                    switchItem(
+                        checked = assistant.subAgentApproveInspect,
+                        enabled = assistant.subAgentAllowInspect,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveInspect = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("查看子代理状态需审批") },
+                        supportingContent = {
+                            Text(if (assistant.subAgentAllowInspect) "读取子代理对话记录与进度前需确认" else "未开启查看状态权限")
+                        },
+                    )
 
-                switchItem(
-                    checked = assistant.subAgentApproveInterruptAndStop,
-                    enabled = assistant.subAgentAllowInterruptAndStop,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveInterruptAndStop = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("打断或停止子代理需审批") },
-                    supportingContent = {
-                        Text(
-                            if (assistant.subAgentAllowInterruptAndStop) {
-                                "中途打断或终止子代理前需确认"
-                            } else {
-                                "未开启打断与停止权限"
-                            }
-                        )
-                    },
-                )
+                    switchItem(
+                        checked = assistant.subAgentApproveInterruptAndStop,
+                        enabled = assistant.subAgentAllowInterruptAndStop,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveInterruptAndStop = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("打断或停止子代理需审批") },
+                        supportingContent = {
+                            Text(
+                                if (assistant.subAgentAllowInterruptAndStop) {
+                                    "中途打断或终止子代理前需确认"
+                                } else {
+                                    "未开启打断与停止权限"
+                                }
+                            )
+                        },
+                    )
 
-                switchItem(
-                    checked = assistant.subAgentApproveDelete,
-                    enabled = assistant.subAgentAllowDelete,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveDelete = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("删除子代理需审批") },
-                    supportingContent = {
-                        Text(if (assistant.subAgentAllowDelete) "彻底删除子代理对话前需确认" else "未开启删除对话权限")
-                    },
-                )
+                    switchItem(
+                        checked = assistant.subAgentApproveDelete,
+                        enabled = assistant.subAgentAllowDelete,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveDelete = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("删除子代理需审批") },
+                        supportingContent = {
+                            Text(if (assistant.subAgentAllowDelete) "彻底删除子代理对话前需确认" else "未开启删除对话权限")
+                        },
+                    )
 
-                switchItem(
-                    checked = assistant.subAgentApproveCompress,
-                    enabled = assistant.subAgentAllowCompress,
-                    onCheckedChange = { needsApproval ->
-                        onUpdateAssistant(assistant.copy(subAgentApproveCompress = needsApproval))
-                    },
-                    leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
-                    headlineContent = { Text("压缩子代理需审批") },
-                    supportingContent = {
-                        Text(if (assistant.subAgentAllowCompress) "压缩子代理对话前需确认" else "未开启压缩对话权限")
-                    },
-                )
+                    switchItem(
+                        checked = assistant.subAgentApproveCompress,
+                        enabled = assistant.subAgentAllowCompress,
+                        onCheckedChange = { needsApproval ->
+                            onUpdateAssistant(assistant.copy(subAgentApproveCompress = needsApproval))
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Tick01) },
+                        headlineContent = { Text("压缩子代理需审批") },
+                        supportingContent = {
+                            Text(if (assistant.subAgentAllowCompress) "压缩子代理对话前需确认" else "未开启压缩对话权限")
+                        },
+                    )
+                }
             }
         }
     }

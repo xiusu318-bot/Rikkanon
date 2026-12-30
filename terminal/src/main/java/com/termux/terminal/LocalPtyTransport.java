@@ -6,6 +6,8 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
 
+import me.rerere.workspace.ProcessStartLock;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -51,7 +53,10 @@ public final class LocalPtyTransport implements TerminalTransport {
     @Override
     public void start(int columns, int rows) throws IOException {
         int[] processId = new int[1];
-        int terminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns);
+        int terminalFileDescriptor;
+        synchronized (ProcessStartLock.lock) {
+            terminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns);
+        }
         if (terminalFileDescriptor < 0) throw new IOException("Failed to start " + mShellPath);
 
         synchronized (this) {

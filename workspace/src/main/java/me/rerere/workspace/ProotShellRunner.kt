@@ -54,20 +54,22 @@ class ProotShellRunner(
                 netHookSoFile = hookSo,
             ),
         )
-        val process = ProcessBuilder(buildCommand(context, proot))
-            .directory(context.filesDir)
-            .redirectErrorStream(false)
-            .apply {
-                if (context.shellCompatibilityMode) {
-                    environment()["PROOT_NO_SECCOMP"] = "1"
-                } else {
-                    environment().remove("PROOT_NO_SECCOMP")
+        val process = synchronized(ProcessStartLock.lock) {
+            ProcessBuilder(buildCommand(context, proot))
+                .directory(context.filesDir)
+                .redirectErrorStream(false)
+                .apply {
+                    if (context.shellCompatibilityMode) {
+                        environment()["PROOT_NO_SECCOMP"] = "1"
+                    } else {
+                        environment().remove("PROOT_NO_SECCOMP")
+                    }
+                    environment()["PROOT_LOADER"] = loader.absolutePath
+                    environment()["PROOT_TMP_DIR"] = context.tempDir.absolutePath
+                    environment()["TMPDIR"] = context.tempDir.absolutePath
                 }
-                environment()["PROOT_LOADER"] = loader.absolutePath
-                environment()["PROOT_TMP_DIR"] = context.tempDir.absolutePath
-                environment()["TMPDIR"] = context.tempDir.absolutePath
-            }
-            .start()
+                .start()
+        }
 
         return process.readResult(context.timeoutMillis, context.stdin)
     }

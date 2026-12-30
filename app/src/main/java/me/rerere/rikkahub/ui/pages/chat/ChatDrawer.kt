@@ -382,6 +382,7 @@ fun ChatDrawerContent(
 
                 ConversationList(
                     current = current,
+                    assistantId = settings.assistantId,
                     conversations = conversations,
                     conversationJobs = conversationJobs.keys,
                     listState = conversationListState,
@@ -1092,6 +1093,7 @@ private fun rememberDrawerParts(
                 Column(modifier = info.modifier.fillMaxWidth()) {
                     ConversationList(
                         current = current,
+                        assistantId = settings.assistantId,
                         conversations = conversations,
                         conversationJobs = conversationJobs,
                         listState = conversationListState,

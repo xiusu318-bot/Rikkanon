@@ -167,6 +167,9 @@ class GenerationLoop(
         // 单个工具调用一完成就把「当前消息快照」交给调用方立刻落库（逐个落库，不等整批）。
         // 被取消的工具调用同样会走这里，所以被打断的调用也有明确结果，不会丢给后台收尾去补。
         onToolCheckpoint: (suspend (List<UIMessage>) -> Unit)? = null,
+        // 发请求前的闸门：排队中的压缩 / 到点的自动压缩在这里做完。返回非 null 时用它替换本轮的消息列表
+        // （压缩往会话里插了检查点，循环自己那份列表要跟着换成状态里的最新一份）。
+        beforeRequest: (suspend () -> List<UIMessage>?)? = null,
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
@@ -227,6 +230,8 @@ class GenerationLoop(
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
+                // 压缩闸门：此刻这一步的工具都跑完了、还没发下一个请求，是唯一能安全改会话结构的时刻
+                beforeRequest?.invoke()?.let { messages = it }
                 val curCtx = pluginCtx(stepIndex)
                 val stepStartIndex = if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
                     messages.lastIndex

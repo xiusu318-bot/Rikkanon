@@ -168,6 +168,11 @@ class PluginHost(
                 // 加载过程中（尚未加入 runtimes）的注册不逐个同步，加载完成后下方统一同步一次
                 if (!uiOnly && runtimes.value.containsKey(plugin.id)) onChanged()
             },
+            onFatal = { err ->
+                // 插件运行时崩了：记错误、刷新界面（它的挂载项从链上消失）。不自动重启，等用户手动处理。
+                recordError(plugin.id, err)
+                bumpVersion()
+            },
         )
         runtime.start()
         runtimes.update { it + (plugin.id to runtime) }
@@ -205,7 +210,8 @@ class PluginHost(
         if (active.isEmpty()) return emptyList()
         val states = _states.value
         return active.values
-            .filter { filter(it.id) }
+            // 事件循环已经挂掉（JS 崩了 / OOM）的运行时不再参与任何 hook：否则每次调用都会抛
+            .filter { it.fatalError == null && filter(it.id) }
             .sortedWith(compareBy<PluginRuntime>({ states[it.id]?.priority ?: 0 }, { it.id }))
             .flatMap { rt ->
                 val disabled = states[rt.id]?.disabled.orEmpty()
@@ -247,6 +253,7 @@ class PluginHost(
     /** 调用插件通过 rikka.expose 暴露的方法（插件面板 / 宿主界面使用）。 */
     suspend fun callExposed(pluginId: String, name: String, args: kotlinx.serialization.json.JsonElement): kotlinx.serialization.json.JsonElement {
         val runtime = runtimes.value[pluginId] ?: throw PluginException(pluginId, "expose", "插件未启用")
+        runtime.fatalError?.let { throw PluginException(pluginId, "expose", "插件运行时已终止: ${it.message}", it) }
         val reg = runtime.registrations.find {
             it.kind == me.rerere.plugin.manifest.PluginHookKind.EXPOSE &&
                 (it.meta as? kotlinx.serialization.json.JsonObject)?.get("name")
@@ -306,6 +313,7 @@ class PluginHost(
     /** 调用 ui.mount 注册的回调（点击入口、表单变更等）。 */
     suspend fun callUiHandler(pluginId: String, handlerId: String, args: kotlinx.serialization.json.JsonElement): kotlinx.serialization.json.JsonElement {
         val runtime = runtimes.value[pluginId] ?: throw PluginException(pluginId, "ui", "插件未启用")
+        runtime.fatalError?.let { throw PluginException(pluginId, "ui", "插件运行时已终止: ${it.message}", it) }
         return runtime.invoke("ui", handlerId, listOf(args))
     }
 

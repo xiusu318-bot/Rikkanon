@@ -242,7 +242,6 @@ class ChatVM(
         return viewModelScope.launch {
             chatService.compressConversation(
                 _conversationId,
-                conversation.value,
                 additionalPrompt,
                 keepRecentMessages
             ).onFailure {
@@ -253,6 +252,11 @@ class ChatVM(
 
     suspend fun forkMessage(message: UIMessage): Conversation {
         return chatService.forkConversationAtMessage(_conversationId, message.id)
+    }
+
+    /** 最小 fork：只留「最后一份摘要 .. 这条消息」的当前分支，丢掉历史版本与全部子代理。 */
+    suspend fun forkMinimalMessage(message: UIMessage): Conversation {
+        return chatService.forkMinimalFromCheckpoint(_conversationId, message.id)
     }
 
     fun deleteMessage(message: UIMessage) {
@@ -275,6 +279,11 @@ class ChatVM(
     ) {
         analytics.logEvent("ai_regenerate_at_message", null)
         chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg)
+    }
+
+    fun continueGeneration() {
+        analytics.logEvent("ai_continue_generation", null)
+        chatService.continueGeneration(_conversationId)
     }
 
     fun regenerateAtPart(

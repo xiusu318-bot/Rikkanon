@@ -43,6 +43,8 @@ fun CompressSettingsCard(
     val docTokensDesc = stringResource(R.string.setting_compress_doc_tokens_desc)
     val maxToolCallsTitle = stringResource(R.string.setting_compress_max_tool_calls)
     val maxToolCallsDesc = stringResource(R.string.setting_compress_max_tool_calls_desc)
+    val allowEditTitle = stringResource(R.string.setting_compress_allow_edit_summary)
+    val allowEditDesc = stringResource(R.string.setting_compress_allow_edit_summary_desc)
     val segmentTitle = stringResource(R.string.setting_compress_segment_messages)
     val segmentDesc = stringResource(R.string.setting_compress_segment_messages_desc)
     val tokenCostHint = stringResource(R.string.setting_compress_hint_token_cost)
@@ -103,6 +105,12 @@ fun CompressSettingsCard(
             }
 
             CompressMode.DOCUMENT -> {
+                switchItem(
+                    checked = settings.compressAllowEditSummary,
+                    onCheckedChange = { onUpdate(settings.copy(compressAllowEditSummary = it)) },
+                    headlineContent = { Text(allowEditTitle) },
+                    supportingContent = { Text(allowEditDesc) },
+                )
                 intSettingItem(
                     title = docMinCountTitle,
                     description = docCountDesc,

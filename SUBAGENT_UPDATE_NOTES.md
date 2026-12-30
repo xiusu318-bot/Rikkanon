@@ -135,7 +135,7 @@
   - 批次二测试里推算的步骤编号（第 7、11 步，最后一次工具调用第 3 步）未经验证，可能需要按实际结果修正。
 - **安装包**：`Rikkanon_v1.3.1_Release_arm64-v8a_subagent-fix.apk`（`versionCode = 194`，20,812,421 字节）
   - SHA-256：`65a0ad58a24dc1635f211c2d9af0a50f97dc8e7b9ce781258da059d06bfeb74f`
-  - 签名证书与之前一致（`5f0c7a18…`），可覆盖安装。
+  - 签名证书与之前一致，可覆盖安装。
 - **上一版包备份**：`backup/Rikkanon_v1.3.1_Release_arm64-v8a_subagent-fix_prev-84a15e89.apk`
   - 更早一版：`backup/Rikkanon_v1.3.1_Release_arm64-v8a_subagent-fix_prev-4bc1c328.apk`
 

@@ -193,13 +193,13 @@ internal val DEFAULT_SEGMENT_INSTRUCTION = """
 
 /** 文档式压缩的默认声明模板（占位符在运行时替换）。 */
 internal val DEFAULT_DOCUMENT_DECLARATION = """
-    [压缩声明] 请把上面这段对话压缩成若干份文档，供之后继续工作时使用。
+    [总结声明] 请把上面这段对话总结为若干份文档，供之后继续工作时使用。
 
     要求：
     - 用 write_compression_document 工具写文档，每份一个主题（例如：目标与约束 / 已改文件与现状 / 关键决定与理由 / 踩过的坑 / 待办与下一步），主题由你判断。
     - 文档数量：{doc_count_rule}
     - 每份篇幅：{doc_tokens_rule}
-    - 写文档的工具调用最多 {max_tool_calls} 次。
+    - 工具调用最多 {max_tool_calls} 次。
     - 写完就结束本轮：不要再调用其它工具，也不要输出多余的说明文字。
     - 只写这段对话里真实出现过的内容，不要编造。
 
@@ -232,10 +232,10 @@ object TaskPromptDefaults {
         TaskPromptKind.COMPRESS_DOCUMENT -> TaskPromptPreset(
             name = "默认",
             blocks = listOf(
-                contentMarkerBlock("待压缩的对话"),
+                contentMarkerBlock("待总结的对话"),
                 PromptBlock(
                     identifier = "declaration",
-                    name = "压缩声明",
+                    name = "总结声明",
                     role = MessageRole.USER,
                     content = DEFAULT_DOCUMENT_DECLARATION,
                 ),
@@ -244,7 +244,9 @@ object TaskPromptDefaults {
     }
 
     fun defaultSet(kind: TaskPromptKind, legacy: String? = null): TaskPromptSet {
-        val preset = defaultPreset(kind, legacy)
+        // 默认预设也要补一遍「任务内容」标记块：否则第一次规整（任务预设为空、直接建默认预设）和后续规整
+        // （已有预设、逐个补标记块）的结果不一致，第一次改设置时会把整份设置重建一遍
+        val preset = defaultPreset(kind, legacy).ensureContentMarker(kind.contentPlaceholder)
         return TaskPromptSet(task = kind.id, selectedId = preset.id, presets = listOf(preset))
     }
 

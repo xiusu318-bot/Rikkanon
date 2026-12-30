@@ -1609,7 +1609,7 @@ fun createConversationTools(
                     description = """
                         Compress a sub-agent conversation's history into a summary checkpoint, exactly like the human's manual "Compress History" button.
                         The sub-agent keeps running; its older messages stop being sent to the model and are replaced by the checkpoint summary (the original messages are kept for the user to read).
-                        It uses the compression mode configured in the app's compression settings, and cannot run while that sub-agent is generating.
+                        It uses the compression mode configured in the app's compression settings. If that sub-agent is generating, it finishes its current tool calls, pauses before its next request, compresses, then continues.
                     """.trimIndent().replace("\n", " "),
                     parameters = {
                         InputSchema.Obj(
@@ -1658,7 +1658,6 @@ fun createConversationTools(
                                 ?: 32
                             val result = chatService.compressConversation(
                                 conversationId = targetId,
-                                conversation = targetConv,
                                 additionalPrompt = additionalPrompt,
                                 keepRecentMessages = keepRecent,
                             )

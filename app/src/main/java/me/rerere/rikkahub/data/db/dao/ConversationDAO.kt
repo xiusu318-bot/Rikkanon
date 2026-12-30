@@ -24,13 +24,13 @@ interface ConversationDAO {
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC, id DESC")
     fun getUnfiledConversationsOfAssistantPaging(
         assistantId: String,
         sortByCreateTime: Boolean,
     ): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE folder_id = :folderId ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE folder_id = :folderId ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC, id DESC")
     fun getConversationsOfFolderPaging(
         folderId: String,
         sortByCreateTime: Boolean,
@@ -62,6 +62,10 @@ interface ConversationDAO {
 
     @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE id = :id)")
     suspend fun existsById(id: String): Boolean
+
+    /** 轻量监听一批父会话是否存在及其所属助手（不读 nodes / config 大字段，父会话删除时自动重发）。 */
+    @Query("SELECT id AS id, assistant_id AS assistantId FROM conversationentity WHERE id IN (:ids)")
+    fun observeIdAssistantRefsByIds(ids: List<String>): Flow<List<ConversationIdAssistantRef>>
 
     @Insert
     suspend fun insert(conversation: ConversationEntity)
@@ -98,6 +102,10 @@ interface ConversationDAO {
 
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId, config FROM conversationentity WHERE id IN (:ids)")
     suspend fun getLightConversationsByIds(ids: List<String>): List<LightConversationEntity>
+
+    /** 只查标题：fork 时算「标题(1)/(2)」去重用，不必把整个会话行（含 config / suggestions）拉出来。 */
+    @Query("SELECT title FROM conversationentity WHERE assistant_id = :assistantId")
+    suspend fun getTitlesOfAssistant(assistantId: String): List<String>
 
     @Query("UPDATE conversationentity SET update_at = :updateAt WHERE id = :id")
     suspend fun updateTimestamp(id: String, updateAt: Long)
@@ -139,3 +147,5 @@ interface ConversationDAO {
 data class ConversationDayCount(val day: String, val count: Int)
 
 data class AssistantConversationCount(val assistantId: String, val count: Int)
+
+data class ConversationIdAssistantRef(val id: String, val assistantId: String)

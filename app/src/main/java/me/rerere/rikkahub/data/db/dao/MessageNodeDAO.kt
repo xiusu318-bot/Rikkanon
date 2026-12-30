@@ -56,6 +56,16 @@ interface MessageNodeDAO {
         offset: Int,
     ): List<MessageNodeMetaRow>
 
+    /**
+     * 只读节点主键与位置，不碰 messages 大字段。
+     * 增量落库前用它校验「准备跳过的前缀」在库里是否仍然一致，不一致就退回全量重写。
+     */
+    @Query(
+        "SELECT id, node_index, select_index FROM message_node WHERE conversation_id = :conversationId " +
+            "ORDER BY node_index ASC"
+    )
+    suspend fun getNodeKeysOfConversation(conversationId: String): List<MessageNodeKeyRow>
+
     @Query("SELECT substr(messages, :startOneBased, :charCount) FROM message_node WHERE id = :nodeId")
     suspend fun getNodeMessagesChunk(
         nodeId: String,
@@ -88,6 +98,12 @@ data class MessageNodeMetaRow(
     @ColumnInfo("node_index") val nodeIndex: Int,
     @ColumnInfo("select_index") val selectIndex: Int,
     val msgLen: Int,
+)
+
+data class MessageNodeKeyRow(
+    val id: String,
+    @ColumnInfo("node_index") val nodeIndex: Int,
+    @ColumnInfo("select_index") val selectIndex: Int,
 )
 
 // 在 json_each() 的参数内校验 JSON，避免损坏行导致整个统计查询失败。

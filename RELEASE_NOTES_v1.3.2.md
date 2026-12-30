@@ -83,7 +83,7 @@
 
 - **ARM64 正式包**：`Rikkanon_v1.3.2_Release_arm64-v8a.apk`（`versionCode = 195`，`20,827,061` 字节）
 - **SHA-256**：`d7caf93b9ce930b5658de8bd9d7e813cac2a38f85a7c61e14d42c83951570b92`
-- **签名**：证书 SHA-256 `5f0c7a18cad3188c259c7ee95125d7e205dae3027658519d41c2f4a8c7dacff8`（`CN=Rikkanon, OU=AnonTokyo`），与 `v1.3.1` 一致，可直接覆盖安装
+- **签名**：与 `v1.3.1` 一致的签名证书，可直接覆盖安装
 
 ---
 
@@ -163,4 +163,4 @@
 
 - **ARM64 正式包**：`Rikkanon_v1.3.2_Release_arm64-v8a_perf-fix.apk`（`versionCode = 195`，`20,845,401` 字节）
 - **SHA-256**：`58470bc5fe0f53e48537a53b9e8ba202707b17358dd150a3e186f99e3b838342`
-- **签名**：证书 SHA-256 `5f0c7a18cad3188c259c7ee95125d7e205dae3027658519d41c2f4a8c7dacff8`（`CN=Rikkanon, OU=AnonTokyo`），可直接覆盖安装
+- **签名**：与历史版本一致的签名证书，可直接覆盖安装

@@ -22,5 +22,6 @@ android {
 }
 
 dependencies {
+    implementation(project(":workspace"))
     testImplementation(libs.junit)
 }

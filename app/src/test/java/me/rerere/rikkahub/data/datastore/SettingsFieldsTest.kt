@@ -15,6 +15,8 @@ import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.PromptPreset
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.model.Tag
+import me.rerere.rikkahub.data.model.TaskPromptPreset
+import me.rerere.rikkahub.data.model.TaskPromptSet
 import me.rerere.rikkahub.data.model.UIPreset
 import me.rerere.rikkahub.data.sync.s3.S3Config
 import me.rerere.rikkahub.ui.theme.CustomTheme
@@ -139,6 +141,23 @@ private val SAMPLE = Settings(
     ocrPrompt = "ocr",
     compressModelId = id(32),
     compressPrompt = "compress",
+    compressAllowEditSummary = true,
+    compressMode = CompressMode.DOCUMENT,
+    compressUseChatModel = true,
+    compressTargetTokens = 4096,
+    compressDocMinCount = 1,
+    compressDocMaxCount = 3,
+    compressDocMinTokens = 100,
+    compressDocMaxTokens = 500,
+    compressMaxToolCalls = 7,
+    compressSegmentMessages = 16,
+    taskPromptSets = listOf(
+        TaskPromptSet(
+            task = "title",
+            selectedId = id(50),
+            presets = listOf(TaskPromptPreset(id = id(51), name = "任务预设")),
+        ),
+    ),
     assistantId = id(20),
     providers = listOf(ProviderSetting.OpenAI(id = id(31), name = "Provider")),
     assistants = listOf(Assistant(id = id(20), name = "Assistant")),
@@ -211,6 +230,17 @@ private val STORED_KEYS = setOf(
     "ocr_prompt",
     "compress_model",
     "compress_prompt",
+    "compress_allow_edit_summary",
+    "compress_mode",
+    "compress_use_chat_model",
+    "compress_target_tokens",
+    "compress_doc_min_count",
+    "compress_doc_max_count",
+    "compress_doc_min_tokens",
+    "compress_doc_max_tokens",
+    "compress_max_tool_calls",
+    "compress_segment_messages",
+    "task_prompt_sets",
     "providers",
     "select_assistant",
     "assistants",

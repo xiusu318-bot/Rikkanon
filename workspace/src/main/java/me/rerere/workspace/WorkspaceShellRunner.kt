@@ -44,10 +44,12 @@ data class WorkspaceShellContext(
 
 class HostShellRunner : WorkspaceShellRunner {
     override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult {
-        val process = ProcessBuilder(defaultShell(), "-c", context.command)
-            .directory(context.workingDir)
-            .redirectErrorStream(false)
-            .start()
+        val process = synchronized(ProcessStartLock.lock) {
+            ProcessBuilder(defaultShell(), "-c", context.command)
+                .directory(context.workingDir)
+                .redirectErrorStream(false)
+                .start()
+        }
         return process.readResult(context.timeoutMillis, context.stdin)
     }
 

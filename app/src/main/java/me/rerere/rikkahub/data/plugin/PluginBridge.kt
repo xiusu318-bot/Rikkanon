@@ -39,6 +39,10 @@ import me.rerere.rikkahub.data.model.PromptBlock
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.PromptPreset
 import me.rerere.rikkahub.utils.JsonInstant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
@@ -140,6 +144,33 @@ class PluginBridge(val host: PluginHost) {
 
     fun hasHook(kind: String, assistant: Assistant? = null): Boolean = chain(kind).isNotEmpty()
 
+    private val _notices = MutableSharedFlow<String>(
+        replay = 0,
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    /** 插件在主路上出错被跳过时的提示（聊天页弹一条）。 */
+    val notices: SharedFlow<String> = _notices
+
+    private val lastSkipAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * 主路上的插件调用失败：记错误 + 提示，这个插件本次不参与（调用方保持原值继续）。
+     * 同一个插件同一个 hook 10 秒内只记一次，避免一条流里每个分片都刷一遍。
+     */
+    internal fun skip(runtime: PluginRuntime, hook: String, e: Throwable) {
+        val key = "${runtime.id}#$hook"
+        val now = System.currentTimeMillis()
+        val last = lastSkipAt.put(key, now)
+        if (last != null && now - last < SKIP_NOTICE_INTERVAL_MS) return
+        host.recordError(runtime.id, e)
+        _notices.tryEmit("插件「${runtime.manifest.name}」在 $hook 出错，已跳过（详见插件错误列表）")
+    }
+
+    private companion object {
+        const val SKIP_NOTICE_INTERVAL_MS = 10_000L
+    }
+
     fun hasMacros(): Boolean =
         host.chain(PluginHookKind.MACRO).isNotEmpty() || host.chain(PluginHookKind.PROMPT_BLOCK).isNotEmpty()
 
@@ -150,10 +181,35 @@ class PluginBridge(val host: PluginHost) {
      * 声明了 `when(ctx)` 的工具按当前上下文筛选；支持动态 `parameters(ctx)` 与 `systemPrompt(ctx)`。
      */
     suspend fun createTools(ctx: PluginCtx, existingNames: Set<String>): List<Tool> {
-        val registered = host.tools()
+        val registered = try {
+            host.tools()
+        } catch (e: Throwable) {
+            // 插件之间工具重名等：这一批插件工具都不挂，别让整轮生成起不来
+            host.recordError((e as? PluginException)?.pluginId ?: "unknown", e)
+            return emptyList()
+        }
         if (registered.isEmpty()) return emptyList()
-        return registered.filter { (runtime, reg) ->
-            if (reg.meta.jsonObject["hasWhen"]?.jsonPrimitive?.contentOrNull != "true") return@filter true
+        return registered.mapNotNull { (runtime, reg) ->
+            try {
+                buildPluginTool(runtime, reg, ctx, existingNames)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 这个插件的工具造不出来（when / parameters / systemPrompt 抛错、名字冲突…）：只跳过它
+                skip(runtime, "tool", e)
+                null
+            }
+        }
+    }
+
+    private suspend fun buildPluginTool(
+        runtime: PluginRuntime,
+        reg: PluginRegistration,
+        ctx: PluginCtx,
+        existingNames: Set<String>,
+    ): Tool? {
+        val meta = reg.meta.jsonObject
+        if (meta["hasWhen"]?.jsonPrimitive?.contentOrNull == "true") {
             val r = runtime.invokeInternal(
                 "tool.when", "__tool_when",
                 buildJsonObject {
@@ -161,83 +217,81 @@ class PluginBridge(val host: PluginHost) {
                     put("ctx", ctx.toJson())
                 },
             )
-            r.jsonPrimitive.contentOrNull == "true"
-        }.map { (runtime, reg) ->
-            val meta = reg.meta.jsonObject
-            val name = reg.toolName
-            if (name in existingNames) {
-                throw PluginException(runtime.id, "tool", "工具名 \"$name\" 与内置或 MCP 工具冲突")
-            }
-            val schemaObj = if (meta.getValue("hasDynamicParameters").jsonPrimitive.boolean) {
-                val dyn = runtime.invokeInternal(
-                    "tool.parameters", "__tool_params",
-                    buildJsonObject {
-                        put("handler", reg.handlerId)
-                        put("ctx", ctx.toJson())
-                    },
-                )
-                dyn as? JsonObject
-                    ?: throw PluginException(runtime.id, "tool.parameters", "工具 $name 的 parameters(ctx) 必须返回 JSON Schema 对象")
-            } else {
-                meta["parameters"] as? JsonObject
-            }
-            val resolvedSysPrompt = if (meta.getValue("hasDynamicSystemPrompt").jsonPrimitive.boolean) {
-                val dyn = runtime.invokeInternal(
-                    "tool.systemPrompt", "__tool_sysprompt",
-                    buildJsonObject {
-                        put("handler", reg.handlerId)
-                        put("ctx", ctx.toJson())
-                    },
-                )
-                dyn.jsonPrimitive.content
-            } else {
-                meta["systemPrompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            }
-            val approval = meta["approval"]?.jsonPrimitive?.contentOrNull ?: "auto"
-            Tool(
-                name = name,
-                description = meta["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                parameters = { schemaObj?.let(::toInputSchema) },
-                systemPrompt = { _, _ -> resolvedSysPrompt },
-                needsApproval = { approval == "user" },
-                display = meta["display"] as? JsonObject,
-                endTurn = meta["endTurn"]?.jsonPrimitive?.contentOrNull == "true",
-                execute = { args ->
-                    // 插件工具只由 GenerationLoop 执行，执行时一定带有 ToolProgressElement
-                    val progressElement = kotlinx.coroutines.currentCoroutineContext()[ToolProgressElement]!!
-                    val token = PluginToolProgress.register { rawParts ->
-                        progressElement.onProgress(partsOf(runtime, "tool.progress", rawParts))
-                    }
-                    // 等待用户回答 ctx.askUser 的时间不计入插件调用超时
-                    val callPause = me.rerere.plugin.runtime.PluginCallPause()
-                    val askToken = me.rerere.plugin.host.PluginToolAskUser.register { spec ->
-                        callPause.pause()
-                        try {
-                            progressElement.onAskUser(spec)
-                        } finally {
-                            callPause.resume()
-                        }
-                    }
-                    try {
-                        val result = runtime.invokeInternal(
-                            "tool", "__tool",
-                            buildJsonObject {
-                                put("handler", reg.handlerId)
-                                put("token", token)
-                                put("askToken", askToken)
-                                put("args", args)
-                                put("ctx", ctx.toJson())
-                            },
-                            pause = callPause,
-                        )
-                        toolResultToParts(runtime, result)
-                    } finally {
-                        PluginToolProgress.remove(token)
-                        me.rerere.plugin.host.PluginToolAskUser.remove(askToken)
-                    }
+            if (r.jsonPrimitive.contentOrNull != "true") return null
+        }
+        val name = reg.toolName
+        if (name in existingNames) {
+            throw PluginException(runtime.id, "tool", "工具名 \"$name\" 与内置或 MCP 工具冲突")
+        }
+        val schemaObj = if (meta.getValue("hasDynamicParameters").jsonPrimitive.boolean) {
+            val dyn = runtime.invokeInternal(
+                "tool.parameters", "__tool_params",
+                buildJsonObject {
+                    put("handler", reg.handlerId)
+                    put("ctx", ctx.toJson())
                 },
             )
+            dyn as? JsonObject
+                ?: throw PluginException(runtime.id, "tool.parameters", "工具 $name 的 parameters(ctx) 必须返回 JSON Schema 对象")
+        } else {
+            meta["parameters"] as? JsonObject
         }
+        val resolvedSysPrompt = if (meta.getValue("hasDynamicSystemPrompt").jsonPrimitive.boolean) {
+            val dyn = runtime.invokeInternal(
+                "tool.systemPrompt", "__tool_sysprompt",
+                buildJsonObject {
+                    put("handler", reg.handlerId)
+                    put("ctx", ctx.toJson())
+                },
+            )
+            dyn.jsonPrimitive.content
+        } else {
+            meta["systemPrompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        }
+        val approval = meta["approval"]?.jsonPrimitive?.contentOrNull ?: "auto"
+        return Tool(
+            name = name,
+            description = meta["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            parameters = { schemaObj?.let(::toInputSchema) },
+            systemPrompt = { _, _ -> resolvedSysPrompt },
+            needsApproval = { approval == "user" },
+            display = meta["display"] as? JsonObject,
+            endTurn = meta["endTurn"]?.jsonPrimitive?.contentOrNull == "true",
+            execute = { args ->
+                // 插件工具只由 GenerationLoop 执行，执行时一定带有 ToolProgressElement
+                val progressElement = kotlinx.coroutines.currentCoroutineContext()[ToolProgressElement]!!
+                val token = PluginToolProgress.register { rawParts ->
+                    progressElement.onProgress(partsOf(runtime, "tool.progress", rawParts))
+                }
+                // 等待用户回答 ctx.askUser 的时间不计入插件调用超时
+                val callPause = me.rerere.plugin.runtime.PluginCallPause()
+                val askToken = me.rerere.plugin.host.PluginToolAskUser.register { spec ->
+                    callPause.pause()
+                    try {
+                        progressElement.onAskUser(spec)
+                    } finally {
+                        callPause.resume()
+                    }
+                }
+                try {
+                    val result = runtime.invokeInternal(
+                        "tool", "__tool",
+                        buildJsonObject {
+                            put("handler", reg.handlerId)
+                            put("token", token)
+                            put("askToken", askToken)
+                            put("args", args)
+                            put("ctx", ctx.toJson())
+                        },
+                        pause = callPause,
+                    )
+                    toolResultToParts(runtime, result)
+                } finally {
+                    PluginToolProgress.remove(token)
+                    me.rerere.plugin.host.PluginToolAskUser.remove(askToken)
+                }
+            },
+        )
     }
 
     /**
@@ -248,7 +302,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.TOOLS_LIST)
         if (handlers.isEmpty()) return tools
         var current = tools
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonArray(current.map { t ->
                 buildJsonObject {
                     put("name", t.name)
@@ -288,6 +342,10 @@ class PluginBridge(val host: PluginHost) {
                     else -> throw PluginException(runtime.id, PluginHookKind.TOOLS_LIST, "tools.list 数组项必须是对象或字符串")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.TOOLS_LIST, e)
         }
         return current
     }
@@ -339,7 +397,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(kind, assistant)
         if (handlers.isEmpty()) return messages
         var current = messages
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val synById = current.associate { it.id.toString() to it.isSynthetic }
             val encoded = JsonArray(
                 current.map { msg ->
@@ -382,6 +440,10 @@ class PluginBridge(val host: PluginHost) {
             } catch (e: Exception) {
                 throw PluginException(runtime.id, kind, "返回的消息格式不合法: ${e.message}", e)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, kind, e)
         }
         return current
     }
@@ -394,7 +456,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.PRESET_BEFORE_ASSEMBLE, assistant)
         if (handlers.isEmpty()) return preset
         var current = preset
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonInstant.encodeToJsonElement(PromptPreset.serializer(), current)
             val result = runtime.invoke(PluginHookKind.PRESET_BEFORE_ASSEMBLE, reg.handlerId, listOf(encoded, ctx.toJson()))
             if (result is JsonNull) continue
@@ -412,6 +474,10 @@ class PluginBridge(val host: PluginHost) {
             } catch (e: Exception) {
                 throw PluginException(runtime.id, PluginHookKind.PRESET_BEFORE_ASSEMBLE, "返回的预设格式不合法: ${e.message}", e)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.PRESET_BEFORE_ASSEMBLE, e)
         }
         return current
     }
@@ -450,7 +516,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.LOREBOOK_ACTIVATED, assistant)
         if (handlers.isEmpty()) return entries
         var current = entries
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonInstant.encodeToJsonElement(ListSerializer(PromptInjection.RegexInjection.serializer()), current)
             val result = runtime.invoke(PluginHookKind.LOREBOOK_ACTIVATED, reg.handlerId, listOf(encoded, ctx.toJson()))
             if (result is JsonNull) continue
@@ -459,6 +525,10 @@ class PluginBridge(val host: PluginHost) {
             } catch (e: Exception) {
                 throw PluginException(runtime.id, PluginHookKind.LOREBOOK_ACTIVATED, "返回的世界书条目格式不合法: ${e.message}", e)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.LOREBOOK_ACTIVATED, e)
         }
         return current
     }
@@ -474,7 +544,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.PARAMS_BEFORE_SEND, assistant)
         if (handlers.isEmpty()) return params
         var current = params
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val payload = buildJsonObject {
                 current.temperature?.let { put("temperature", it) }
                 current.topP?.let { put("topP", it) }
@@ -518,6 +588,10 @@ class PluginBridge(val host: PluginHost) {
                 customHeaders = newHeaders,
                 customBody = newBody,
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.PARAMS_BEFORE_SEND, e)
         }
         return current
     }
@@ -559,11 +633,15 @@ class PluginBridge(val host: PluginHost) {
             depth?.let { put("depth", it) }
             assistant?.id?.let { put("assistantId", it.toString()) }
         }
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val result = runtime.invoke(PluginHookKind.REGEX, reg.handlerId, listOf(JsonPrimitive(current), info))
             if (result is JsonNull) continue
             current = (result as? JsonPrimitive)?.content
                 ?: throw PluginException(runtime.id, PluginHookKind.REGEX, "replace() 必须返回字符串或 undefined")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.REGEX, e)
         }
         return current
     }
@@ -585,7 +663,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.CONVERSATION_BEFORE_SAVE)
         if (handlers.isEmpty()) return conversation
         var current = conversation
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonInstant.encodeToJsonElement(Conversation.serializer(), current)
             val result = runtime.invoke(PluginHookKind.CONVERSATION_BEFORE_SAVE, reg.handlerId, listOf(encoded, ctx.toJson()))
             if (result is JsonNull) continue
@@ -596,6 +674,10 @@ class PluginBridge(val host: PluginHost) {
             }
             // id 不可变
             current = decoded.copy(id = conversation.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.CONVERSATION_BEFORE_SAVE, e)
         }
         return current
     }
@@ -609,7 +691,7 @@ class PluginBridge(val host: PluginHost) {
         if (handlers.isEmpty()) return results
         var current = results
         val ctx = PluginCtx(task = "other", assistantId = assistantId)
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonArray(current.map { r ->
                 buildJsonObject {
                     put("nodeId", r.nodeId)
@@ -641,6 +723,10 @@ class PluginBridge(val host: PluginHost) {
                     updateAt = Instant.ofEpochMilli(o["updateAt"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()),
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.SEARCH_RESULTS, e)
         }
         return current
     }
@@ -649,11 +735,15 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(PluginHookKind.INPUT_BEFORE_SAVE, assistant)
         if (handlers.isEmpty()) return parts
         var current = parts
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val encoded = JsonInstant.encodeToJsonElement(ListSerializer(UIMessagePart.serializer()), current)
             val result = runtime.invoke(PluginHookKind.INPUT_BEFORE_SAVE, reg.handlerId, listOf(encoded, ctx.toJson()))
             if (result is JsonNull) continue
             current = partsOf(runtime, PluginHookKind.INPUT_BEFORE_SAVE, result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.INPUT_BEFORE_SAVE, e)
         }
         return current
     }
@@ -671,12 +761,16 @@ class PluginBridge(val host: PluginHost) {
             put("mime", document.mime)
             filePath?.let { put("path", it) }
         }
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val result = runtime.invoke(PluginHookKind.ATTACHMENT_PARSE, reg.handlerId, listOf(payload, ctx.toJson()))
             if (result is JsonNull) continue
             if (result is JsonPrimitive) return result.content
             if (result is JsonObject && "text" in result) return result["text"]!!.jsonPrimitive.content
             throw PluginException(runtime.id, PluginHookKind.ATTACHMENT_PARSE, "返回值必须是字符串或 { text } 或 undefined")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.ATTACHMENT_PARSE, e)
         }
         return null
     }
@@ -688,9 +782,13 @@ class PluginBridge(val host: PluginHost) {
     suspend fun taskReplace(task: String, input: JsonObject, ctx: PluginCtx): JsonElement? {
         val handlers = chain(PluginHookKind.task(task, "replace"))
         if (handlers.isEmpty()) return null
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val result = runtime.invoke(PluginHookKind.task(task, "replace"), reg.handlerId, listOf(input, ctx.toJson()))
             if (result !is JsonNull) return result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.task(task, "replace"), e)
         }
         return null
     }
@@ -700,7 +798,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(kind)
         if (handlers.isEmpty()) return TaskBeforeResult.Proceed(prompt)
         var current = prompt
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val arg = JsonObject(extra + ("prompt" to JsonPrimitive(current)))
             val result = runtime.invoke(kind, reg.handlerId, listOf(arg, ctx.toJson()))
             if (result is JsonNull) continue
@@ -718,6 +816,10 @@ class PluginBridge(val host: PluginHost) {
                 result is JsonObject && "prompt" in result -> current = result["prompt"]!!.jsonPrimitive.content
                 else -> throw PluginException(runtime.id, kind, "返回值必须是字符串、{ prompt } 或 { result }")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, kind, e)
         }
         return TaskBeforeResult.Proceed(current)
     }
@@ -727,7 +829,7 @@ class PluginBridge(val host: PluginHost) {
         val handlers = chain(kind)
         if (handlers.isEmpty()) return output
         var current = output
-        for ((runtime, reg) in handlers) {
+        for ((runtime, reg) in handlers) try {
             val result = runtime.invoke(kind, reg.handlerId, listOf(JsonPrimitive(current), extra, ctx.toJson()))
             if (result is JsonNull) continue
             current = when (result) {
@@ -737,6 +839,10 @@ class PluginBridge(val host: PluginHost) {
                     ?: throw PluginException(runtime.id, kind, "返回对象需包含 text 字段")
                 else -> throw PluginException(runtime.id, kind, "返回值格式不合法")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, kind, e)
         }
         return current
     }
@@ -751,7 +857,7 @@ class PluginBridge(val host: PluginHost) {
 
     suspend fun toolBefore(tool: UIMessagePart.Tool, args: JsonElement, assistant: Assistant, ctx: PluginCtx): ToolBeforeResult {
         var currentArgs = args
-        for ((runtime, reg) in chain(PluginHookKind.TOOL_BEFORE, assistant)) {
+        for ((runtime, reg) in chain(PluginHookKind.TOOL_BEFORE, assistant)) try {
             val result = runtime.invoke(PluginHookKind.TOOL_BEFORE, reg.handlerId, listOf(callJson(tool, currentArgs), ctx.toJson()))
             if (result is JsonNull) continue
             val obj = result as? JsonObject
@@ -762,24 +868,32 @@ class PluginBridge(val host: PluginHost) {
                 "args" in obj -> currentArgs = obj["args"]!!
                 else -> throw PluginException(runtime.id, PluginHookKind.TOOL_BEFORE, "返回对象需包含 args / deny / result 之一")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.TOOL_BEFORE, e)
         }
         return ToolBeforeResult.Proceed(currentArgs)
     }
 
     suspend fun toolAfter(tool: UIMessagePart.Tool, args: JsonElement, output: List<UIMessagePart>, assistant: Assistant, ctx: PluginCtx): List<UIMessagePart> {
         var current = output
-        for ((runtime, reg) in chain(PluginHookKind.TOOL_AFTER, assistant)) {
+        for ((runtime, reg) in chain(PluginHookKind.TOOL_AFTER, assistant)) try {
             val payload = JsonObject(callJson(tool, args) + ("output" to JsonInstant.encodeToJsonElement(ListSerializer(UIMessagePart.serializer()), current)))
             val result = runtime.invoke(PluginHookKind.TOOL_AFTER, reg.handlerId, listOf(payload, ctx.toJson()))
             if (result is JsonNull) continue
             current = partsOf(runtime, PluginHookKind.TOOL_AFTER, result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.TOOL_AFTER, e)
         }
         return current
     }
 
     /** 返回 null 表示没有插件表态；"auto" / "user" / "main_agent" / Deny 原因。 */
     suspend fun approvalDecide(tool: UIMessagePart.Tool, assistant: Assistant, ctx: PluginCtx): ApprovalDecision? {
-        for ((runtime, reg) in chain(PluginHookKind.APPROVAL, assistant)) {
+        for ((runtime, reg) in chain(PluginHookKind.APPROVAL, assistant)) try {
             val result = runtime.invoke(PluginHookKind.APPROVAL, reg.handlerId, listOf(callJson(tool, tool.inputAsJson()), ctx.toJson()))
             if (result is JsonNull) continue
             return when {
@@ -790,6 +904,10 @@ class PluginBridge(val host: PluginHost) {
                 result is JsonObject && "deny" in result -> ApprovalDecision.Deny(result["deny"]!!.jsonPrimitive.content)
                 else -> throw PluginException(runtime.id, PluginHookKind.APPROVAL, "未知审批结果: $result")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.APPROVAL, e)
         }
         return null
     }
@@ -811,7 +929,7 @@ class PluginBridge(val host: PluginHost) {
         var result = text
         val promptBlocks = host.chain(PluginHookKind.PROMPT_BLOCK)
         if (promptBlocks.isNotEmpty()) {
-            for ((runtime, reg) in promptBlocks) {
+            for ((runtime, reg) in promptBlocks) try {
                 val type = reg.meta.jsonObject["name"]!!.jsonPrimitive.content
                 val regex = Regex(
                     "\\{\\{\\s*plugin:" + Regex.escape(runtime.id) + ":" + Regex.escape(type) + "(?::([^}]*))?\\}\\}",
@@ -832,11 +950,15 @@ class PluginBridge(val host: PluginHost) {
                 }
                 sb.append(result, last, result.length)
                 result = sb.toString()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                skip(runtime, PluginHookKind.PROMPT_BLOCK, e)
             }
         }
         val macros = host.chain(PluginHookKind.MACRO)
         if (macros.isEmpty()) return result
-        for ((runtime, reg) in macros) {
+        for ((runtime, reg) in macros) try {
             val name = reg.meta.jsonObject["name"]!!.jsonPrimitive.content
             val regex = Regex("\\{\\{" + Regex.escape(name) + "(?::([^}]*))?\\}\\}", RegexOption.IGNORE_CASE)
             if (!regex.containsMatchIn(result)) continue
@@ -854,6 +976,10 @@ class PluginBridge(val host: PluginHost) {
             }
             sb.append(result, last, result.length)
             result = sb.toString()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            skip(runtime, PluginHookKind.MACRO, e)
         }
         return result
     }
@@ -864,18 +990,27 @@ class PluginBridge(val host: PluginHost) {
     suspend fun openStream(assistant: Assistant, ctx: PluginCtx): PluginStreamSession? {
         val handlers = chain(PluginHookKind.STREAM, assistant)
         if (handlers.isEmpty()) return null
-        val stages = handlers.map { (runtime, reg) ->
-            val sid = runtime.invokeInternal(
-                PluginHookKind.STREAM, "__stream_open",
-                buildJsonObject {
-                    put("handler", reg.handlerId)
-                    put("ctx", ctx.toJson())
-                },
-            ).jsonPrimitive.content
-            val types = (reg.meta.jsonObject["types"] as? JsonArray)?.map { it.jsonPrimitive.content }?.toSet()
-            PluginStreamSession.Stage(runtime, reg, sid, types)
+        val stages = handlers.mapNotNull { (runtime, reg) ->
+            try {
+                val sid = runtime.invokeInternal(
+                    PluginHookKind.STREAM, "__stream_open",
+                    buildJsonObject {
+                        put("handler", reg.handlerId)
+                        put("ctx", ctx.toJson())
+                    },
+                ).jsonPrimitive.content
+                val types = (reg.meta.jsonObject["types"] as? JsonArray)?.map { it.jsonPrimitive.content }?.toSet()
+                PluginStreamSession.Stage(runtime, reg, sid, types)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 这个插件开不了流会话：本次请求不带它
+                skip(runtime, PluginHookKind.STREAM, e)
+                null
+            }
         }
-        return PluginStreamSession(stages)
+        if (stages.isEmpty()) return null
+        return PluginStreamSession(stages, this)
     }
 }
 
@@ -889,22 +1024,56 @@ sealed interface ApprovalDecision {
 }
 
 /** 一条响应流上的插件处理管线：插件 i 的输出依次交给插件 i+1。 */
-class PluginStreamSession(private val stages: List<Stage>) {
-    class Stage(val runtime: PluginRuntime, val reg: PluginRegistration, val sid: String, val types: Set<String>?)
+class PluginStreamSession(
+    private val stages: List<Stage>,
+    private val bridge: PluginBridge,
+) {
+    class Stage(val runtime: PluginRuntime, val reg: PluginRegistration, val sid: String, val types: Set<String>?) {
+        /** 这条 stage 还参不参与：注册被注销、运行时挂掉、或本次流里抛过错之后就不再调用它。 */
+        var alive = true
+        var checkedVersion = runtime.registrationVersion
+    }
+
+    private fun Stage.isAlive(): Boolean {
+        if (runtime.fatalError != null) {
+            alive = false
+            return false
+        }
+        if (runtime.registrationVersion != checkedVersion) {
+            checkedVersion = runtime.registrationVersion
+            alive = runtime.hasRegistration(reg.handlerId)
+        }
+        return alive
+    }
 
     suspend fun process(chunk: StreamChunk): List<StreamChunk> = runFrom(0, listOf(chunk))
 
     suspend fun end(): List<StreamChunk> {
         var pending = emptyList<StreamChunk>()
-        val out = mutableListOf<StreamChunk>()
-        for ((i, stage) in stages.withIndex()) {
-            // 前面插件 end() 产出的事件先经过当前插件，再结束当前插件
-            pending = runStage(stage, pending)
-            val tail = stage.runtime.invokeInternal(PluginHookKind.STREAM, "__stream_end", buildJsonObject { put("sid", stage.sid) })
-            pending = pending + decode(stage, tail)
-            if (i == stages.lastIndex) out += pending
+        for (stage in stages) {
+            if (!stage.isAlive()) {
+                // 插件已经注销（或运行时挂了）：不再调用它，通知 JS 释放这条流的实例
+                if (stage.runtime.fatalError == null) {
+                    runCatching {
+                        stage.runtime.invokeInternal(PluginHookKind.STREAM, "__stream_abort", buildJsonObject { put("sid", stage.sid) })
+                    }
+                }
+                continue
+            }
+            try {
+                // 前面插件 end() 产出的事件先经过当前插件，再结束当前插件
+                pending = runStage(stage, pending)
+                val tail = stage.runtime.invokeInternal(PluginHookKind.STREAM, "__stream_end", buildJsonObject { put("sid", stage.sid) })
+                pending = pending + decode(stage, tail)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 插件的 end() 失败：它已经产出的事件照常放行，本次流不再参与
+                bridge.skip(stage.runtime, PluginHookKind.STREAM, e)
+                stage.alive = false
+            }
         }
-        return out
+        return pending
     }
 
     suspend fun abort() {
@@ -922,7 +1091,7 @@ class PluginStreamSession(private val stages: List<Stage>) {
     }
 
     private suspend fun runStage(stage: Stage, chunks: List<StreamChunk>): List<StreamChunk> {
-        if (chunks.isEmpty()) return chunks
+        if (chunks.isEmpty() || !stage.isAlive()) return chunks
         val out = mutableListOf<StreamChunk>()
         for (chunk in chunks) {
             val encoded = JsonInstant.encodeToJsonElement(StreamChunk.serializer(), chunk).jsonObject
@@ -931,14 +1100,23 @@ class PluginStreamSession(private val stages: List<Stage>) {
                 out += chunk
                 continue
             }
-            val result = stage.runtime.invokeInternal(
-                PluginHookKind.STREAM, "__stream_chunk",
-                buildJsonObject {
-                    put("sid", stage.sid)
-                    put("chunk", encoded)
-                },
-            )
-            out += decode(stage, result)
+            out += try {
+                val result = stage.runtime.invokeInternal(
+                    PluginHookKind.STREAM, "__stream_chunk",
+                    buildJsonObject {
+                        put("sid", stage.sid)
+                        put("chunk", encoded)
+                    },
+                )
+                decode(stage, result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 这个插件本次流不再参与：分片原样放行
+                bridge.skip(stage.runtime, PluginHookKind.STREAM, e)
+                stage.alive = false
+                listOf(chunk)
+            }
         }
         return out
     }

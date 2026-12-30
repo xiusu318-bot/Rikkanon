@@ -18,8 +18,11 @@
 2. **核心理念（动态挂靠，不开不生效）**：
    - 宿主本身只提供空白插槽与 Hook 管道，不预置任何插件。
    - 插件在启用时执行 `main.js`，通过全局对象 **`rikka`** 动态注册工具、Hook、服务或 UI 挂载项。**无需在 `manifest.json` 中声明注册了哪些 Hook 或工具**。
-3. **错误处理原则（老实报错，绝不静默兜底）**：
+3. **错误处理原则（老实报错，但不打爆主路）**：
    - 注册未知的 Hook 名、事件名、UI 挂载点，或调用未声明权限的 API，宿主会直接抛出 `[plugin:<id>] <hook>: ...` 错误，不会静默忽略。
+   - **生成链路上的 hook**（`chat.history` / `preset.beforeAssemble` / `lorebook.activated` / `prompt.assembled` / `messages.beforeSend` / `params.beforeSend` / `onStream` / `response.visual` / `response.finish` / `tool.before` / `tool.after` / `approval.decide` / `intercept` / 插件正则与宏 / 后台任务钩子 / `conversation.beforeSave` 等）抛错、超时或返回格式不合法时，**这个插件本次不参与**（按没有它处理），主路继续；错误记入插件错误列表，聊天页给一条提示。
+   - **用户显式选的东西**仍然直接报错：插件工具执行（变成工具错误结果）、插件提供的渠道 / 搜索 / TTS / ASR / 媒体生成、插件面板、`rikka.expose`。
+   - **运行时崩溃**（插件 JS 抛异常、QuickJS 内存超限）：该插件立刻不再参与任何 hook，QuickJS 实例被释放，**不会自动重启**——排查后到插件详情页停用再启用或「重新加载插件」。
    - 宿主没有预留 Hook 的地方，可用 `rikka.hook` 直接拦截对应的 Java/Kotlin 方法（见第六章）。
 
 ---
@@ -240,7 +243,7 @@ rikka.onStream(
 
 ---
 
-### 4. HTTP 原始层中间件与 SSE 工具：`rikka.intercept(fn)` & `rikka.sse`
+### 4. HTTP 原始层中间件与 SSE 工具：`rikka.intercept(fn, options?)` & `rikka.sse`
 
 挂载在 OkHttp 应用层拦截器上，可改写任意 Provider 发出的原始 HTTP 请求体、请求头或流式 SSE 响应体。
 
@@ -257,6 +260,21 @@ rikka.intercept(async (req, next, ctx) => {
   return next(req);
 });
 ```
+
+- **注册级匹配 `options.match`（可选）**：让宿主在把请求送进 QuickJS **之前**先判断，不匹配的请求这个插件完全不参与——不读请求体、不序列化、不进 JS（handler 里的判断照旧可以留着兜底）。
+  ```js
+  rikka.intercept(async (req, next, ctx) => { /* ... */ }, {
+    match: {
+      method: "POST",                              // 字符串或字符串数组，不区分大小写
+      url: "https://z.rikka.invalid/*/responses",  // `*` 匹配任意字符，整体不区分大小写
+      task: "chat",                                // ctx.task，字符串或字符串数组
+    },
+  });
+  ```
+  - 三个键都可省略；写了哪个就都要满足（AND）。未知键、类型不对（非空字符串 / 非空字符串数组之外的写法）在**注册时直接报错**。
+  - 按「轮到该插件时的请求」判断：前面的插件改过 URL / method 之后，后面的插件按改后的值匹配。
+  - 所有 intercept 都不匹配时，宿主直接放行，连拦截会话都不建。
+  - 没写 `match` 就是旧行为：每个经过该 OkHttp client 的请求都会把 `req`（含 body 字符串）送进 JS，由 handler 自己判断。
 - **改写流式 SSE 响应（配合 `rikka.sse.parse` / `rikka.sse.encode`）**：
   ```js
   rikka.intercept(async (req, next, ctx) => {
@@ -476,6 +494,17 @@ rikka.hook.unhook(h.id);       // 传 id 字符串也行
 ```
 
 三条路各有各的生命周期管理，**不需要也不应该合并**：`rikka.off` 只管注册表，管不到已经替换掉 ART 方法入口的 Hook；反过来 `unhook` 也不影响注册表里的监听。
+
+**注销后哪些立刻停、哪些不会**：
+
+| 东西 | `rikka.off` / `ui.unmount` 之后 |
+|---|---|
+| hook 链、宏 / 提示词块 / 正则、工具、UI 挂载、expose | 下一次调用就不再带上它 |
+| 进行中的 `onStream` 会话 / `intercept` 会话 | 立刻停止调用这个 handler（流照常走完，JS 侧的流实例会被释放） |
+| 声明式资源（世界书 / 快捷消息 / Skill）与服务（渠道 / 搜索 / TTS / ASR / 媒体生成） | 下一次同步时从宿主移除；Skill 目录会从磁盘删掉 |
+| `rikka.schedule` 定时任务 | 下一次同步时取消对应的 periodic work |
+| `rikka.ws` 连接、`fetch({ stream: true })` 没读完的响应体、`rikka.java` 句柄 | **不归注册表管**，只有停用插件时（或自己 `close()` / `release()`）才释放 |
+| ART 方法 Hook | 用 `h.unhook()` / `rikka.hook.unhook(h)` 自己解；停用插件时自动全解 |
 
 > **WebView 面板里的 `window.rikka.on(event, fn)` 是第四套**（面板内事件订阅，见第四章第 9 节），只在那个面板的 window 生命周期内有效，面板关闭即失效，没有也不需要注销接口。
 

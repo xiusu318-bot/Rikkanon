@@ -151,6 +151,7 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         plain(COMPRESS_DOC_MIN_TOKENS, Settings::compressDocMinTokens) { copy(compressDocMinTokens = it) },
         plain(COMPRESS_DOC_MAX_TOKENS, Settings::compressDocMaxTokens) { copy(compressDocMaxTokens = it) },
         plain(COMPRESS_MAX_TOOL_CALLS, Settings::compressMaxToolCalls) { copy(compressMaxToolCalls = it) },
+        plain(COMPRESS_ALLOW_EDIT_SUMMARY, Settings::compressAllowEditSummary) { copy(compressAllowEditSummary = it) },
         plain(COMPRESS_SEGMENT_MESSAGES, Settings::compressSegmentMessages) { copy(compressSegmentMessages = it) },
         json(TASK_PROMPT_SETS, Settings::taskPromptSets) { copy(taskPromptSets = it) },
 

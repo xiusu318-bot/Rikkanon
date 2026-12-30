@@ -101,7 +101,25 @@ internal val PLUGIN_BOOTSTRAP_JS = """
       if (dynSysPrompt) handlers[id + ":systemPrompt"] = def.systemPrompt;
       return id;
     },
-    intercept(fn) { return register("intercept", null, fn); },
+    // options.match：注册级匹配条件，宿主在把请求送进 QuickJS 之前先判断；不匹配的请求这个插件完全不参与
+    intercept(fn, options) {
+      const match = options && options.match;
+      if (match !== undefined && match !== null) {
+        if (typeof match !== "object" || Array.isArray(match)) throw new TypeError("intercept: match must be an object");
+        Object.keys(match).forEach((k) => {
+          if (["method", "url", "task"].indexOf(k) < 0) throw new TypeError("intercept: unknown match key " + k);
+        });
+        ["method", "url", "task"].forEach((k) => {
+          const v = match[k];
+          if (v === undefined || v === null) return;
+          const ok = typeof v === "string"
+            ? v.length > 0
+            : (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.length > 0));
+          if (!ok) throw new TypeError("intercept: match." + k + " must be a non-empty string or a non-empty array of non-empty strings");
+        });
+      }
+      return register("intercept", { match: match === undefined ? null : match }, fn);
+    },
     onStream(factory, options) {
       const meta = { types: (options && options.types) || null };
       return register("stream", meta, factory);

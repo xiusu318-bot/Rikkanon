@@ -90,6 +90,7 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Fullscreen
+import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -148,6 +149,8 @@ fun ChatInput(
     voiceState: VoiceSessionState = VoiceSessionState(),
     onStopVoiceMode: () -> Unit = {},
     inCustomLayout: Boolean = false,
+    canContinueGeneration: Boolean = false,
+    onContinueClick: () -> Unit = {},
 ) {
     val toaster = LocalToaster.current
     val containerColor = MaterialTheme.colorScheme.surfaceContainerLow
@@ -167,6 +170,28 @@ fun ChatInput(
         providers = settings.providers,
         type = ModelType.CHAT,
     )
+
+    // 只作用于底部这颗实体发送键：空输入工具尾时接管原本灰掉的禁用态；不改 onSendClick、键盘发送和 "send" 动作。
+    val showContinue = canContinueGeneration && !loading && state.isEmpty() && !state.isEditing()
+
+    fun onPrimaryButtonClick() {
+        if (loading && state.isEmpty()) onCancelClick()
+        else if (showContinue) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            onContinueClick()
+        } else {
+            onSendClick()
+        }
+    }
+
+    fun onPrimaryButtonLongClick() {
+        if (!showContinue) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            if (loading && state.isEmpty()) onCancelClick() else onLongSendClick()
+        }
+    }
 
     fun sendMessage() {
         focusManager.clearFocus(force = true)
@@ -335,9 +360,10 @@ fun ChatInput(
                     SendButton(
                         loading = loading,
                         empty = state.isEmpty(),
+                        continueMode = showContinue,
                         customColorHex = info.node.textColorHex,
-                        onClick = { sendMessage() },
-                        onLongClick = { sendMessageWithoutAnswer() },
+                        onClick = { onPrimaryButtonClick() },
+                        onLongClick = { onPrimaryButtonLongClick() },
                     )
                 }
             },
@@ -582,8 +608,9 @@ fun ChatInput(
                                 SendButton(
                                     loading = loading,
                                     empty = state.isEmpty(),
-                                    onClick = { sendMessage() },
-                                    onLongClick = { sendMessageWithoutAnswer() },
+                                    continueMode = showContinue,
+                                    onClick = { onPrimaryButtonClick() },
+                                    onLongClick = { onPrimaryButtonLongClick() },
                                 )
                             }
                         }
@@ -606,21 +633,23 @@ private fun SendButton(
     empty: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    continueMode: Boolean = false,
     customColorHex: String = "",
     modifier: Modifier = Modifier,
 ) {
     val showStop = loading && empty
+    val activeContinue = continueMode && !showStop && empty
     val colorScheme = MaterialTheme.colorScheme
     val customPrimary = me.rerere.rikkahub.ui.custom.resolveUIColor(customColorHex, colorScheme)
     val containerColor = when {
         showStop -> colorScheme.errorContainer
-        empty -> colorScheme.surfaceContainerHigh
+        empty && !activeContinue -> colorScheme.surfaceContainerHigh
         customPrimary != Color.Unspecified -> customPrimary
         else -> colorScheme.primary
     }
     val contentColor = when {
         showStop -> MaterialTheme.colorScheme.onErrorContainer
-        empty -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        empty && !activeContinue -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
         else -> MaterialTheme.colorScheme.onPrimary
     }
     Box(
@@ -630,7 +659,7 @@ private fun SendButton(
             .testTag("chat_send_button")
             .clip(CircleShape)
             .combinedClickable(
-                enabled = showStop || !empty,
+                enabled = showStop || !empty || activeContinue,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
@@ -642,8 +671,18 @@ private fun SendButton(
             content = {},
         )
         Icon(
-            imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-            contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
+            imageVector = when {
+                showStop -> HugeIcons.Cancel01
+                activeContinue -> HugeIcons.Play
+                else -> HugeIcons.ArrowUp02
+            },
+            contentDescription = stringResource(
+                when {
+                    showStop -> R.string.stop
+                    activeContinue -> R.string.continue_generation
+                    else -> R.string.send
+                }
+            ),
             tint = contentColor,
             modifier = Modifier.size(18.dp)
         )

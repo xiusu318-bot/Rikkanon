@@ -40,6 +40,7 @@ import me.rerere.plugin.registry.PluginRegistration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -63,6 +64,8 @@ class PluginRuntime(
      * 参数 uiOnly 为 true 表示只涉及界面挂载项（只需刷新界面）；为 false 表示涉及工具、服务、定时任务等能力。
      */
     private val onRegistrationsChanged: (uiOnly: Boolean) -> Unit = {},
+    /** 事件循环异常终止（插件 JS 崩了 / OOM）时回调宿主：记错误、刷新界面。不会自动重启。 */
+    private val onFatal: (Throwable) -> Unit = {},
 ) : JavaBridgeHost {
     override val id: String get() = manifest.id
 
@@ -128,6 +131,13 @@ class PluginRuntime(
     val registrations: List<PluginRegistration> get() = _registrations
     private val _registrations = CopyOnWriteArrayList<PluginRegistration>()
 
+    /** 注册表版本号：每次注册 / 注销变化时 +1，进行中的流 / 请求据此判断某条注册是否还在。 */
+    private val registrationsVersion = AtomicInteger(0)
+    val registrationVersion: Int get() = registrationsVersion.get()
+
+    /** 这条注册是否还在注册表里。插件注销后，进行中的会话不该再调用它。 */
+    fun hasRegistration(handlerId: String): Boolean = _registrations.any { it.handlerId == handlerId }
+
     /** 事件循环异常终止的原因；非 null 时所有调用直接失败。 */
     @Volatile
     var fatalError: Throwable? = null
@@ -191,6 +201,10 @@ class PluginRuntime(
                 val err = PluginException.wrap(id, "runtime", e)
                 pending.values.forEach { it.completeExceptionally(err) }
                 pending.clear()
+                // 运行时已经不可用：通知宿主记错误，然后释放 QuickJS（否则那几百 MB 原生堆一直占着）。
+                // 不自动重启：炸了由用户自己排查后手动停用 / 重载。
+                runCatching { onFatal(err) }
+                runCatching { close() }
             }
         }
     }
@@ -370,6 +384,7 @@ class PluginRuntime(
             val handlerId = args.jsonObject["id"]!!.jsonPrimitive.content
             val removed = _registrations.filter { it.handlerId == handlerId }
             _registrations.removeAll { it.handlerId == handlerId }
+            if (removed.isNotEmpty()) registrationsVersion.incrementAndGet()
             onRegistrationsChanged(removed.all { it.kind == PluginHookKind.UI })
             JsonNull
         }
@@ -431,6 +446,7 @@ class PluginRuntime(
             meta = meta,
             key = "$base#$ordinal",
         )
+        registrationsVersion.incrementAndGet()
         onRegistrationsChanged(hookKind == PluginHookKind.UI)
     }
 

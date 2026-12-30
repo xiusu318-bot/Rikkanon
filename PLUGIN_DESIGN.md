@@ -17,7 +17,7 @@
 1. **轻量 JS 插件与高自由度开放**：插件由 `manifest.json` + 入口 `main.js`（ES2020 ES Module，支持 `import` 插件包内其他模块）组成，运行在内置 `quickjs-kt`（QuickJS）引擎中。出于个人使用对高自由度的需求，宿主不设繁琐的能力阉割，全面开放请求链路、对话、设置、预设、世界书、工作区与 UI 挂载点。
 2. **不开不生效**：宿主默认不预置任何插件，已安装插件默认禁用，仅由用户手动开关。没有启用插件时，所有 Hook 链为空，执行路径与无插件时完全一致。
 3. **显式权限校验与单项能力开关**：插件调用受控宿主 API 时必须在 `manifest.json` 中声明对应权限（未声明直接报错；权限声明只是让能力可见、可追溯，不弹窗、不限制已声明能力的用法）；`manifest.json` 与 `storage.json` 由宿主管理，插件不能经 `rikka.files` 改写或删除，从而无法在运行时给自己追加权限；插件实际注册的工具、Hook、宏、底层服务与 UI 挂载项全部在插件详情页自动列出，支持用户逐项单独开关。
-4. **老实报错，绝不静默兜底**：插件抛错、超时或返回格式不合法时，当前操作直接报错并以 `[plugin:<id>] <hook>: ` 标明来源，不静默吞错、不偷偷降级。同时，`PluginInterceptor` 遇到上游网络断开等原生 `IOException` 时原样透传，保留宿主自动网络重试逻辑。
+4. **老实报错，但不打爆主路**：插件抛错、超时或返回格式不合法时，错误统一以 `[plugin:<id>] <hook>: ` 标明来源，记入插件错误列表并在聊天页给一条提示，不静默吞错。**生成链路上的 hook**（消息 / 预设 / 世界书 / 参数改写、流式、工具前后、审批、正则、宏、intercept、后台任务等）出错时**这个插件本次不参与**（按没有它处理），主路继续；**用户显式选的东西**（插件工具、插件渠道 / 搜索 / TTS / ASR / 媒体生成、插件面板、`rikka.expose`）仍然直接报错。运行时崩溃（JS 抛异常 / QuickJS OOM）后该插件不再参与任何 hook 并释放 QuickJS，不自动重启，需手动停用或重载。同时，`PluginInterceptor` 遇到上游网络断开等原生 `IOException` 时原样透传，保留宿主自动网络重试逻辑。
 5. **原生全能力，不用不加载**：除宿主整理好的接口外，声明 `native` / `hook` 权限的插件可通过反射桥（`rikka.java`）、宿主对象（`rikka.host`）与方法 Hook（`rikka.hook`）直接触达原生层；这些能力在插件首次使用时才初始化（Hook 引擎首次 Hook 时才加载原生库），没有插件使用时宿主执行路径不变；插件停止时其 Hook 与 Java 句柄全部自动清理。
 6. **数据自描述**：插件影响消息显示或语义的信息（如工具作为正文气泡渲染）直接写入消息部件 `metadata`，插件停用或卸载后历史消息依然照常显示。
 
@@ -96,7 +96,7 @@ filesDir/plugins/<id>/
 - **请求/响应改写 Hook**：
   - `tools.list`：过滤或动态覆盖工具列表定义（`description` / `parameters` / `systemPrompt` / `display` / `endTurn`）。
   - `params.beforeSend`：改写请求参数（`temperature` / `topP` / `maxTokens` / `reasoningLevel` / `headers` / `body`，其中 `body` 递归合并进最终 API 请求 JSON 顶层）。
-  - `intercept`：OkHttp 原始层中间件，支持改写任意 HTTP 请求、流式 SSE 响应（配合 `rikka.sse.parse` / `rikka.sse.encode`）以及通过 **`next({ ...req, proxy })` 按单次请求动态切换代理节点或强制直连**。
+  - `intercept`：OkHttp 原始层中间件，支持改写任意 HTTP 请求、流式 SSE 响应（配合 `rikka.sse.parse` / `rikka.sse.encode`）以及通过 **`next({ ...req, proxy })` 按单次请求动态切换代理节点或强制直连**。注册时可用 `options.match`（`method` / `url` 通配 / `task`）让宿主先过滤：不匹配的请求不读 body、不序列化、不进 QuickJS。
   - `onStream`：统一 `StreamChunk` 事件流拦截与转换（支持按 `types` 按需订阅）。
   - `chat.history` / `preset.beforeAssemble` / `lorebook.activated` / `prompt.assembled` / `messages.beforeSend`：从纯对话历史、预设块结构、激活世界书到最终合流消息列表（自动携带并还原 `isSynthetic` 与 `rawJson` 边界标记）的分层改写。
   - `response.visual` / `response.finish`：流式视觉渲染变换与生成结束落库前变换。

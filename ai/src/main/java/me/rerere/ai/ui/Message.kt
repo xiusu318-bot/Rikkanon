@@ -106,6 +106,31 @@ data class UIMessage(
         return if (text.length > maxLength) text.take(maxLength) + "..." else text
     }
 
+    /**
+     * [summaryAsText] 的有界版本：边拼边停，不先把整条消息的全文拼出来再截断。
+     *
+     * 输出与 `summaryAsText(maxLength)` 完全一致（截断点相同）。自动压缩的 token 估算在每个请求边界
+     * 都要对全部消息跑一遍，长会话里那段「拼完全文再扔掉」的活是白烧的。
+     */
+    fun summaryAsTextBounded(maxLength: Int): String {
+        val builder = StringBuilder()
+        builder.append('[').append(role.name).append("]: ")
+        var first = true
+        for (part in parts) {
+            val segment = when (part) {
+                is UIMessagePart.Text -> part.text
+                is UIMessagePart.Tool -> part.displayText() ?: ""
+                else -> ""
+            }
+            if (!first) builder.append('\n')
+            first = false
+            builder.append(segment)
+            if (builder.length > maxLength) break
+        }
+        val text = builder.toString()
+        return if (text.length > maxLength) text.take(maxLength) + "..." else text
+    }
+
     fun toText() = parts.joinToString(separator = "\n") { part ->
         when (part) {
             is UIMessagePart.Text -> part.text

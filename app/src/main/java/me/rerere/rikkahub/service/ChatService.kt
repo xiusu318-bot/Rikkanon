@@ -70,10 +70,12 @@ import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.CompressionDocCollector
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationLoop
 import me.rerere.rikkahub.data.ai.approximateCharCountForTokens
 import me.rerere.rikkahub.data.ai.estimateTokens
+import me.rerere.rikkahub.data.ai.parseSummaryDocuments
 import me.rerere.rikkahub.data.ai.toCompressionXml
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.TranslationHandler
@@ -116,6 +118,7 @@ import me.rerere.rikkahub.data.model.AssistantRegexPhase
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.allChildConversationIds
 import me.rerere.rikkahub.data.model.bindConfig
+import me.rerere.rikkahub.data.model.commonUnchangedNodePrefix
 import me.rerere.rikkahub.data.model.fillModelSnapshots
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
@@ -196,6 +199,27 @@ internal fun insertContextCheckpoint(
     )
 }
 
+/**
+ * 被压缩的那段历史是否原封不动：锚点还在、这段节点一个不少、顺序没变、每条选中的还是原来那条。
+ * 范围之外（保留区、之后新增的消息）怎么变都不影响。
+ */
+internal fun isCompressedRangeIntact(
+    nodes: List<MessageNode>,
+    anchorNodeId: Uuid,
+    fingerprint: List<Pair<Uuid, Uuid>>,
+): Boolean {
+    val anchorIndex = nodes.indexOfFirst { it.id == anchorNodeId }
+    if (anchorIndex < 0) return false
+    val start = anchorIndex - fingerprint.size + 1
+    if (start < 0) return false
+    for (i in fingerprint.indices) {
+        val node = nodes[start + i]
+        val current = node.messages.getOrNull(node.selectIndex) ?: return false
+        if (node.id != fingerprint[i].first || current.id != fingerprint[i].second) return false
+    }
+    return true
+}
+
 /** 文档式压缩声明模板里的占位符；数量 / 字数留空时给一句「你自己决定」。 */
 private fun documentDeclarationPlaceholders(settings: Settings, additionalPrompt: String): Map<String, String> {
     val minCount = settings.compressDocMinCount
@@ -221,95 +245,6 @@ private fun documentDeclarationPlaceholders(settings: Settings, additionalPrompt
         "max_tool_calls" to settings.compressMaxToolCalls.coerceAtLeast(1).toString(),
         "additional_context" to if (additionalPrompt.isNotBlank()) "用户的额外要求：$additionalPrompt" else "",
     )
-}
-
-/**
- * 文档式压缩的「写文档」工具 + 已写文档的收集器。
- *
- * - 数量（最少 / 最多）只是强建议：超了也保存，但工具返回会告诉模型；没写够会催它继续写。
- *   超过最多后只再允许一次工具调用，之后就不再接受。
- * - 字数（token 上下限）是硬约束：超出范围直接报错、不写入，让模型重写这一份。
- * - 工具调用次数有上限，超过就用已经保存的文档。
- */
-private class CompressionDocCollector(
-    val minCount: Int,
-    val maxCount: Int,
-    val minTokens: Int,
-    val maxTokens: Int,
-    val maxToolCalls: Int,
-) {
-    val documents = mutableListOf<Pair<String, String>>()
-    var toolCalls = 0
-        private set
-    private var overLimitNotified = false
-    private var hardStop = false
-
-    fun asTool(): me.rerere.ai.core.Tool = me.rerere.ai.core.Tool(
-        name = "write_compression_document",
-        description = "Write one compression document. Call it once per document; the content must stay within the token range given in the compression declaration.",
-        parameters = {
-            me.rerere.ai.core.InputSchema.Obj(
-                properties = buildJsonObject {
-                    put("name", buildJsonObject {
-                        put("type", "string")
-                        put("description", "Short topic name of this document, e.g. '目标与约束'.")
-                    })
-                    put("content", buildJsonObject {
-                        put("type", "string")
-                        put("description", "The document body.")
-                    })
-                },
-                required = listOf("name", "content"),
-            )
-        },
-        needsApproval = { false },
-        execute = { args ->
-            val obj = runCatching { args.jsonObject }.getOrNull()
-            val name = obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val content = obj?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
-            toolCalls++
-            if (hardStop) error("已到文档数量上限，不能再写文档，请直接结束本轮。")
-            if (toolCalls > maxToolCalls) error("已达到压缩工具调用次数上限（$maxToolCalls），不能再写文档。")
-            if (name.isBlank()) error("name 不能为空。")
-            if (content.isBlank()) error("content 不能为空。")
-            val tokens = estimateTokens(content)
-            if (minTokens > 0 && tokens < minTokens) {
-                error("这份文档只有约 $tokens token，少于下限 $minTokens token，请补充后重写这一份。")
-            }
-            if (maxTokens > 0 && tokens > maxTokens) {
-                error("这份文档约 $tokens token，超过上限 $maxTokens token，请精简后重写这一份。")
-            }
-            documents += name to content
-            val count = documents.size
-            val message = when {
-                maxCount > 0 && count > maxCount && !overLimitNotified -> {
-                    overLimitNotified = true
-                    "已保存第 $count 份。最多只允许 $maxCount 份，你只能再写一次，请把剩下的内容合并进来。"
-                }
-
-                maxCount > 0 && count > maxCount -> {
-                    hardStop = true
-                    "已保存第 $count 份。已达上限，不能再写文档，请直接结束本轮。"
-                }
-
-                minCount > 0 && count < minCount -> "已保存第 $count 份。还没写够（至少 $minCount 份），请继续写。"
-                else -> "已保存第 $count 份。"
-            }
-            listOf(
-                UIMessagePart.Text(
-                    buildJsonObject {
-                        put("saved", count)
-                        put("tokens", tokens)
-                        put("message", message)
-                    }.toString()
-                )
-            )
-        },
-    )
-
-    fun render(): String = documents.mapIndexed { index, (name, content) ->
-        "[压缩文档 ${index + 1}/${documents.size}] $name\n$content"
-    }.joinToString("\n\n")
 }
 
 
@@ -1737,17 +1672,19 @@ class ChatService(
     }
 
     private suspend fun ensureInitialized(session: ConversationSession) {
-        session.initialize {
-            loadConversation(session.id) ?: run {
-                // 新建空白对话
-                val assistant = settingsStore.awaitLoaded().getCurrentAssistant()
-                Conversation.ofId(
-                    id = session.id,
-                    assistantId = assistant.id,
-                    newConversation = true
-                )
-            }
+        if (session.isInitialized) return
+        val loaded = loadConversation(session.id) ?: run {
+            // 新建空白对话
+            val assistant = settingsStore.awaitLoaded().getCurrentAssistant()
+            Conversation.ofId(
+                id = session.id,
+                assistantId = assistant.id,
+                newConversation = true
+            )
         }
+        session.initialize { loaded }
+        // 库里那份就是刚读出来的这份：记下引用，之后的保存只写变化的那部分
+        session.persistedNodes = loaded.messageNodes
     }
 
     // 引入会话配置之前创建的会话没有固定配置，加载时按助手当前的值补上，之后不再随助手变化。
@@ -1755,11 +1692,16 @@ class ChatService(
     private suspend fun loadConversation(conversationId: Uuid): Conversation? {
         val raw = conversationRepo.getConversationById(conversationId) ?: return null
         val settings = settingsStore.awaitLoaded()
-        val recovered = recoverColdLoadedConversation(raw)
+        // 冷启动恢复要遍历所有节点、纯 CPU；调用方可能是主线程（ChatVM 的 viewModelScope）
+        val recovered = withContext(Dispatchers.Default) { recoverColdLoadedConversation(raw) }
         val bound = recovered.bindConfig(settings)
         if (recovered !== raw) {
-            val persistable = sanitizeBase64Images(bound)
-            conversationRepo.updateConversation(persistable)
+            val persistable = withContext(Dispatchers.Default) { sanitizeBase64Images(bound) }
+            // 只有被恢复改过的节点需要重写，前缀原样保留
+            conversationRepo.updateConversation(
+                persistable,
+                commonUnchangedNodePrefix(raw.messageNodes, persistable.messageNodes),
+            )
             return persistable
         }
         if (bound !== recovered) conversationRepo.updateConversationConfig(bound)
@@ -1788,7 +1730,9 @@ class ChatService(
             return
         }
         val loaded = loadConversation(conversationId) ?: return
-        sessionManager.getOrCreate(conversationId).initialize { loaded }
+        val session = sessionManager.getOrCreate(conversationId)
+        session.initialize { loaded }
+        session.persistedNodes = loaded.messageNodes
     }
 
     /**
@@ -2074,6 +2018,36 @@ class ChatService(
         }
 
         session.setJob(job)
+    }
+
+    /**
+     * 直接基于当前末尾上下文继续连续生成：不追加 USER 消息、不执行新用户消息前的悬挂工具收尾，
+     * 也不改写任何已有 parts。供空输入且末尾为已执行工具时发送键的「继续」模式使用。
+     */
+    fun continueGeneration(conversationId: Uuid) {
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) {
+            if (session.getJob()?.isActive != true) {
+                val job = launchGenerationJob(
+                    conversationId = conversationId,
+                    keepAliveInBackground = true,
+                ) {
+                    try {
+                        stopCleanupJobs[conversationId]?.join()
+                        ensureInitialized(session)
+                        if (canContinueGenerationFromToolTail(session.state.value)) {
+                            handleMessageComplete(conversationId)
+                            _generationDoneFlow.emit(conversationId)
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        session.messageQueue.pause()
+                        addError(e, conversationId, title = context.getString(R.string.error_title_generation))
+                    }
+                }
+                session.setJob(job)
+            }
+        }
     }
 
     /**
@@ -2414,9 +2388,6 @@ class ChatService(
         }
         val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
 
-        // 自动压缩：每轮开始前检查（正在生成时跳过，等这一轮结束再压）
-        maybeAutoCompress(conversationId, initialConversation, assistant)
-
         subAgentTurnErrors.remove(conversationId)
         subAgentStoppedByUser.remove(conversationId)
         subAgentStoppedByAgent.remove(conversationId)
@@ -2486,6 +2457,8 @@ class ChatService(
                     ),
                     conversationId = conversationId,
                 )
+                // 这一轮没跑起来：排队的压缩请求不能干等
+                withContext(NonCancellable) { flushPendingCompressions(conversationId, cancelled = false) }
                 return
             }
 
@@ -2502,8 +2475,10 @@ class ChatService(
                 0
             }
             val steeredReplyDeferreds = mutableListOf<CompletableDeferred<String?>>()
-            val checkpointStartNodeIndex = (messageRange?.endInclusive ?: (conversation.messageNodes.size - 1))
-                .coerceAtLeast(0)
+            // 增量落库的脏区起点。闸门插入压缩检查点后节点会往后挪一位，由闸门回调修正
+            val checkpointStartNodeIndex = AtomicInteger(
+                (messageRange?.endInclusive ?: (conversation.messageNodes.size - 1)).coerceAtLeast(0)
+            )
 
             val runGeneration: suspend () -> Unit = {
                 generationLoop.generateText(
@@ -2542,7 +2517,17 @@ class ChatService(
                         updateConversationState(conversationId, checkDeletedFiles = false) { current ->
                             current.updateCurrentMessages(toolMessages)
                         }
-                        checkpointConversationStep(conversationId, checkpointStartNodeIndex)
+                        checkpointConversationStep(conversationId, checkpointStartNodeIndex.get())
+                    },
+                    // 发请求前的闸门：排队中的压缩 / 到点的自动压缩在这里做完，循环随后换成状态里的最新消息
+                    beforeRequest = {
+                        val gate = runCompressionGate(conversationId)
+                        if (gate != null) {
+                            checkpointStartNodeIndex.set(minOf(checkpointStartNodeIndex.get() + 1, gate.checkpointIndex))
+                            gate.messages
+                        } else {
+                            null
+                        }
                     },
                     pollQueuedUserMessages = {
                         val steered = mutableListOf<UIMessage>()
@@ -2591,6 +2576,10 @@ class ChatService(
                     ) { conversation ->
                         saveConversation(conversationId, conversation)
                     }
+                    // 这一轮没再经过闸门就结束时，把还排着的压缩请求处理掉
+                    withContext(NonCancellable) {
+                        flushPendingCompressions(conversationId, cancelled = cause is CancellationException)
+                    }
                     if (steeredReplyDeferreds.isNotEmpty()) {
                         val latestReply = updatedConversation.currentMessages
                             .lastOrNull { it.role == MessageRole.ASSISTANT }
@@ -2626,7 +2615,7 @@ class ChatService(
                                 chunk.messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
 
                             if (chunk.checkpoint) {
-                                checkpointConversationStep(conversationId, checkpointStartNodeIndex)
+                                checkpointConversationStep(conversationId, checkpointStartNodeIndex.get())
                             }
 
                             // 通知等边缘副作用由 ChatNotificationManager 消费；
@@ -2665,6 +2654,12 @@ class ChatService(
                 runGeneration()
             }
         }.onFailure {
+            // 生成没跑起来：排队的压缩请求不能干等
+            runCatching {
+                withContext(NonCancellable) {
+                    flushPendingCompressions(conversationId, cancelled = it is CancellationException)
+                }
+            }
             // 兜底取消 Live Update 通知（生成开始前失败时 onCompletion 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             val curSettings = settingsStore.settingsFlow.value
@@ -2731,7 +2726,12 @@ class ChatService(
             runCatching {
                 val persistable = sanitizeBase64Images(sanitized)
                 if (conversationRepo.existsConversationById(conversationId)) {
-                    conversationRepo.updateConversation(persistable)
+                    val session = sessionManager.get(conversationId)
+                    conversationRepo.updateConversation(
+                        persistable,
+                        commonUnchangedNodePrefix(session?.persistedNodes, persistable.messageNodes),
+                    )
+                    session?.persistedNodes = persistable.messageNodes
                 }
             }
         }
@@ -2960,93 +2960,282 @@ class ChatService(
     // ---- 压缩对话历史 ----
 
     /**
-     * 压缩对话历史。按设置里的压缩方式分派：旧压缩（默认）/ 文档式 / 段落式。
-     * 原消息原样保留，只在切点插入一条检查点消息。
+     * 压缩请求。空闲时当场执行；生成中由循环在下一个请求边界（工具都跑完、还没发下一个请求）取走。
+     *
+     * 摘要生成期间如果开始了新一轮生成，请求会带着已经生成的摘要等下一个请求边界再插入，
+     * 不会去动正在流式写入的会话。
+     */
+    private class CompressionRequest(
+        val additionalPrompt: String,
+        val keepRecentMessages: Int,
+    ) {
+        val result = CompletableDeferred<Result<Unit>>()
+
+        /** 已经有协程在生成摘要。 */
+        @Volatile
+        var claimed: Boolean = false
+
+        /** 摘要已经生成，等安全点插入。 */
+        @Volatile
+        var ready: ReadySummary? = null
+    }
+
+    private class ReadySummary(
+        val summary: String,
+        val anchorNodeId: Uuid,
+        val fingerprint: List<Pair<Uuid, Uuid>>,
+    )
+
+    /** 闸门做完压缩后交给循环的结果：换成状态里的最新消息，并告诉它检查点插在第几个节点。 */
+    private class CompressionGateResult(
+        val messages: List<UIMessage>,
+        val checkpointIndex: Int,
+    )
+
+    private val pendingCompressions = mutableMapOf<Uuid, MutableList<CompressionRequest>>()
+
+    /**
+     * 压缩对话历史。空闲时当场压；生成中不会失败，而是排队等循环在下一个请求边界做完再继续。
      */
     suspend fun compressConversation(
         conversationId: Uuid,
-        conversation: Conversation,
         additionalPrompt: String,
         keepRecentMessages: Int = 32,
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> {
         val session = sessionManager.getOrCreate(conversationId)
-        // 生成循环按下标回写消息，期间插入节点会让回复写到错误的节点上。
-        check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
-
-        val settings = settingsStore.awaitLoaded()
-        val nodes = conversation.messageNodes
-
-        // 上一个检查点之前的消息已被它的摘要覆盖，只压缩它之后、保留区之前的部分。
-        val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-        val cutIndex = nodes.size - keepRecentMessages.coerceAtLeast(0)
-        if (cutIndex <= checkpointIndex + 1) {
-            throw IllegalStateException(context.getString(R.string.chat_page_compress_not_enough_messages))
+        ensureInitialized(session)
+        if (session.isGenerating && session.state.value.pendingToolCalls.isNotEmpty()) {
+            // 停在待审批的工具上：循环要等审批完才会到下一个请求边界，让请求方干等没有意义（上级代理自己也要审批）
+            return Result.failure(IllegalStateException(context.getString(R.string.chat_page_compress_pending_tools)))
         }
-        // 上一份摘要一并交给模型，新摘要才能覆盖完整历史。
-        val messagesToCompress = nodes.subList(checkpointIndex.coerceAtLeast(0), cutIndex)
-            .map { it.currentMessage }
-        // 生成循环只从最后一条消息恢复工具调用，待处理的工具被压到检查点之前就再也不会执行。
-        check(messagesToCompress.none { message ->
-            message.getTools().any { it.isPending || it.canResumeExecution }
-        }) { context.getString(R.string.chat_page_compress_pending_tools) }
-
-        val summary = when (settings.compressMode) {
-            CompressMode.LEGACY -> compressLegacy(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
-            CompressMode.SEGMENT -> compressSegment(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
-            CompressMode.DOCUMENT -> compressDocument(conversationId, conversation, messagesToCompress, additionalPrompt, settings)
+        val request = CompressionRequest(additionalPrompt, keepRecentMessages)
+        enqueueCompression(conversationId, request)
+        if (!session.isGenerating) {
+            try {
+                executeCompression(conversationId, session, request, atSafePoint = false)
+                    ?.let { finishCompression(conversationId, request, it) }
+            } catch (e: CancellationException) {
+                // 请求方自己被取消了：撤掉请求，别让它留在队列里等以后被闸门做掉
+                finishCompression(conversationId, request, Result.failure(e))
+                throw e
+            }
         }
-
-        // 原消息原样保留，只在切点插入摘要。摘要生成期间对话可能已变化，
-        // 因此按节点定位插入到最新状态，而不是用调用时的快照整体覆盖。
-        val newConversation = synchronized(session) {
-            check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
-            val updated = insertContextCheckpoint(
-                conversation = session.state.value,
-                afterNodeId = nodes[cutIndex - 1].id,
-                summary = summary,
-            ) ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
-            updated.copy(chatSuggestions = emptyList()).also { updateConversation(conversationId, it) }
-        }
-
-        saveConversation(conversationId, newConversation)
-        pluginBridge.emit("context.compressed", kotlinx.serialization.json.buildJsonObject {
-            put("conversationId", conversationId.toString())
-        })
+        return request.result.await()
     }
 
     /**
-     * 自动压缩：助手开了自动压缩时，每轮开始前检查上下文消息条数 / token 是否达到上限（任一达到就压）。
-     * 正在生成时跳过，等这一轮结束再压。压缩走当前设置的压缩方式（老 / 文档式 / 段落式）。
+     * 执行一个压缩请求：按当前状态算范围 → 生成摘要 → 插入检查点。
+     * 返回 null 表示这次没做完：别的协程已经在做，或者摘要期间开始了生成（摘要留着等闸门）。
      */
-    private suspend fun maybeAutoCompress(
+    private suspend fun executeCompression(
         conversationId: Uuid,
-        conversation: Conversation,
-        assistant: Assistant,
-    ) {
-        if (!assistant.autoCompressEnabled) return
+        session: ConversationSession,
+        request: CompressionRequest,
+        atSafePoint: Boolean,
+    ): Result<Unit>? {
+        if (!tryClaimCompression(request)) return null
+        try {
+            val settings = settingsStore.awaitLoaded()
+            val conversation = session.state.value
+            val nodes = conversation.messageNodes
+            // 上一个检查点之前的消息已被它的摘要覆盖，只压缩它之后、保留区之前的部分。
+            val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+            val cutIndex = nodes.size - request.keepRecentMessages.coerceAtLeast(0)
+            if (cutIndex <= checkpointIndex + 1) {
+                throw IllegalStateException(context.getString(R.string.chat_page_compress_not_enough_messages))
+            }
+            val rangeNodes = nodes.subList(checkpointIndex.coerceAtLeast(0), cutIndex)
+            val messagesToCompress = rangeNodes.map { it.currentMessage }
+            // 生成循环只从最后一条消息恢复工具调用，待处理的工具被压到检查点之前就再也不会执行。
+            check(messagesToCompress.none { message -> message.getTools().any { it.isPending || it.canResumeExecution } }) {
+                context.getString(R.string.chat_page_compress_pending_tools)
+            }
+            val summary = when (settings.compressMode) {
+                CompressMode.LEGACY -> compressLegacy(conversationId, conversation, messagesToCompress, request.additionalPrompt, settings)
+                CompressMode.SEGMENT -> compressSegment(conversationId, conversation, messagesToCompress, request.additionalPrompt, settings)
+                CompressMode.DOCUMENT -> compressDocument(conversationId, conversation, messagesToCompress, request.additionalPrompt, settings)
+            }
+            return insertCompressionSummary(
+                conversationId = conversationId,
+                session = session,
+                request = request,
+                ready = ReadySummary(
+                    summary = summary,
+                    anchorNodeId = rangeNodes.last().id,
+                    fingerprint = rangeNodes.map { it.id to it.currentMessage.id },
+                ),
+                atSafePoint = atSafePoint,
+            )
+        } catch (e: CancellationException) {
+            request.claimed = false
+            throw e
+        } catch (e: Throwable) {
+            return Result.failure(e)
+        }
+    }
+
+    /**
+     * 在安全点插入摘要。[atSafePoint] 为 false 且此刻正在生成时，只把摘要存成待插入并返回 null，交给闸门。
+     */
+    private suspend fun insertCompressionSummary(
+        conversationId: Uuid,
+        session: ConversationSession,
+        request: CompressionRequest,
+        ready: ReadySummary,
+        atSafePoint: Boolean,
+    ): Result<Unit>? {
+        val updated = synchronized(session) {
+            val latest = session.state.value
+            if (!atSafePoint && session.isGenerating) {
+                request.ready = ready
+                request.claimed = false
+                null
+            } else {
+                // 只有被压缩的那段历史变了才算冲突；保留区和之后新增的消息怎么变都不管
+                if (!isCompressedRangeIntact(latest.messageNodes, ready.anchorNodeId, ready.fingerprint)) {
+                    throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
+                }
+                insertContextCheckpoint(latest, ready.anchorNodeId, ready.summary)
+                    ?.copy(chatSuggestions = emptyList())
+                    ?.also { updateConversation(conversationId, it) }
+                    ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
+            }
+        } ?: return null
+        saveConversation(conversationId, updated)
+        pluginBridge.emit("context.compressed", kotlinx.serialization.json.buildJsonObject {
+            put("conversationId", conversationId.toString())
+        })
+        return Result.success(Unit)
+    }
+
+    /**
+     * 循环发请求前的闸门：排队中的压缩请求在这里做完，自动压缩也在这里检查（每个请求边界一次）。
+     * 做了压缩就返回状态里的最新消息，循环把自己的列表换成它；否则返回 null。
+     */
+    private suspend fun runCompressionGate(conversationId: Uuid): CompressionGateResult? {
+        val session = sessionManager.getOrCreate(conversationId)
+        val requests = snapshotCompressions(conversationId)
+        val settings = settingsStore.awaitLoaded()
+        val willRun = requests.any { it.ready != null || !it.claimed } ||
+            autoCompressHit(session.state.value, settings.getAssistantOf(session.state.value))
+        if (!willRun) return null
+
+        val previousStatus = session.processingStatus.value
+        session.processingStatus.value = context.getString(R.string.chat_page_compressing)
+        try {
+            var gate: CompressionGateResult? = null
+            for (request in requests) {
+                val result = processCompressionRequest(conversationId, session, request, atSafePoint = true)
+                    ?: continue
+                finishCompression(conversationId, request, result)
+                if (result.isSuccess) gate = compressionGateResult(session)
+            }
+            if (gate == null && requests.none { it.claimed }) {
+                val conversation = session.state.value
+                val assistant = settings.getAssistantOf(conversation)
+                if (autoCompressHit(conversation, assistant)) {
+                    val result = executeCompression(
+                        conversationId = conversationId,
+                        session = session,
+                        request = CompressionRequest("", assistant.autoCompressKeepRecent),
+                        atSafePoint = true,
+                    )
+                    if (result != null) {
+                        result.onFailure { error -> reportAutoCompressFailure(conversationId, error) }
+                        if (result.isSuccess) gate = compressionGateResult(session)
+                    }
+                }
+            }
+            return gate
+        } finally {
+            session.processingStatus.value = previousStatus
+        }
+    }
+
+    /** 这一轮结束时的兜底：循环没再经过闸门就结束时，把还排着的请求处理掉。 */
+    private suspend fun flushPendingCompressions(conversationId: Uuid, cancelled: Boolean) {
+        val requests = snapshotCompressions(conversationId)
+        if (requests.isEmpty()) return
+        val session = sessionManager.get(conversationId)
+        for (request in requests) {
+            val result = when {
+                // 摘要已经生成：直接插，不再花钱
+                request.ready != null && session != null ->
+                    insertCompressionSummary(conversationId, session, request, request.ready!!, atSafePoint = true)
+                // 这一轮被停掉了：不重新生成摘要
+                cancelled -> Result.failure(IllegalStateException(context.getString(R.string.chat_page_compress_cancelled)))
+                // 摘要还在别的协程里生成：它会在锁里自己找安全点
+                request.claimed -> null
+                session == null -> Result.failure(IllegalStateException(context.getString(R.string.chat_page_compress_cancelled)))
+                else -> executeCompression(conversationId, session, request, atSafePoint = true)
+            } ?: continue
+            finishCompression(conversationId, request, result)
+        }
+    }
+
+    private suspend fun processCompressionRequest(
+        conversationId: Uuid,
+        session: ConversationSession,
+        request: CompressionRequest,
+        atSafePoint: Boolean,
+    ): Result<Unit>? {
+        val ready = request.ready
+        if (ready != null) return insertCompressionSummary(conversationId, session, request, ready, atSafePoint)
+        return executeCompression(conversationId, session, request, atSafePoint)
+    }
+
+    private fun compressionGateResult(session: ConversationSession): CompressionGateResult {
+        val state = session.state.value
+        return CompressionGateResult(
+            messages = state.currentMessages,
+            checkpointIndex = state.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint },
+        )
+    }
+
+    private fun enqueueCompression(conversationId: Uuid, request: CompressionRequest) {
+        synchronized(pendingCompressions) {
+            pendingCompressions.getOrPut(conversationId) { mutableListOf() }.add(request)
+        }
+    }
+
+    private fun snapshotCompressions(conversationId: Uuid): List<CompressionRequest> =
+        synchronized(pendingCompressions) { pendingCompressions[conversationId]?.toList().orEmpty() }
+
+    private fun removeCompression(conversationId: Uuid, request: CompressionRequest) {
+        synchronized(pendingCompressions) {
+            val list = pendingCompressions[conversationId] ?: return
+            list.remove(request)
+            if (list.isEmpty()) pendingCompressions.remove(conversationId)
+        }
+    }
+
+    /** 抢占一个请求来生成摘要：已经有协程在做就返回 false。 */
+    private fun tryClaimCompression(request: CompressionRequest): Boolean =
+        synchronized(pendingCompressions) {
+            if (request.claimed) false else { request.claimed = true; true }
+        }
+
+    private fun finishCompression(conversationId: Uuid, request: CompressionRequest, result: Result<Unit>) {
+        removeCompression(conversationId, request)
+        request.result.complete(result)
+    }
+
+    /** 自动压缩到点了吗：消息条数或 token 任一达到上限。 */
+    private fun autoCompressHit(conversation: Conversation, assistant: Assistant): Boolean {
+        if (!assistant.autoCompressEnabled) return false
         val messageLimit = assistant.autoCompressMessageLimit
         val tokenLimit = assistant.autoCompressTokenLimit
-        if (messageLimit <= 0 && tokenLimit <= 0) return
-        val session = sessionManager.get(conversationId) ?: return
-        if (session.isGenerating) return
+        if (messageLimit <= 0 && tokenLimit <= 0) return false
+        val hitMessages = messageLimit > 0 && conversation.messageNodes.size >= messageLimit
+        val hitTokens = tokenLimit > 0 && resolveContextTokens(conversation) >= tokenLimit
+        return hitMessages || hitTokens
+    }
 
-        val nodeCount = conversation.messageNodes.size
-        val tokens = resolveContextTokens(conversation)
-        val hitMessages = messageLimit > 0 && nodeCount >= messageLimit
-        val hitTokens = tokenLimit > 0 && tokens >= tokenLimit
-        if (!hitMessages && !hitTokens) return
-
-        compressConversation(
-            conversationId = conversationId,
-            conversation = conversation,
-            additionalPrompt = "",
-            keepRecentMessages = assistant.autoCompressKeepRecent,
-        ).onFailure { error ->
-            Log.w(TAG, "auto compress failed for $conversationId", error)
-            // 「消息不够压」是常态（刚压过），不打扰用户；其它失败才提示
-            if (error.message != context.getString(R.string.chat_page_compress_not_enough_messages)) {
-                addError(error, conversationId, title = context.getString(R.string.error_title_compress_conversation))
-            }
+    private fun reportAutoCompressFailure(conversationId: Uuid, error: Throwable) {
+        Log.w(TAG, "auto compress failed for $conversationId", error)
+        // 「消息不够压」是常态（刚压过），不打扰用户；其它失败才提示
+        if (error.message != context.getString(R.string.chat_page_compress_not_enough_messages)) {
+            addError(error, conversationId, title = context.getString(R.string.error_title_compress_conversation))
         }
     }
 
@@ -3054,7 +3243,7 @@ class ChatService(
     private fun resolveContextTokens(conversation: Conversation): Int {
         val usage = conversation.currentMessages.lastOrNull { it.usage != null }?.usage
         if (usage != null && usage.promptTokens > 0) return usage.promptTokens
-        return conversation.currentMessages.sumOf { estimateTokens(it.summaryAsText(maxLength = 2000)) }
+        return conversation.currentMessages.sumOf { estimateTokens(it.summaryAsTextBounded(maxLength = 2000)) }
     }
 
     /** 压缩用的模型：设置里选了「使用对话模型」就用当前对话的模型，否则用单独的压缩模型。 */
@@ -3140,7 +3329,7 @@ class ChatService(
         suspend fun compressMessages(messages: List<UIMessage>): String {
             val contentToCompress = messages.joinToString("\n\n") {
                 // 上一份摘要是更早历史的唯一来源，不能截断。
-                it.summaryAsText(maxLength = if (it.isContextCheckpoint) Int.MAX_VALUE else 2000)
+                it.summaryAsTextBounded(maxLength = if (it.isContextCheckpoint) Int.MAX_VALUE else 2000)
             }
             val assembled = settings.taskPromptPreset(TaskPromptKind.COMPRESS_LEGACY).assemble(
                 content = TaskContent.Text(contentToCompress),
@@ -3213,6 +3402,9 @@ class ChatService(
      * 文档式：顺承对话，让模型自己写若干份文档作为压缩结果。
      * - 压缩模型选了「使用对话模型」：原样带上这段历史（工具调用、结果都在），末尾追加压缩声明；
      * - 选了其它压缩模型：把这段历史转成任何模型都能读的 XML。
+     * - 设置里开了「允许用编辑工具改写摘要」且上一份摘要存在：把那份摘要按 Markdown 标题拆成文档
+     *   交给模型原地改（多给编辑 / 删除工具，仍可写新文档）；此时数量与字数约束整体留空，
+     *   只有工具调用次数上限仍然生效，落盘按 Markdown 标题拼接。
      */
     private suspend fun compressDocument(
         conversationId: Uuid,
@@ -3223,24 +3415,59 @@ class ChatService(
     ): String {
         val model = resolveCompressModel(settings, conversation)
             ?: throw IllegalStateException("No model available for compression")
+
+        // 上一份摘要（上下文里实际在用的那个检查点）存在且开关打开 → 编辑模式
+        val previousSummary = messagesToCompress.firstOrNull { it.isContextCheckpoint }
+        val existingDocuments = if (settings.compressAllowEditSummary && previousSummary != null) {
+            parseSummaryDocuments(previousSummary.toText())
+        } else {
+            emptyList()
+        }
+        val editMode = existingDocuments.isNotEmpty()
+        // 编辑模式下数量 / 字数约束整体留空：声明里变成「你自己决定」，收集器里也不再校验
+        val effectiveSettings = if (editMode) {
+            settings.copy(
+                compressDocMinCount = 0,
+                compressDocMaxCount = 0,
+                compressDocMinTokens = 0,
+                compressDocMaxTokens = 0,
+            )
+        } else {
+            settings
+        }
         val collector = CompressionDocCollector(
-            minCount = settings.compressDocMinCount,
-            maxCount = settings.compressDocMaxCount,
-            minTokens = settings.compressDocMinTokens,
-            maxTokens = settings.compressDocMaxTokens,
-            maxToolCalls = settings.compressMaxToolCalls.coerceAtLeast(1),
+            minCount = effectiveSettings.compressDocMinCount,
+            maxCount = effectiveSettings.compressDocMaxCount,
+            minTokens = effectiveSettings.compressDocMinTokens,
+            maxTokens = effectiveSettings.compressDocMaxTokens,
+            maxToolCalls = effectiveSettings.compressMaxToolCalls.coerceAtLeast(1),
+            existing = existingDocuments,
         )
+
+        // 编辑模式下把检查点那条消息换成带编号的文档清单（只在内存里，不落盘；
+        // XML 模式下照旧走 toCompressionXml，标签被转义成文本，模型照样读得到）
+        val history = if (editMode) {
+            messagesToCompress.map { message ->
+                if (message.isContextCheckpoint) {
+                    message.copy(parts = listOf(UIMessagePart.Text(collector.renderForModel())))
+                } else {
+                    message
+                }
+            }
+        } else {
+            messagesToCompress
+        }
 
         // 用对话模型：内容是真实历史（原样带上，工具调用和结果都在）；其它压缩模型：转成 XML
         val content = if (settings.compressUseChatModel) {
-            TaskContent.Messages(messagesToCompress)
+            TaskContent.Messages(history)
         } else {
-            TaskContent.Text(messagesToCompress.toCompressionXml())
+            TaskContent.Text(history.toCompressionXml())
         }
         val messages = settings.taskPromptPreset(TaskPromptKind.COMPRESS_DOCUMENT).assemble(
             content = content,
             contentPlaceholder = null,
-            placeholders = documentDeclarationPlaceholders(settings, additionalPrompt),
+            placeholders = documentDeclarationPlaceholders(effectiveSettings, additionalPrompt),
         )
 
         // 压缩这一轮不要按条数截断：要把整段要压的历史都交给模型
@@ -3252,20 +3479,24 @@ class ChatService(
             model = model,
             messages = messages,
             assistant = compressAssistant,
-            tools = listOf(collector.asTool()),
+            tools = collector.tools(),
             maxSteps = collector.maxToolCalls,
             autoApproveTools = true,
             conversationId = conversationId,
             pluginTask = "compress",
         ).collect { /* 只关心工具写出来的文档 */ }
 
-        if (collector.documents.isEmpty()) {
+        if (collector.render().isBlank()) {
             throw IllegalStateException("模型没有写出任何压缩文档")
         }
-        if (collector.toolCalls >= collector.maxToolCalls) {
+        // 编辑模式下模型可能一次工具都没调：落盘的就是原摘要原样，而这批新消息会被新检查点挡在上下文之外
+        if (collector.changeCount == 0) {
+            throw IllegalStateException("模型没有更新摘要")
+        }
+        if (collector.toolCallCount >= collector.maxToolCalls) {
             addError(
                 error = IllegalStateException(
-                    "压缩工具调用次数达到上限（${collector.maxToolCalls}），已使用已保存的 ${collector.documents.size} 份文档"
+                    "压缩工具调用次数达到上限（${collector.maxToolCalls}），已使用已保存的 ${collector.documentCount} 份文档"
                 ),
                 conversationId = conversationId,
                 title = context.getString(R.string.error_title_compress_conversation),
@@ -3539,14 +3770,28 @@ class ChatService(
                 val current = session.state.value
                 if (current.messageNodes.isEmpty()) return@withLock
                 val settings = settingsStore.awaitLoaded()
+                // 脏区起点以「上次落库的那份」为准；调用方给的只是提示，取两者里更早的
+                val dirtyFrom = minOf(
+                    dirtyFromNodeIndex,
+                    commonUnchangedNodePrefix(session.persistedNodes, current.messageNodes),
+                )
+                // 注意：「读快照 → 转换 → 写回会话状态」这三步之间不要再加挂起点（切线程 / IO）。
+                // 工具结果落库（onToolCheckpoint）是并发的，会在中间改会话状态；
+                // 用旧快照整体覆盖会把刚写进来的工具结果回退掉（曾因此让 fork 出来的子代理在抽屉里反复出现 / 隐藏）。
                 val prepared = sanitizeBase64Images(
                     conversation = current
                         .bindConfig(settings)
-                        .fillModelSnapshots(settings, fromNodeIndex = dirtyFromNodeIndex)
+                        .fillModelSnapshots(settings, fromNodeIndex = dirtyFrom)
                         .copy(updateAt = java.time.Instant.now()),
-                    fromNodeIndex = dirtyFromNodeIndex,
+                    fromNodeIndex = dirtyFrom,
                 )
+                var stateChangedMeanwhile = false
                 val mergedPrepared = session.updateConversation { live ->
+                    // 期间状态又变了（节点列表已不是同一个对象）：不覆盖，这一轮检查点直接跳过，交给下一轮
+                    if (live.messageNodes !== current.messageNodes) {
+                        stateChangedMeanwhile = true
+                        return@updateConversation live
+                    }
                     val mergedConfig = mergeSubAgentRegistrationConfig(prepared.config, live.config)
                     if (prepared !== current || mergedConfig != live.config) {
                         live.copy(
@@ -3558,7 +3803,12 @@ class ChatService(
                         live
                     }
                 }
-                conversationRepo.checkpointConversation(mergedPrepared, dirtyFromNodeIndex)
+                if (stateChangedMeanwhile) return@withLock
+                conversationRepo.checkpointConversation(
+                    mergedPrepared,
+                    commonUnchangedNodePrefix(session.persistedNodes, mergedPrepared.messageNodes),
+                )
+                session.persistedNodes = mergedPrepared.messageNodes
                 notifySubAgentStateChanged(conversationId)
             }
         }.onFailure {
@@ -3584,6 +3834,8 @@ class ChatService(
                         "saveConversation: intercepted uninitialized placeholder for existing conversation ${conversation.id}; preserving persisted assistantId=${persisted.assistantId}",
                     )
                 }
+                // 半截 / 占位内容，库里到底是什么已经对不上：之后整段重写
+                session.persistedNodes = null
                 preservePersistedConversationIfPlaceholder(conversation, persisted)
             } else {
                 conversation.copy(newConversation = false)
@@ -3603,6 +3855,8 @@ class ChatService(
                 parentConversationId = protectedInput.config?.parentConversationId,
                 workspaceId = protectedInput.config?.workspaceId,
             )
+            // 注意：这段「读快照 → 转换 → 写回会话状态」之间同样不要再加挂起点（切线程 / IO），
+            // 否则并发写进来的工具结果会被下面的 updateConversation 用旧快照覆盖掉。
             val updatedConversation = sanitizeBase64Images(
                 pluginBridge.conversationBeforeSave(
                     protectedInput.bindConfig(settings).fillModelSnapshots(settings),
@@ -3618,7 +3872,11 @@ class ChatService(
                 ),
             )
             updateConversation(conversationId, finalToPersist)
-            conversationRepo.upsertConversation(finalToPersist)
+            conversationRepo.upsertConversation(
+                finalToPersist,
+                commonUnchangedNodePrefix(session.persistedNodes, finalToPersist.messageNodes),
+            )
+            session.persistedNodes = finalToPersist.messageNodes
         }
 
         // 删除消息或切换分支也可能解除工具审批阻塞，保存成功后重新检查队列。
@@ -3751,7 +4009,7 @@ class ChatService(
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,
         messageId: Uuid
-    ): Conversation {
+    ): Conversation = withContext(Dispatchers.IO) {
         val currentConversation = getConversationFlow(conversationId).value
         val targetNodeIndex = currentConversation.messageNodes.indexOfFirst { node ->
             node.messages.any { it.id == messageId }
@@ -3775,10 +4033,7 @@ class ChatService(
                 )
             }
 
-        val existingTitles = conversationRepo
-            .getConversationsOfAssistant(currentConversation.assistantId)
-            .first()
-            .mapTo(mutableSetOf()) { it.title }
+        val existingTitles = conversationRepo.getTitlesOfAssistant(currentConversation.assistantId)
         val rawFork = createForkConversation(currentConversation, copiedNodes, existingTitles)
 
         // 若被分支的主对话存在关联子代理，为新分支深拷贝独立的子代理副本（将副本的 parentConversationId 指向新分支主对话），
@@ -3793,30 +4048,8 @@ class ChatService(
             var nextSubIdx = 1
 
             for (oldChildId in sourceChildIds) {
-                val origChild = getOrLoadConversation(oldChildId) ?: continue
                 val clonedChildId = Uuid.random()
-                val clonedChildNodes = origChild.messageNodes.map { node ->
-                    node.copy(
-                        id = Uuid.random(),
-                        messages = node.messages.map { msg ->
-                            msg.copy(
-                                parts = msg.parts.map { part -> part.copyWithForkedFileUrl() }
-                            )
-                        }
-                    )
-                }
-                val clonedChildConfig = (origChild.config ?: me.rerere.rikkahub.data.model.ConversationConfig()).copy(
-                    parentConversationId = rawFork.id,
-                    childConversationIds = emptySet(),
-                    deletedChildConversationIds = emptySet(),
-                    subAgentIdMap = emptyMap(),
-                )
-                val clonedChild = origChild.copy(
-                    id = clonedChildId,
-                    messageNodes = clonedChildNodes,
-                    config = clonedChildConfig,
-                )
-                saveConversation(clonedChildId, clonedChild)
+                if (!cloneChildConversation(oldChildId, clonedChildId, rawFork.id)) continue
                 newChildIds.add(clonedChildId)
 
                 val matchingKeys = oldMap.entries.filter { it.value == oldChildId }.map { it.key }
@@ -3854,14 +4087,151 @@ class ChatService(
             rawFork
         }
 
-        saveConversation(forkConversation.id, forkConversation)
+        persistForkConversation(forkConversation)
         memoryConsolidationScheduler.onConversationForked(forkConversation)
         pluginBridge.emit("conversation.fork", kotlinx.serialization.json.buildJsonObject {
             put("conversationId", forkConversation.id.toString())
             put("sourceConversationId", conversationId.toString())
             put("messageId", messageId.toString())
         })
-        return forkConversation
+        forkConversation
+    }
+
+    /**
+     * 最小 fork：只保留「目标消息之前的最后一份压缩摘要 .. 目标消息」这一段的**当前分支**，
+     * 丢掉全部历史版本、全部子代理（不克隆、不保留编号映射）。
+     *
+     * 新对话的内容正好等于模型现在看到的那一段（[limitContext] 就是从最后一份摘要开始取的），
+     * 所以成本只跟尾部长度有关，不再跟整段对话长度有关；克隆子代理那一大坨也一并消失。
+     *
+     * 目标消息之前没有摘要时抛 [BadRequestException]，UI 侧据此把入口灰掉。
+     */
+    suspend fun forkMinimalFromCheckpoint(
+        conversationId: Uuid,
+        messageId: Uuid,
+    ): Conversation = withContext(Dispatchers.IO) {
+        val currentConversation = getConversationFlow(conversationId).value
+        val nodes = currentConversation.messageNodes
+        val targetNodeIndex = nodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (targetNodeIndex == -1) {
+            throw NotFoundException("Message not found")
+        }
+        val checkpointIndex = (targetNodeIndex downTo 0)
+            .firstOrNull { nodes[it].currentMessage.isContextCheckpoint }
+            ?: throw BadRequestException("No context checkpoint before this message")
+
+        val copiedNodes = nodes.subList(checkpointIndex, targetNodeIndex + 1).map { node ->
+            val current = node.currentMessage
+            MessageNode(
+                id = Uuid.random(),
+                messages = listOf(
+                    current.copy(parts = current.parts.map { part -> part.copyWithForkedFileUrl() })
+                ),
+                selectIndex = 0,
+            )
+        }
+
+        val existingTitles = conversationRepo.getTitlesOfAssistant(currentConversation.assistantId)
+        val forkConversation = Conversation(
+            id = Uuid.random(),
+            assistantId = currentConversation.assistantId,
+            title = forkConversationTitle(currentConversation.title, existingTitles),
+            messageNodes = copiedNodes,
+            customSystemPrompt = currentConversation.customSystemPrompt,
+            modeInjectionIds = currentConversation.modeInjectionIds,
+            lorebookIds = currentConversation.lorebookIds,
+            // 抛弃一切子代理：清空编号映射，绝不留下指向源对话的悬空映射（否则「返回主对话」会跳回源对话）
+            config = null,
+            workspaceCwd = currentConversation.workspaceCwd,
+            folderId = currentConversation.folderId,
+        )
+
+        persistForkConversation(forkConversation)
+        memoryConsolidationScheduler.onConversationForked(forkConversation)
+        pluginBridge.emit("conversation.fork", kotlinx.serialization.json.buildJsonObject {
+            put("conversationId", forkConversation.id.toString())
+            put("sourceConversationId", conversationId.toString())
+            put("messageId", messageId.toString())
+            put("minimal", true)
+        })
+        forkConversation
+    }
+
+    /**
+     * fork 时克隆一个子代理会话到 [clonedChildId]，归属改到 [newParentId]。
+     *
+     * - 源子代理还在内存里（有未落库的改动）时走内存克隆，保证不丢最新内容；
+     * - 否则直接搬数据库行，正文一个字节都不解析（原来是整段读出来解析成对象、再序列化写回）。
+     *
+     * 两种路径都不进 [sessionManager]：克隆出来的会话没人引用，建常驻 session 会永久驻留内存。
+     */
+    private suspend fun cloneChildConversation(
+        sourceChildId: Uuid,
+        clonedChildId: Uuid,
+        newParentId: Uuid,
+    ): Boolean {
+        val inMemory = sessionManager.get(sourceChildId)?.takeIf { it.isInitialized }?.state?.value
+        if (inMemory != null) {
+            val clonedChild = inMemory.copy(
+                id = clonedChildId,
+                messageNodes = inMemory.messageNodes.map { node ->
+                    node.copy(
+                        id = Uuid.random(),
+                        messages = node.messages.map { msg ->
+                            msg.copy(parts = msg.parts.map { part -> part.copyWithForkedFileUrl() })
+                        }
+                    )
+                },
+                config = (inMemory.config ?: me.rerere.rikkahub.data.model.ConversationConfig()).copy(
+                    parentConversationId = newParentId,
+                    childConversationIds = emptySet(),
+                    deletedChildConversationIds = emptySet(),
+                    subAgentIdMap = emptyMap(),
+                ),
+            )
+            persistForkConversation(clonedChild)
+            return true
+        }
+
+        val summary = conversationRepo.getConversationSummariesByIds(listOf(sourceChildId))[sourceChildId]
+            ?: return false
+        val clonedConfig = (summary.config ?: me.rerere.rikkahub.data.model.ConversationConfig()).copy(
+            parentConversationId = newParentId,
+            childConversationIds = emptySet(),
+            deletedChildConversationIds = emptySet(),
+            subAgentIdMap = emptyMap(),
+        )
+        conversationRepo.cloneConversationRows(
+            sourceId = sourceChildId,
+            newId = clonedChildId,
+            title = summary.title,
+            config = me.rerere.rikkahub.utils.JsonInstant.encodeToString(clonedConfig),
+        )
+        return true
+    }
+
+    /**
+     * 新会话只落库、不进 [sessionManager]：fork 主对话与克隆子代理用。
+     *
+     * 走 [saveConversation] 会用 `getOrCreate` 建一个没人引用的常驻 session（refCount 恒为 0，
+     * 永远不触发空闲回收），fork 一次就是 1+N 份完整节点树永久驻留内存。
+     */
+    private suspend fun persistForkConversation(conversation: Conversation) {
+        val settings = settingsStore.awaitLoaded()
+        val prepared = sanitizeBase64Images(
+            pluginBridge.conversationBeforeSave(
+                conversation.bindConfig(settings).fillModelSnapshots(settings),
+                PluginCtx(
+                    task = "other",
+                    assistantId = conversation.assistantId,
+                    conversationId = conversation.id,
+                    isSubAgent = conversation.config?.parentConversationId != null,
+                    parentConversationId = conversation.config?.parentConversationId,
+                    workspaceId = conversation.config?.workspaceId,
+                ),
+            )
+        ).copy(newConversation = false)
+        conversationRepo.upsertConversation(prepared, dirtyFromNodeIndex = 0)
     }
 
     suspend fun selectMessageNode(
@@ -5316,6 +5686,7 @@ class ChatService(
                 conversationRepo.updateConversationConfig(updatedParent)
             } else if (updatedParent.title.isNotBlank() || updatedParent.messageNodes.isNotEmpty()) {
                 conversationRepo.upsertConversation(updatedParent)
+                parentSession?.persistedNodes = updatedParent.messageNodes
             }
             logicalId
         }
@@ -5326,7 +5697,7 @@ class ChatService(
      * 合并主对话 `config`、内存中活跃的 session 以及数据库中 `parentConversationId == parentId` 的记录，
      * 剔除已删除项；若发现曾因异常走失而未写入 `parent.config.subAgentIdMap` 的子代理，自动补录映射并持久化。
      */
-    suspend fun discoverAllChildConversationIds(parentId: Uuid): List<Uuid> {
+    suspend fun discoverAllChildConversationIds(parentId: Uuid): List<Uuid> = withContext(Dispatchers.Default) {
         val parentConv = getOrLoadConversation(parentId)
         val deleted = parentConv?.config?.deletedChildConversationIds.orEmpty()
         val discovered = LinkedHashSet<Uuid>()
@@ -5361,7 +5732,7 @@ class ChatService(
             }
         }
 
-        return discovered.toList()
+        discovered.toList()
     }
 
     /**
@@ -5660,15 +6031,20 @@ class ChatService(
                     }
                 }
 
+                // 先把主对话真身静默回填到内存 session（不切换 UI 当前助手、也不被当前助手污染）。
+                // 不在内存时这里是整段读库，也是这条链路上唯一会被取消打断的挂起点，所以必须放在
+                // 「取走待发报告」之前：报告一旦被 drain 取走，文本就只存在于本任务的局部变量里，
+                // 这时若被下一个完成的子代理取消（scheduleParentSubAgentNotification 会 cancel 上一个任务），
+                // 这批通知就跟着任务一起没了 —— 待发表已经空了，新任务也补不回来。
+                ensureConversationLoaded(parentId)
                 val parentConv = getOrLoadConversation(parentId) ?: return@launch
                 val hasPendingApproval = parentConv.currentMessages.any { msg ->
                     msg.pendingToolsCached().isNotEmpty()
                 }
                 if (hasPendingApproval) return@launch
 
+                // 取走与发送紧挨着：drain 与 sendMessage 之间没有任何挂起点，任务被取消也来不及丢
                 val notificationText = drainCompletedSubAgentNotificationText(parentId) ?: return@launch
-                // 唤醒前先静默把主对话真身回填到内存 session，不切换 UI 当前助手、也不被当前助手污染
-                ensureConversationLoaded(parentId)
                 sendMessage(
                     conversationId = parentId,
                     content = listOf(UIMessagePart.Text(notificationText)),

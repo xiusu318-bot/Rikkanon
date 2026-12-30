@@ -47,14 +47,14 @@ object PluginScheduleManager {
     fun sync(context: Context, host: PluginHost) {
         val wm = WorkManager.getInstance(context)
         val activeSchedules = host.chain(PluginHookKind.SCHEDULE)
-        val activeWorkNames = mutableSetOf<String>()
-
+        // 先按 tag 全清，再按当前注册重排：注销 / 停用 / 单独关掉之后留下的 periodic work 不会一直挂着
+        // （原来只在「一个 schedule 都不剩」时才清，剩下别的还在跑时失效的那条会每 15 分钟白唤醒一次）
+        wm.cancelAllWorkByTag(WORK_TAG)
         for ((runtime, reg) in activeSchedules) {
             val meta = reg.meta.jsonObject
             val name = meta["name"]?.jsonPrimitive?.content ?: continue
             val interval = (meta["intervalMinutes"]?.jsonPrimitive?.intOrNull ?: 15).coerceAtLeast(15).toLong()
             val workName = "plugin_schedule_${runtime.id}_$name"
-            activeWorkNames += workName
 
             val req = PeriodicWorkRequestBuilder<PluginScheduleWorker>(interval, TimeUnit.MINUTES)
                 .addTag(WORK_TAG)
@@ -66,10 +66,6 @@ object PluginScheduleManager {
                 )
                 .build()
             wm.enqueueUniquePeriodicWork(workName, ExistingPeriodicWorkPolicy.UPDATE, req)
-        }
-
-        if (activeWorkNames.isEmpty()) {
-            wm.cancelAllWorkByTag(WORK_TAG)
         }
     }
 }

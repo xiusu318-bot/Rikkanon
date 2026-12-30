@@ -9,9 +9,14 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.db.AppDatabase
@@ -30,6 +35,12 @@ import java.time.Instant
 import kotlin.uuid.Uuid
 
 private const val TAG = "ConversationRepository"
+
+// 节点写入分批大小：控制序列化时的瞬时字符串内存
+private const val NODE_WRITE_BATCH_SIZE = 32
+
+/** 增量写节点的计划：从哪个下标开始写，以及尾部结构（主键 / 位置）是否变了。 */
+private data class NodeWritePlan(val writeFrom: Int, val tailStructureChanged: Boolean)
 
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
@@ -68,6 +79,33 @@ class ConversationRepository(
             }
     }
 
+    /**
+     * 监听一批父会话 ID 当前在数据库中是否仍存在及其所属助手（仅返回仍存在的：parentId -> parentAssistantId）。
+     * 只查 id / assistant_id 两列并按 500 个一批分片；distinctUntilChanged 保证其它会话写库不会触发无意义发射。
+     */
+    fun observeExistingParentAssistants(parentIds: Collection<Uuid>): Flow<Map<Uuid, Uuid>> {
+        val idStrings = parentIds.map { it.toString() }.distinct()
+        if (idStrings.isEmpty()) return flowOf(emptyMap())
+        val chunkFlows = idStrings.chunked(500).map { chunk ->
+            conversationDAO.observeIdAssistantRefsByIds(chunk)
+                .map { rows ->
+                    buildMap {
+                        rows.forEach { row ->
+                            val id = runCatching { Uuid.parse(row.id) }.getOrNull() ?: return@forEach
+                            val assistantId = runCatching { Uuid.parse(row.assistantId) }.getOrNull() ?: return@forEach
+                            put(id, assistantId)
+                        }
+                    }
+                }
+                .distinctUntilChanged()
+        }
+        return combine(chunkFlows) { chunkMaps ->
+            buildMap {
+                chunkMaps.forEach { putAll(it) }
+            }
+        }.distinctUntilChanged()
+    }
+
     fun getConversationsOfAssistantPaging(assistantId: Uuid): Flow<PagingData<Conversation>> = Pager(
         config = PagingConfig(
             pageSize = PAGE_SIZE,
@@ -91,9 +129,11 @@ class ConversationRepository(
             enablePlaceholders = false
         ),
         pagingSourceFactory = {
-            conversationDAO.getUnfiledConversationsOfAssistantPaging(
-                assistantId = assistantId.toString(),
-                sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME,
+            AbsoluteOffsetRefreshPagingSource(
+                conversationDAO.getUnfiledConversationsOfAssistantPaging(
+                    assistantId = assistantId.toString(),
+                    sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME,
+                )
             )
         }
     ).flow.map { pagingData ->
@@ -112,9 +152,11 @@ class ConversationRepository(
             enablePlaceholders = false
         ),
         pagingSourceFactory = {
-            conversationDAO.getConversationsOfFolderPaging(
-                folderId = folderId.toString(),
-                sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME,
+            AbsoluteOffsetRefreshPagingSource(
+                conversationDAO.getConversationsOfFolderPaging(
+                    folderId = folderId.toString(),
+                    sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME,
+                )
             )
         }
     ).flow.map { pagingData ->
@@ -303,6 +345,59 @@ class ConversationRepository(
         return conversationDAO.existsById(uuid.toString())
     }
 
+    /** 某个助手下所有会话的标题（只查标题列），fork 算「标题(N)」去重用。 */
+    suspend fun getTitlesOfAssistant(assistantId: Uuid): Set<String> =
+        conversationDAO.getTitlesOfAssistant(assistantId.toString()).toSet()
+
+    /**
+     * 整段克隆一个会话的数据库行：只换主键 / 标题 / 配置，消息正文一个字节都不解析。
+     *
+     * fork 克隆子代理时用。原来是「整段读出来解析成对象 → 再序列化写回」，长会话里这两步白过两遍；
+     * 这里直接搬行，正文、节点顺序、分支下标原样保留，语义与原来一致。
+     * 调用方保证源会话不在内存里有未落库的改动（有的话先走内存克隆）。
+     */
+    suspend fun cloneConversationRows(
+        sourceId: Uuid,
+        newId: Uuid,
+        title: String,
+        config: String?,
+    ) {
+        val srcId = sourceId.toString()
+        val dstId = newId.toString()
+        database.withTransaction {
+            val source = conversationDAO.getConversationById(srcId) ?: return@withTransaction
+            val now = System.currentTimeMillis()
+            conversationDAO.insert(
+                source.copy(
+                    id = dstId,
+                    title = title,
+                    nodes = "[]",
+                    createAt = now,
+                    updateAt = now,
+                    chatSuggestions = "[]",
+                    isPinned = false,
+                    config = config ?: "",
+                )
+            )
+            // 边读边写：一次只把 64 行的正文字符串拿在内存里，不整段堆起来
+            var offset = 0
+            val pageSize = 64
+            while (true) {
+                val page = messageNodeDAO.getNodesOfConversationPaged(srcId, pageSize, offset)
+                if (page.isEmpty()) break
+                messageNodeDAO.insertAll(
+                    page.map { row ->
+                        row.copy(
+                            id = Uuid.random().toString(),
+                            conversationId = dstId,
+                        )
+                    }
+                )
+                offset += page.size
+            }
+        }
+    }
+
     suspend fun countConversations(): Int {
         return conversationDAO.countAll()
     }
@@ -322,23 +417,53 @@ class ConversationRepository(
      * 避免并发保存同一新建对话（特别是子代理并发创建/入队/检查点）时触发 `UNIQUE constraint failed`。
      * 返回值表示本次是否为首次插入。
      */
-    suspend fun upsertConversation(conversation: Conversation): Boolean {
+    /**
+     * 在单事务内原子执行「不存在则插入，存在则更新」，
+     * 避免并发保存同一新建对话（特别是子代理并发创建/入队/检查点）时触发 `UNIQUE constraint failed`。
+     * 返回值表示本次是否为首次插入。
+     *
+     * [dirtyFromNodeIndex]：自上次成功落库以来最早变脏的节点下标（0 = 整段都要写）。
+     * 只有该下标之后的尾部会被重新序列化并写入，长会话每轮收尾不再「全删全插 + 全量重分词」。
+     * 调用方给的前缀会在事务内按主键 / 位置 / 分支下标再校验一次，对不上就退回全量重写。
+     */
+    suspend fun upsertConversation(conversation: Conversation, dirtyFromNodeIndex: Int = 0): Boolean {
         val convId = conversation.id.toString()
-        val entity = conversationToConversationEntity(conversation)
+        val nodes = conversation.messageNodes
+        // 构造实体要全量扫一遍 base64，放后台线程，别占调用方（可能是主线程）
+        val entity = withContext(Dispatchers.Default) { conversationToConversationEntity(conversation) }
+        var ftsFrom = 0
         val inserted = database.withTransaction {
             val exists = conversationDAO.existsById(convId)
             if (!exists) {
                 conversationDAO.insert(entity)
-                saveMessageNodes(convId, conversation.messageNodes)
+                saveMessageNodes(convId, nodes)
                 true
             } else {
                 conversationDAO.update(entity)
-                messageNodeDAO.deleteByConversation(convId)
-                saveMessageNodes(convId, conversation.messageNodes)
+                val plan = planNodeWrite(convId, nodes, dirtyFromNodeIndex)
+                when {
+                    // 前缀对不上：整段重写
+                    plan.writeFrom <= 0 -> {
+                        messageNodeDAO.deleteByConversation(convId)
+                        saveMessageNodes(convId, nodes)
+                    }
+                    // 尾部结构变了（删过节点 / 换过分支 / 长度变了）：先清掉尾部再写，
+                    // 否则被删节点的行会残留，同一 node_index 上还会出现两行
+                    plan.tailStructureChanged -> {
+                        messageNodeDAO.deleteFromIndex(convId, plan.writeFrom)
+                        saveMessageNodes(convId, nodes, plan.writeFrom)
+                    }
+                    // 只是尾部内容变了：按主键 REPLACE，再删掉超出新长度的那几行
+                    else -> {
+                        saveMessageNodes(convId, nodes, plan.writeFrom)
+                        messageNodeDAO.deleteFromIndex(convId, nodes.size)
+                    }
+                }
+                ftsFrom = if (plan.tailStructureChanged) 0 else plan.writeFrom
                 false
             }
         }
-        messageFtsManager.indexConversation(conversation)
+        messageFtsManager.indexConversation(conversation, ftsFrom)
         if (inserted) {
             runCatching {
                 org.koin.mp.KoinPlatformTools.defaultContext().getOrNull()
@@ -355,8 +480,42 @@ class ConversationRepository(
         return inserted
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
-        upsertConversation(conversation)
+    suspend fun updateConversation(conversation: Conversation, dirtyFromNodeIndex: Int = 0) {
+        upsertConversation(conversation, dirtyFromNodeIndex)
+    }
+
+    /**
+     * 增量写节点前的安全闸门：把调用方给的脏区起点和库里的实际结构对一遍。
+     * 准备跳过的前缀必须逐行对得上主键 / node_index / 分支下标，否则宁可整段重写；
+     * 尾部结构是否变化决定「直接 REPLACE」还是「先删尾部再写」，也决定 FTS 要不要整段重算。
+     */
+    private suspend fun planNodeWrite(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        requestedDirtyFrom: Int,
+    ): NodeWritePlan {
+        val safe = requestedDirtyFrom.coerceIn(0, nodes.size)
+        if (safe <= 0) return NodeWritePlan(0, true)
+        val keys = messageNodeDAO.getNodeKeysOfConversation(conversationId)
+        if (keys.size < safe) return NodeWritePlan(0, true)
+        for (i in 0 until safe) {
+            val key = keys[i]
+            val node = nodes[i]
+            if (key.nodeIndex != i || key.id != node.id.toString() || key.selectIndex != node.selectIndex) {
+                return NodeWritePlan(0, true)
+            }
+        }
+        var tailChanged = keys.size != nodes.size
+        if (!tailChanged) {
+            for (i in safe until nodes.size) {
+                val key = keys[i]
+                if (key.nodeIndex != i || key.id != nodes[i].id.toString()) {
+                    tailChanged = true
+                    break
+                }
+            }
+        }
+        return NodeWritePlan(safe, tailChanged)
     }
 
     /**
@@ -371,7 +530,6 @@ class ConversationRepository(
         require(conversation.messageNodes.none { it.messages.any { message -> message.hasBase64Part() } })
         val convId = conversation.id.toString()
         val nodes = conversation.messageNodes
-        val startIdx = dirtyFromNodeIndex.coerceIn(0, nodes.size)
         val inserted = database.withTransaction {
             if (!conversationDAO.existsById(convId)) {
                 conversationDAO.insert(conversationToConversationEntity(conversation))
@@ -379,17 +537,12 @@ class ConversationRepository(
                 true
             } else {
                 conversationDAO.updateTimestamp(convId, conversation.updateAt.toEpochMilli())
-                if (startIdx < nodes.size) {
-                    val tailEntities = nodes.subList(startIdx, nodes.size).mapIndexed { offset, node ->
-                        MessageNodeEntity(
-                            id = node.id.toString(),
-                            conversationId = convId,
-                            nodeIndex = startIdx + offset,
-                            messages = JsonInstant.encodeToString(node.messages),
-                            selectIndex = node.selectIndex,
-                        )
-                    }
-                    messageNodeDAO.insertAll(tailEntities)
+                val plan = planNodeWrite(convId, nodes, dirtyFromNodeIndex)
+                if (plan.tailStructureChanged) {
+                    messageNodeDAO.deleteFromIndex(convId, plan.writeFrom)
+                }
+                if (plan.writeFrom < nodes.size) {
+                    saveMessageNodes(convId, nodes, plan.writeFrom)
                 }
                 messageNodeDAO.deleteFromIndex(convId, nodes.size)
                 false
@@ -429,7 +582,28 @@ class ConversationRepository(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
-    ) = messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) })
+        conversationId: Uuid? = null,
+        limit: Int = 50,
+    ) = messageFtsManager.search(
+        keyword,
+        sort,
+        assistantId?.let { listOf(it.toString()) },
+        conversationId?.toString(),
+        limit,
+    )
+
+    /** 先按会话汇总命中（每个会话一行 + 命中条数），用于「先定位对话，再看命中」。 */
+    suspend fun searchConversations(
+        keyword: String,
+        sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+        assistantId: Uuid? = null,
+        limit: Int = 30,
+    ) = messageFtsManager.searchConversations(
+        keyword,
+        sort,
+        assistantId?.let { listOf(it.toString()) },
+        limit,
+    )
 
     /** 只在 [assistantIds] 这些助手的对话里搜索 */
     suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>) =
@@ -670,17 +844,34 @@ class ConversationRepository(
         }
     }
 
-    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
-            MessageNodeEntity(
-                id = node.id.toString(),
-                conversationId = conversationId,
-                nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
-                selectIndex = node.selectIndex
-            )
+    /**
+     * 把 [fromIndex, size) 这段节点序列化后写入（按主键 REPLACE）。
+     * 分批做：长会话一次性把所有节点的 JSON 字符串同时建在内存里，峰值会直接翻倍。
+     */
+    private suspend fun saveMessageNodes(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        fromIndex: Int = 0,
+    ) {
+        var index = fromIndex.coerceIn(0, nodes.size)
+        while (index < nodes.size) {
+            val end = minOf(index + NODE_WRITE_BATCH_SIZE, nodes.size)
+            val entities = ArrayList<MessageNodeEntity>(end - index)
+            for (i in index until end) {
+                val node = nodes[i]
+                entities.add(
+                    MessageNodeEntity(
+                        id = node.id.toString(),
+                        conversationId = conversationId,
+                        nodeIndex = i,
+                        messages = JsonInstant.encodeToString(node.messages),
+                        selectIndex = node.selectIndex
+                    )
+                )
+            }
+            messageNodeDAO.insertAll(entities)
+            index = end
         }
-        messageNodeDAO.insertAll(entities)
     }
 }
 

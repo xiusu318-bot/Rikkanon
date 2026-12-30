@@ -173,25 +173,32 @@ fun ChatMessage(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onRegeneratePart: ((partIndex: Int, rerunTool: Boolean) -> Unit)? = null,
     onEditToolCall: ((toolCallId: String, newInput: String, newOutputText: String?, action: ToolEditAction) -> Unit)? = null,
+    // 最小 fork：只留「最后一份摘要 .. 这条消息」的当前分支；[hasCheckpointBefore] 懒求值，只在面板打开时算一次
+    onForkMinimal: () -> Unit = {},
+    hasCheckpointBefore: () -> Boolean = { false },
 ) {
     val message = node.messages[node.selectIndex]
     if (message.isContextCheckpoint) {
-        ChatMessageContextCheckpoint(
-            message = message,
-            onEdit = onEdit,
-            onDelete = onDelete,
-            modifier = modifier,
-        )
+        CompositionLocalProvider(LocalWorkspaceId provides assistant?.workspaceId?.toString()) {
+            ChatMessageContextCheckpoint(
+                message = message,
+                onEdit = onEdit,
+                onDelete = onDelete,
+                modifier = modifier,
+            )
+        }
         return
     }
     if (message.isSubAgentNotification) {
-        ChatMessageSubAgentNotification(
-            message = message,
-            onEdit = onEdit,
-            onDelete = onDelete,
-            onRegenerate = onRegenerate,
-            modifier = modifier,
-        )
+        CompositionLocalProvider(LocalWorkspaceId provides assistant?.workspaceId?.toString()) {
+            ChatMessageSubAgentNotification(
+                message = message,
+                onEdit = onEdit,
+                onDelete = onDelete,
+                onRegenerate = onRegenerate,
+                modifier = modifier,
+            )
+        }
         return
     }
     val settings = LocalSettings.current.displaySetting
@@ -442,6 +449,8 @@ fun ChatMessage(
             onDelete = onDelete,
             onShare = onShare,
             onFork = onFork,
+            onForkMinimal = onForkMinimal,
+            hasCheckpointBefore = hasCheckpointBefore,
             model = model,
             onSelectAndCopy = {
                 showSelectCopySheet = true

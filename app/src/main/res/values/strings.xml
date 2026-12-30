@@ -302,6 +302,9 @@
   <string name="copy">Copy</string>
   <string name="copy_all">Copy All</string>
   <string name="create_fork">Create a fork</string>
+  <string name="create_fork_from_summary">Create a fork from the summary</string>
+  <string name="create_fork_from_summary_unavailable">Create a fork from the summary (no summary)</string>
+  <string name="create_fork_from_summary_no_checkpoint">There is no compression summary before this message</string>
   <string name="db_migrating">Migrating database...</string>
   <string name="deep_thinking">Deep Thinking</string>
   <string name="deep_thinking_seconds">Thought for %1$.1f seconds</string>
@@ -595,6 +598,7 @@
   <string name="search_picker_turn_off">Turn off search</string>
   <string name="select_and_copy">Select and Copy</string>
   <string name="send">Send</string>
+  <string name="continue_generation">Continue</string>
   <string name="setting_asr_configure_api_key">API Key</string>
   <string name="setting_asr_configure_dashscope_api_key_desc">DashScope API key</string>
   <string name="setting_asr_configure_dashscope_vad_desc">Server VAD detection threshold. Recommended: 0.0; range: -1 to 1.</string>
@@ -1313,6 +1317,9 @@
   <string name="chat_generation_network_disconnected">Network connection lost</string>
   <string name="search_page_scope_current_assistant">Current Assistant</string>
   <string name="search_page_scope_all_assistants">All Assistants</string>
+  <string name="search_page_hits_count">%1$d hits</string>
+  <string name="search_page_scope_conversation">Searching in \"%1$s\"</string>
+  <string name="search_page_scope_clear">All conversations</string>
   <string name="chat_page_voice_title">Voice mode</string>
   <string name="chat_page_voice_connecting">Connecting…</string>
   <string name="chat_page_voice_listening_queued">Listening; new speech will be queued</string>
@@ -1535,6 +1542,7 @@
   <string name="chat_page_compress_checkpoint_title">Earlier messages compressed into a summary</string>
   <string name="chat_page_compress_checkpoint_hint">Messages above this line are no longer sent to the model; this summary replaces them. Delete the summary to send the full history again.</string>
   <string name="chat_page_compress_blocked_generating">Stop the generation before compressing the context</string>
+  <string name="chat_page_compress_cancelled">Generation stopped; compression cancelled.</string>
   <string name="chat_page_compress_nothing_to_compress">No new messages to compress since the last summary</string>
   <string name="chat_page_compress_keep_recent">Keep recent messages</string>
   <string name="chat_page_compress_keep_recent_desc">These messages are not compressed and stay after the summary. 0 compresses everything and reuses the prompt cache best; if the conversation is too long to compress, keep more messages.</string>
@@ -1815,12 +1823,14 @@
   <string name="setting_compress_doc_tokens_desc">Empty = the model decides. Out of range is rejected with an error and the model must rewrite that document.</string>
   <string name="setting_compress_max_tool_calls">Max compression tool calls</string>
   <string name="setting_compress_max_tool_calls_desc">When exceeded, the documents saved so far are used and an error is shown.</string>
+  <string name="setting_compress_allow_edit_summary">Allow editing the previous summary</string>
+  <string name="setting_compress_allow_edit_summary_desc">When on and a previous summary exists, the summary is treated as a Markdown document (split by headings; if it can\'t be recognized, the whole summary is treated as one document) and handed to the model to edit with an edit tool, and it can still write new documents. In this mode the document count and per-document token limits are neither injected nor enforced; only the tool call limit applies.</string>
   <string name="setting_compress_segment_messages">Messages per segment</string>
   <string name="setting_compress_segment_messages_desc">Segment mode: how many messages per segment, each summarized once.</string>
   <string name="setting_compress_hint_token_cost">Document mode spends an extra turn of the chat model and may cost more tokens than legacy compression.</string>
   <string name="setting_compress_empty_hint">Empty = unlimited</string>
   <string name="assistant_page_auto_compress">Auto compression</string>
-  <string name="assistant_page_auto_compress_desc">When on, checked before every turn: compress automatically once either the context message count or the token count reaches its limit.</string>
+  <string name="assistant_page_auto_compress_desc">When on, checked before every request: compress automatically once either the context message count or the token count reaches its limit.</string>
   <string name="assistant_page_auto_compress_message_limit">Context message limit</string>
   <string name="assistant_page_auto_compress_token_limit">Context token limit</string>
   <string name="assistant_page_auto_compress_token_limit_desc">Uses the real usage of the latest turn when available, otherwise an estimate.</string>

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.db.fts.ConversationSearchSummary
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.plugin.PluginBridge
@@ -35,6 +36,7 @@ private data class SearchRequest(
     val sort: MessageSearchSort,
     val scope: MessageSearchScope,
     val assistantId: Uuid?,
+    val conversationId: Uuid?,
     val debounce: Boolean,
 )
 
@@ -60,6 +62,12 @@ class SearchVM(
     )
         private set
     var results by mutableStateOf<List<MessageSearchResult>>(emptyList())
+        private set
+    /** 第一层：命中的会话，每个会话一行。 */
+    var conversationResults by mutableStateOf<List<ConversationSearchSummary>>(emptyList())
+        private set
+    /** 选中的会话：非空时只看这个会话里的命中（第二层），改关键词也在这个会话里搜。 */
+    var selectedConversation by mutableStateOf<ConversationSearchSummary?>(null)
         private set
     var isLoading by mutableStateOf(false)
         private set
@@ -107,6 +115,19 @@ class SearchVM(
         requestSearch()
     }
 
+    /** 选中一个会话：之后只看这个会话里的命中。 */
+    fun selectConversation(summary: ConversationSearchSummary) {
+        selectedConversation = summary
+        search()
+    }
+
+    /** 取消会话范围，回到「按会话汇总」的第一层。 */
+    fun clearConversation() {
+        if (selectedConversation == null) return
+        selectedConversation = null
+        search()
+    }
+
     private fun requestSearch(debounce: Boolean = false) {
         val assistantId = when (searchScope) {
             MessageSearchScope.CURRENT_ASSISTANT -> currentAssistantId
@@ -118,6 +139,8 @@ class SearchVM(
                 sort = sortOrder,
                 scope = searchScope,
                 assistantId = assistantId,
+                conversationId = selectedConversation?.conversationId
+                    ?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 debounce = debounce,
             )
         )
@@ -139,6 +162,7 @@ class SearchVM(
 
     private suspend fun performSearch(request: SearchRequest) {
         results = emptyList()
+        conversationResults = emptyList()
         if (request.query.isBlank() ||
             (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
         ) {
@@ -147,8 +171,24 @@ class SearchVM(
         isLoading = true
         try {
             if (request.debounce) delay(300L)
-            val raw = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
-            results = pluginBridge.searchResults(raw, request.query, request.assistantId)
+            val conversationId = request.conversationId
+            if (conversationId == null) {
+                // 第一层：先按会话汇总，高频词不会把某一个长会话的命中铺满整屏
+                conversationResults = conversationRepo.searchConversations(
+                    request.query,
+                    request.sort,
+                    request.assistantId,
+                )
+            } else {
+                // 第二层：只看选中的会话
+                val raw = conversationRepo.searchMessages(
+                    request.query,
+                    request.sort,
+                    request.assistantId,
+                    conversationId,
+                )
+                results = pluginBridge.searchResults(raw, request.query, request.assistantId)
+            }
         } finally {
             isLoading = false
         }

@@ -81,6 +81,8 @@ data class Settings(
     val compressDocMaxTokens: Int = 0,
     // 文档式：最多允许多少次「写文档」工具调用，超过就用已保存的文档并报错告知用户
     val compressMaxToolCalls: Int = 12,
+    // 文档式：允许用编辑工具改写上一份摘要（把摘要当 Markdown 文档交给模型原地改；此时数量 / 字数约束留空）
+    val compressAllowEditSummary: Boolean = false,
     // 段落式：每段多少条消息
     val compressSegmentMessages: Int = 64,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,

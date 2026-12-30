@@ -12,6 +12,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -34,11 +37,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,8 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.rerere.rikkahub.ui.custom.colorOr
+import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
-import androidx.paging.compose.itemKey
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
@@ -61,6 +67,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.allChildConversationIds
 import me.rerere.rikkahub.data.model.hierarchicalSubAgentLabel
 import me.rerere.rikkahub.data.model.resolveLogicalSubAgentId
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.ui.components.DotLoading
@@ -94,6 +101,7 @@ fun ColumnScope.ConversationList(
     conversations: LazyPagingItems<ConversationListItem>,
     conversationJobs: Collection<Uuid>,
     listState: LazyListState,
+    assistantId: Uuid = current.assistantId,
     modifier: Modifier = Modifier,
     onClick: (Conversation) -> Unit = {},
     onDelete: (Conversation) -> Unit = {},
@@ -114,6 +122,12 @@ fun ColumnScope.ConversationList(
         }
     }
     val activeMainFlow = remember(activeMainId) { chatService.getConversationFlow(activeMainId) }
+    // getConversationFlow 只 getOrCreate、不登记引用：没人 release 就永远不触发空闲回收，
+    // 看一次子代理页面就把父对话整棵树永久留在内存里。挂上引用计数，页面走了 5 秒后正常回收。
+    DisposableEffect(activeMainId) {
+        chatService.addConversationReference(activeMainId)
+        onDispose { chatService.removeConversationReference(activeMainId) }
+    }
     val activeMainConv by activeMainFlow.collectAsStateWithLifecycle()
     val currentLastToolCount = current.messageNodes.lastOrNull()?.currentMessage?.finishedToolCountCached() ?: 0
     val mainLastToolCount = activeMainConv.messageNodes.lastOrNull()?.currentMessage?.finishedToolCountCached() ?: 0
@@ -133,43 +147,94 @@ fun ColumnScope.ConversationList(
             current.allChildConversationIds
         }
     }
-    var childrenExpanded by remember(activeMainId) { mutableStateOf(true) }
+    // 当前主对话下的子代理树默认收起：要看再点 ▸ 展开，避免一打开抽屉就铺满一屏子代理
+    var childrenExpanded by remember(activeMainId) { mutableStateOf(false) }
 
-    LaunchedEffect(current.id, conversations.itemCount, hasScrolledToCurrent) {
-        if (hasScrolledToCurrent) return@LaunchedEffect
-        val currentIndex = conversations.itemSnapshotList.items.indexOfFirst {
-            (it as? ConversationListItem.Item)?.conversation?.id == current.id
-        }
-        if (currentIndex >= 0) {
-            val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == currentIndex }
-            if (!isVisible) {
-                listState.scrollToItem(currentIndex)
-            }
-            hasScrolledToCurrent = true
+    // 父子归属只看数据库（父会话是否还在、父会话属于哪个助手），不看分页当前加载到了哪几页：
+    // - 父会话真被删除 -> 放出来当普通会话显示；
+    // - 父会话仍存活且同属当前列表助手 -> 只挂在父会话树下；
+    // - 父会话属于别的助手（当前是子代理自己助手 B 的列表）-> 保留独立行可直接点开。
+    val conversationRepo: ConversationRepository = koinInject()
+    val candidateParentIds = conversations.itemSnapshotList.items
+        .mapNotNull { (it as? ConversationListItem.Item)?.conversation?.config?.parentConversationId }
+        .toSet()
+    var parentAssistantIds by remember { mutableStateOf<Map<Uuid, Uuid?>>(emptyMap()) }
+    LaunchedEffect(candidateParentIds) {
+        if (candidateParentIds.isEmpty()) return@LaunchedEffect
+        conversationRepo.observeExistingParentAssistants(candidateParentIds).collect { aliveParents ->
+            // 本次请求过的所有 parentId 都有确定结果（查不到即 null = 已删除），合并保留未变旧项避免闪烁
+            parentAssistantIds = parentAssistantIds + candidateParentIds.associateWith { aliveParents[it] }
         }
     }
 
-    val visibleAttachedChildIds = remember(conversations.itemCount, conversations.itemSnapshotList.items, activeMainId, currentChildIds) {
-        buildSet {
-            conversations.itemSnapshotList.items.forEach { entry ->
-                val conv = (entry as? ConversationListItem.Item)?.conversation ?: return@forEach
-                if (conv.config?.parentConversationId != null) return@forEach
-                if (conv.id == activeMainId) {
-                    addAll(currentChildIds)
-                } else {
-                    addAll(
-                        conv.config?.childConversationIds.orEmpty() -
-                            conv.config?.deletedChildConversationIds.orEmpty()
-                    )
+    // 在分组与绘制之前过滤：既不产生 0 高度但占间距的空槽，也不留下底下没有会话的空日期标题
+    val snapshot = conversations.itemSnapshotList
+    val visibleEntries = filterVisibleConversationItems(
+        items = snapshot.items.mapIndexed { index, item -> (snapshot.placeholdersBefore + index) to item },
+        shouldHide = { conv ->
+            isSubAgentStandaloneHidden(
+                conversation = conv,
+                listAssistantId = assistantId,
+                activeMainId = activeMainId,
+                parentAssistantIds = parentAssistantIds,
+            )
+        },
+    )
+
+    // 用户一旦手动拖动列表，立即取消本次自动定位（并取消正在进行中的 scrollToItem）
+    var hasUserDragged by remember(current.id) { mutableStateOf(false) }
+    LaunchedEffect(listState, current.id) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                hasUserDragged = true
+            }
+        }
+    }
+
+    val currentVisibleIndex = visibleEntries.indexOfFirst {
+        (it.second as? ConversationListItem.Item)?.conversation?.id == current.id
+    }
+    LaunchedEffect(current.id, currentVisibleIndex, hasScrolledToCurrent, hasUserDragged) {
+        if (hasScrolledToCurrent || hasUserDragged) return@LaunchedEffect
+        if (currentVisibleIndex >= 0) {
+            hasScrolledToCurrent = true
+            val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == currentVisibleIndex }
+            if (!isVisible) {
+                listState.scrollToItem(currentVisibleIndex)
+            }
+        }
+    }
+
+    // 隐藏条目被移出 LazyColumn 后，若末尾连续隐藏了很多子代理（甚至整页都是隐藏子代理），
+    // 仅靠可见项的原始下标可能够不到 Paging 的 prefetchDistance 而停住不加载下一页。
+    // 这里在视口变化时额外探一次已加载尾部触发 Append，最后再把访问锚点还原到真实可见首项
+    // （HintHandler 对 append/prepend 只接受更靠边的提示，不会被还原调用覆盖）。
+    val currentVisibleEntries by rememberUpdatedState(visibleEntries)
+    LaunchedEffect(listState, conversations.itemCount, visibleEntries.size) {
+        snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            visible.firstOrNull()?.index to visible.lastOrNull()?.index
+        }.distinctUntilChanged().collect { (firstVis, lastVis) ->
+            // 只在主线程这一段无挂起的同步代码里读一次最新 size，并用 coerceIn 卡死在 [0, size-1]。
+            // 绝不把组合期旧快照算出的下标不经校验直接传给 LazyPagingItems.get（越界会抛异常而非返回 null）。
+            val size = conversations.itemSnapshotList.size
+            if (size <= 0) return@collect
+            val currentEntries = currentVisibleEntries
+            if (currentEntries.isEmpty()) {
+                if (conversations.loadState.refresh !is LoadState.Loading) {
+                    conversations[size - 1]
+                    conversations[0]
                 }
+                return@collect
             }
-            // 第二层（嵌套子代理）：父会话本身是上面已挂载的子代理的那些会话，同样以树状子项展示，不再重复出现独立行
-            val firstLevel = toSet()
-            conversations.itemSnapshotList.items.forEach { entry ->
-                val conv = (entry as? ConversationListItem.Item)?.conversation ?: return@forEach
-                val parent = conv.config?.parentConversationId ?: return@forEach
-                if (parent in firstLevel) add(conv.id)
+            val lastOriginal = currentEntries.getOrNull(lastVis ?: 0)?.first
+                ?.coerceIn(0, size - 1) ?: (size - 1)
+            if (size - 1 > lastOriginal) {
+                conversations[size - 1]
             }
+            val anchorOriginal = currentEntries.getOrNull(firstVis ?: 0)?.first
+                ?.coerceIn(0, size - 1) ?: lastOriginal
+            conversations[anchorOriginal]
         }
     }
 
@@ -178,7 +243,7 @@ fun ColumnScope.ConversationList(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (conversations.itemCount == 0) {
+        if (visibleEntries.isEmpty() && conversations.loadState.refresh !is LoadState.Loading) {
             item {
                 // 界面自定义的接入点：ui.slot("conversation_empty", ...)；没写时绘制原版（样式可用 ui.style("conversation_empty")）
                 me.rerere.rikkahub.ui.custom.UISlot(name = "conversation_empty") {
@@ -217,9 +282,9 @@ fun ColumnScope.ConversationList(
         }
 
         items(
-            count = conversations.itemCount,
-            key = conversations.itemKey { item ->
-                when (item) {
+            count = visibleEntries.size,
+            key = { index ->
+                when (val item = visibleEntries[index].second) {
                     // key 带上排序方式，避免切换排序后列表锚定到另一种排序下的同日期分组而发生跳动
                     is ConversationListItem.DateHeader -> "date_${item.sortOrder}_${item.date}"
                     is ConversationListItem.PinnedHeader -> "pinned_header"
@@ -227,7 +292,9 @@ fun ColumnScope.ConversationList(
                 }
             }
         ) { index ->
-            when (val item = conversations[index]) {
+            // 直接使用本帧不可变快照里的条目，不在 LazyColumn 测量期按旧下标回查 Paging，杜绝刷新窗口切换时越界
+            val item = visibleEntries[index].second
+            when (item) {
                 is ConversationListItem.DateHeader -> {
                     DateHeaderItem(
                         label = item.label,
@@ -242,92 +309,83 @@ fun ColumnScope.ConversationList(
                 }
 
                 is ConversationListItem.Item -> {
-                    // 仅当该子代理已被当前抽屉列表里某个可见主对话以树状子项挂载时，才隐藏独立行避免重复；
-                    // 在子代理所属助手自己的左侧列表（或父对话已删除/不在当前列表/映射丢失）中，直接展示并允许点击查看与操控。
-                    val isAttachedUnderVisibleParent = item.conversation.id in visibleAttachedChildIds &&
-                        item.conversation.id != activeMainId
-                    if (!isAttachedUnderVisibleParent) {
-                        val isCurrentMain = item.conversation.id == activeMainId
-                        val itemChildIds = if (isCurrentMain) {
-                            currentChildIds
-                        } else {
-                            item.conversation.config?.childConversationIds.orEmpty() -
-                                item.conversation.config?.deletedChildConversationIds.orEmpty()
-                        }
-                        var itemChildrenExpanded by remember(item.conversation.id, isCurrentMain) {
-                            mutableStateOf(isCurrentMain)
-                        }
-                        val effectiveExpanded = if (isCurrentMain) childrenExpanded else itemChildrenExpanded
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            ConversationItem(
-                                conversation = item.conversation,
-                                selected = item.conversation.id == current.id,
-                                loading = item.conversation.id in conversationJobs,
-                                childCount = itemChildIds.size,
-                                childrenExpanded = effectiveExpanded,
-                                onToggleChildren = {
-                                    if (isCurrentMain) {
-                                        childrenExpanded = !childrenExpanded
-                                    } else {
-                                        itemChildrenExpanded = !itemChildrenExpanded
-                                    }
-                                },
-                                onClick = onClick,
-                                onDelete = onDelete,
-                                onRegenerateTitle = onRegenerateTitle,
-                                onPin = onPin,
-                                onMoveToAssistant = onMoveToAssistant,
-                                onMoveToFolder = onMoveToFolder,
-                                modifier = Modifier.animateItem()
-                            )
-                            if (effectiveExpanded && itemChildIds.isNotEmpty()) {
-                                val activeTreeChildIds = remember(itemChildIds, conversationJobs, current.id) {
-                                    itemChildIds.filter { it in conversationJobs || it == current.id }
+                    // 已在绘制前过滤完需要隐藏的子代理独立行，这里每个条目都是真实可见的一行
+                    val isCurrentMain = item.conversation.id == activeMainId
+                    val itemChildIds = if (isCurrentMain) {
+                        currentChildIds
+                    } else {
+                        item.conversation.config?.childConversationIds.orEmpty() -
+                            item.conversation.config?.deletedChildConversationIds.orEmpty()
+                    }
+                    var itemChildrenExpanded by remember(item.conversation.id, isCurrentMain) {
+                        mutableStateOf(isCurrentMain)
+                    }
+                    val effectiveExpanded = if (isCurrentMain) childrenExpanded else itemChildrenExpanded
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ConversationItem(
+                            conversation = item.conversation,
+                            selected = item.conversation.id == current.id,
+                            loading = item.conversation.id in conversationJobs,
+                            childCount = itemChildIds.size,
+                            childrenExpanded = effectiveExpanded,
+                            onToggleChildren = {
+                                if (isCurrentMain) {
+                                    childrenExpanded = !childrenExpanded
+                                } else {
+                                    itemChildrenExpanded = !itemChildrenExpanded
                                 }
-                                val liveTreeChildConvs = buildMap<Uuid, Conversation>(activeTreeChildIds.size) {
-                                    activeTreeChildIds.forEach { childId ->
-                                        androidx.compose.runtime.key(childId) {
-                                            val childFlow = remember(childId) { chatService.getConversationFlow(childId) }
-                                            val childConv by childFlow.collectAsStateWithLifecycle()
-                                            put(childId, childConv)
-                                        }
+                            },
+                            onClick = onClick,
+                            onDelete = onDelete,
+                            onRegenerateTitle = onRegenerateTitle,
+                            onPin = onPin,
+                            onMoveToAssistant = onMoveToAssistant,
+                            onMoveToFolder = onMoveToFolder,
+                            modifier = Modifier.animateItem()
+                        )
+                        if (effectiveExpanded && itemChildIds.isNotEmpty()) {
+                            val activeTreeChildIds = remember(itemChildIds, conversationJobs, current.id) {
+                                itemChildIds.filter { it in conversationJobs || it == current.id }
+                            }
+                            val liveTreeChildConvs = buildMap<Uuid, Conversation>(activeTreeChildIds.size) {
+                                activeTreeChildIds.forEach { childId ->
+                                    androidx.compose.runtime.key(childId) {
+                                        val childFlow = remember(childId) { chatService.getConversationFlow(childId) }
+                                        val childConv by childFlow.collectAsStateWithLifecycle()
+                                        put(childId, childConv)
                                     }
                                 }
-                                var childSummaries by remember(item.conversation.id) {
-                                    mutableStateOf<Map<Uuid, Conversation>>(emptyMap())
-                                }
-                                LaunchedEffect(itemChildIds, activeTreeChildIds) {
-                                    childSummaries = chatService.getSubConversationSummaries(itemChildIds)
-                                }
-                                itemChildIds.forEach { childId ->
-                                    val childConv = liveTreeChildConvs[childId] ?: childSummaries[childId]
-                                    if (childConv != null) {
-                                        SubConversationTreeBranch(
-                                            conversation = childConv,
-                                            level = 1,
-                                            label = hierarchicalSubAgentLabel(
-                                                parentLabel = null,
-                                                localLabel = item.conversation.resolveLogicalSubAgentId(childId),
-                                            ),
-                                            selected = childId == current.id,
-                                            loading = childId in conversationJobs,
-                                            chatService = chatService,
-                                            conversationJobs = conversationJobs,
-                                            currentId = current.id,
-                                            nestedExpanded = childId in drawerExpandedNestedIds,
-                                            onToggleNested = { onToggleDrawerNested(childId) },
-                                            onClick = onClick,
-                                            onDelete = onDelete,
-                                        )
-                                    }
+                            }
+                            var childSummaries by remember(item.conversation.id) {
+                                mutableStateOf<Map<Uuid, Conversation>>(emptyMap())
+                            }
+                            LaunchedEffect(itemChildIds, activeTreeChildIds) {
+                                childSummaries = chatService.getSubConversationSummaries(itemChildIds)
+                            }
+                            itemChildIds.forEach { childId ->
+                                val childConv = liveTreeChildConvs[childId] ?: childSummaries[childId]
+                                if (childConv != null) {
+                                    SubConversationTreeBranch(
+                                        conversation = childConv,
+                                        level = 1,
+                                        label = hierarchicalSubAgentLabel(
+                                            parentLabel = null,
+                                            localLabel = item.conversation.resolveLogicalSubAgentId(childId),
+                                        ),
+                                        selected = childId == current.id,
+                                        loading = childId in conversationJobs,
+                                        chatService = chatService,
+                                        conversationJobs = conversationJobs,
+                                        currentId = current.id,
+                                        nestedExpanded = childId in drawerExpandedNestedIds,
+                                        onToggleNested = { onToggleDrawerNested(childId) },
+                                        onClick = onClick,
+                                        onDelete = onDelete,
+                                    )
                                 }
                             }
                         }
                     }
-                }
-
-                null -> {
-                    // Placeholder for loading state
                 }
             }
         }
@@ -401,11 +459,16 @@ private fun SubConversationTreeBranch(
     onClick: (Conversation) -> Unit,
     onDelete: (Conversation) -> Unit,
 ) {
-    val nestedSubIds = remember(conversation.id, conversation.config, conversation.messageNodes.size) {
-        conversation.allChildConversationIds - conversation.config?.deletedChildConversationIds.orEmpty()
-    }
     // 嵌套最多到父子孙三层，所以第二层不会再有后代
     val canHaveNested = level < 2
+    // 第二层的 nestedCount 恒为 0、也不会展开，扫它白烧：那是把整棵消息树的工具输出全量正则一遍
+    val nestedSubIds = remember(conversation.id, conversation.config, conversation.messageNodes.size, canHaveNested) {
+        if (canHaveNested) {
+            conversation.allChildConversationIds - conversation.config?.deletedChildConversationIds.orEmpty()
+        } else {
+            emptySet()
+        }
+    }
     SubConversationTreeItem(
         conversation = conversation,
         selected = selected,

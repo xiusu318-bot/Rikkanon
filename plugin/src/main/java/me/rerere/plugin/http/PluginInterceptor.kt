@@ -3,6 +3,7 @@ package me.rerere.plugin.http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -80,8 +81,10 @@ class PluginInterceptor(
         val ctx = context?.ctx ?: buildJsonObject { put("task", "other") }
         val handlers = host.chain(PluginHookKind.INTERCEPT, context?.filter ?: { true })
         if (handlers.isEmpty()) return chain.proceed(request)
+        // 注册级 matcher：一个都不匹配就完全不建会话——非目标请求不读 body、不序列化、不进 QuickJS
+        if (handlers.none { (_, reg) -> interceptMatches(reg, request, ctx) }) return chain.proceed(request)
 
-        val session = InterceptSession(chain, handlers, ctx, proxyClientResolver)
+        val session = InterceptSession(chain, handlers, ctx, proxyClientResolver, host)
         try {
             val response = runBlocking { session.run(0, request, null) }
             return session.attachCleanup(response)
@@ -141,6 +144,7 @@ class PluginInterceptor(
         suspend fun readLine(args: JsonElement, callerPluginId: String? = null): JsonElement {
             val id = args.jsonObject["bodyId"]!!.jsonPrimitive.content
             val body = resolveBody(id, callerPluginId)
+            body.consumed = true
             val line = try {
                 withContext(Dispatchers.IO) { body.source.readUtf8Line() }
             } catch (e: IOException) {
@@ -156,6 +160,7 @@ class PluginInterceptor(
         suspend fun readText(args: JsonElement, callerPluginId: String? = null): JsonElement {
             val id = args.jsonObject["bodyId"]!!.jsonPrimitive.content
             val body = resolveBody(id, callerPluginId)
+            body.consumed = true
             val text = try {
                 withContext(Dispatchers.IO) { body.source.readUtf8() }
             } catch (e: IOException) {
@@ -172,6 +177,7 @@ class PluginInterceptor(
         suspend fun readBase64(args: JsonElement, callerPluginId: String? = null): JsonElement {
             val id = args.jsonObject["bodyId"]!!.jsonPrimitive.content
             val body = resolveBody(id, callerPluginId)
+            body.consumed = true
             val bytes = try {
                 withContext(Dispatchers.IO) { body.source.readByteArray() }
             } catch (e: IOException) {
@@ -192,7 +198,7 @@ class PluginInterceptor(
                 error("响应体 $id 不存在或已关闭")
             }
             // 重复关闭（或已读完自动关闭后再关闭）不报错
-            bodies.remove(id)?.response?.close()
+            bodies.remove(id)?.let { it.consumed = true; it.response.close() }
             return JsonNull
         }
     }
@@ -202,19 +208,26 @@ class PluginInterceptor(
         private val handlers: List<Pair<PluginRuntime, PluginRegistration>>,
         private val ctx: JsonObject,
         private val proxyClientResolver: ((String) -> OkHttpClient)?,
+        private val host: PluginHost,
     ) {
         class UpstreamBody(
             val session: InterceptSession?,
             val response: Response,
             val source: BufferedSource,
             val pluginId: String? = null,
-        )
+        ) {
+            /** 插件已经读过（或关掉）这个响应体：之后不能再原样交给宿主。 */
+            @Volatile
+            var consumed = false
+        }
 
         private val id = UUID.randomUUID().toString()
         private val tokens = mutableListOf<String>()
         private val bodyIds = mutableListOf<String>()
         private val originalRequests = ConcurrentHashMap<Int, Request>()
         private val proxyOverrides = ConcurrentHashMap<Int, String?>()
+        /** 第 index 个插件调 next() 拿到的上游响应体 id（没调过就没有）。 */
+        private val upstreamBodyIds = ConcurrentHashMap<Int, String>()
 
         @Volatile
         private var lastUpstreamIoException: IOException? = null
@@ -259,6 +272,14 @@ class PluginInterceptor(
                 }
             }
             val (runtime, reg) = handlers[index]
+            // 插件已经注销这条注册（或运行时挂了）：当它不存在，继续往下
+            if (runtime.fatalError != null || !runtime.hasRegistration(reg.handlerId)) {
+                return run(index + 1, request, proxyOverride)
+            }
+            // 注册级 matcher：不匹配就不进 QuickJS（按「轮到它时的请求」判断，前面的插件改过 URL / method 也算）
+            if (!interceptMatches(reg, request, ctx)) {
+                return run(index + 1, request, proxyOverride)
+            }
             val token = "$id-$index"
             synchronized(tokens) { tokens += token }
             sessions[token] = this to index
@@ -271,8 +292,23 @@ class PluginInterceptor(
                 put("ctx", ctx)
             }
             // intercept 包含等待上游的时间，不设插件超时
-            val result = runtime.invokeInternal("intercept", "__intercept", payload, timeoutMillis = null)
-            return toResponse(result.jsonObject, request, runtime)
+            return try {
+                val result = runtime.invokeInternal("intercept", "__intercept", payload, timeoutMillis = null)
+                toResponse(result.jsonObject, request, runtime)
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // 插件失败不该让整个请求失败：它没调过 next 就替它继续；调过且没动过响应体就原样返回上游响应
+                host.recordError(runtime.id, e)
+                val bodyId = upstreamBodyIds[index]
+                if (bodyId == null) return run(index + 1, request, proxyOverride)
+                val upstream = bodies[bodyId]
+                if (upstream != null && !upstream.consumed) {
+                    synchronized(bodyIds) { bodyIds.remove(bodyId) }
+                    bodies.remove(bodyId)
+                    return upstream.response
+                }
+                throw e
+            }
         }
 
         suspend fun next(index: Int, req: JsonObject): JsonElement {
@@ -282,6 +318,7 @@ class PluginInterceptor(
             val bodyId = UUID.randomUUID().toString()
             bodies[bodyId] = UpstreamBody(this, response, response.body.source())
             synchronized(bodyIds) { bodyIds += bodyId }
+            upstreamBodyIds[index] = bodyId
             return buildJsonObject {
                 put("status", response.code)
                 put("headers", headersToJson(response.headers))
@@ -455,4 +492,37 @@ private fun jsonToRequest(obj: JsonObject, base: Request): Request {
         .headers(headers)
         .method(method, body)
         .build()
+}
+
+private val interceptGlobCache = ConcurrentHashMap<String, Regex>()
+
+/**
+ * 注册级 matcher（`rikka.intercept(fn, { match })`）：method / url / task 写了哪个就都要满足。
+ * 在构造 payload 之前判断，不匹配的插件完全不参与这次请求（不读 body、不序列化、不进 QuickJS）。
+ */
+private fun interceptMatches(reg: PluginRegistration, request: Request, ctx: JsonObject): Boolean {
+    val match = (reg.meta as? JsonObject)?.get("match") as? JsonObject ?: return true
+    match.stringListOrNull("method")?.let { methods ->
+        if (methods.none { it.equals(request.method, ignoreCase = true) }) return false
+    }
+    match.stringListOrNull("url")?.let { globs ->
+        if (globs.none { interceptGlobRegex(it).matches(request.url.toString()) }) return false
+    }
+    match.stringListOrNull("task")?.let { tasks ->
+        val task = (ctx["task"] as? JsonPrimitive)?.contentOrNull
+        if (task == null || task !in tasks) return false
+    }
+    return true
+}
+
+private fun JsonObject.stringListOrNull(key: String): List<String>? = when (val v = this[key]) {
+    null, JsonNull -> null
+    is JsonPrimitive -> v.contentOrNull?.let(::listOf)
+    is JsonArray -> v.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.takeIf { it.isNotEmpty() }
+    else -> null
+}
+
+/** `*` 匹配任意字符，其余按字面量；整体不区分大小写（URL 的协议与主机本来就不区分）。 */
+private fun interceptGlobRegex(glob: String): Regex = interceptGlobCache.getOrPut(glob) {
+    Regex(glob.split("*").joinToString(".*") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
 }

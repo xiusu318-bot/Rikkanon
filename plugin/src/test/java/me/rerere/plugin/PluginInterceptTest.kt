@@ -141,13 +141,85 @@ class PluginInterceptTest {
     }
 
     @Test(timeout = 30_000)
-    fun `plugin error surfaces as PluginIOException`() = runBlocking {
+    fun `plugin error before next is skipped and the request still goes upstream`() = runBlocking {
+        upstreamBody = "data: hi\n\n"
         enable("bad", "rikka.intercept(async () => { throw new Error('nope'); });")
+        val res = withIo { post("{}") }
+        assertEquals("data: hi\n\n", withIo { res.body.string() })
+        assertTrue("upstream must be called", seen.isNotEmpty())
+        val err = host.errors.value.lastOrNull()
+        assertTrue("应记录插件错误", err != null)
+        assertTrue(err!!.message, err.message.startsWith("[plugin:bad] intercept: ") && err.message.contains("nope"))
+    }
+
+    @Test(timeout = 30_000)
+    fun `plugin error after next returns the upstream response untouched`() = runBlocking {
+        upstreamBody = "data: hi\n\n"
+        enable("bad2", "rikka.intercept(async (req, next) => { await next(req); throw new Error('after next'); });")
+        val res = withIo { post("{}") }
+        assertEquals("data: hi\n\n", withIo { res.body.string() })
+    }
+
+    @Test(timeout = 30_000)
+    fun `plugin error after reading the upstream body still fails the request`() = runBlocking {
+        upstreamBody = "data: hi\n\n"
+        enable("bad3", "rikka.intercept(async (req, next) => { const r = await next(req); await r.text(); throw new Error('after read'); });")
         try {
             withIo { post("{}") }
             fail("should throw")
         } catch (e: PluginIOException) {
-            assertTrue(e.message!!, e.message!!.startsWith("[plugin:bad] intercept: ") && e.message!!.contains("nope"))
+            assertTrue(e.message!!, e.message!!.startsWith("[plugin:bad3] intercept: ") && e.message!!.contains("after read"))
+        }
+        Unit
+    }
+
+    @Test(timeout = 30_000)
+    fun `intercept handler unregistered mid request is skipped`() = runBlocking {
+        upstreamBody = "data: hi\n\n"
+        enable(
+            "unreg",
+            """
+            // 先注册「注销别人」的那个（链上排前面），再注册会被注销的那个
+            let second;
+            rikka.intercept(async (req, next) => { rikka.off(second); return next(req); });
+            second = rikka.intercept(async (req, next) => ({ status: 200, headers: {'Content-Type':'text/plain'}, body: 'should not run' }));
+            """.trimIndent()
+        )
+        val res = withIo { post("{}") }
+        assertEquals("data: hi\n\n", withIo { res.body.string() })
+    }
+
+    @Test(timeout = 30_000)
+    fun `match filters requests before they enter the plugin`() = runBlocking {
+        upstreamBody = "data: hi\n\n"
+        enable(
+            "m",
+            """
+            rikka.intercept(async (req, next) => ({ status: 200, headers: {'Content-Type':'text/plain'}, body: 'handled' }), {
+              match: { method: "POST", url: "https://api.example.com/v1/chat/*", task: "chat" },
+            });
+            """.trimIndent()
+        )
+        // 全部满足：插件参与
+        val token = PluginRequestContexts.register(PluginRequestContext(buildJsonObject { put("task", "chat") }) { true })
+        assertEquals("handled", withIo { post("{}", token).body.string() })
+
+        // task 不匹配：插件不参与，直接放行到上游
+        val titleToken = PluginRequestContexts.register(PluginRequestContext(buildJsonObject { put("task", "title") }) { true })
+        assertEquals("data: hi\n\n", withIo { post("{}", titleToken).body.string() })
+
+        // url 不匹配：插件不参与
+        val other = Request.Builder().url("https://api.example.com/v1/models").get().build()
+        assertEquals("data: hi\n\n", withIo { client.newCall(other).execute().body.string() })
+    }
+
+    @Test(timeout = 30_000)
+    fun `invalid match is rejected at registration`() = runBlocking {
+        try {
+            enable("badmatch", "rikka.intercept(async (req, next) => next(req), { match: { methods: 'POST' } });")
+            fail("should throw")
+        } catch (e: Exception) {
+            assertTrue(e.message.orEmpty(), e.message.orEmpty().contains("unknown match key"))
         }
         Unit
     }

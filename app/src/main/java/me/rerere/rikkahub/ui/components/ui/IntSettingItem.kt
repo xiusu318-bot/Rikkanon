@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.ui.components.ui
 
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -11,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
 
 /**
  * 一个「整数设置项」：标题 + 说明 + 数字输入框。
@@ -24,6 +27,8 @@ fun CardGroupScope.intSettingItem(
     placeholder: String? = null,
     value: Int,
     onValueChange: (Int) -> Unit,
+    // 输入框下面的一行换算提示（可选），用来把大数字读成 K / M
+    hint: String? = null,
 ) {
     formItem(
         headlineContent = { Text(title) },
@@ -47,5 +52,13 @@ fun CardGroupScope.intSettingItem(
             ),
             singleLine = true,
         )
+        if (hint != null) {
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
     }
 }

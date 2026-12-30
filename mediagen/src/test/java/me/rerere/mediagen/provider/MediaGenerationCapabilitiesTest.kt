@@ -53,6 +53,9 @@ class MediaGenerationCapabilitiesTest {
                 MediaKind.IMAGE -> OpenRouterImageGeneration(client).buildBody(model, request)
                 MediaKind.VIDEO -> OpenRouterVideoGeneration(client).buildCreateBody(model, request)
             }
+
+            // 插件注册的媒体生成渠道由插件自己组装请求体，这里没有宿主适配器
+            is MediaGenerationProviderSetting.Plugin -> Unit
         }
     }
 

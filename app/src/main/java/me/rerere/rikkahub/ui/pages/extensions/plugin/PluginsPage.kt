@@ -4,18 +4,23 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +47,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.custom.uiButtonShape
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.toast.ToastType
@@ -128,35 +135,90 @@ fun PluginsPage() {
                                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
                             },
-                            headlineContent = { Text("${plugin.manifest.name}  v${plugin.manifest.version}") },
-                            supportingContent = {
+                            headlineContent = {
                                 Text(
-                                    buildString {
-                                        append(plugin.id)
-                                        if (runtime?.fatalError != null) append(" · 已终止，见详情")
-                                        else if (enabled && !running) append(" · 启用失败，见详情")
-                                    }
+                                    text = plugin.manifest.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             },
-                            trailingContent = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(enabled = index > 0, onClick = {
-                                        scope.launch { swapPriority(host, sorted, index, index - 1) }
-                                    }) { Icon(HugeIcons.ArrowUp01, contentDescription = "上移") }
-                                    IconButton(enabled = index < sorted.lastIndex, onClick = {
-                                        scope.launch { swapPriority(host, sorted, index, index + 1) }
-                                    }) { Icon(HugeIcons.ArrowDown01, contentDescription = "下移") }
-                                    me.rerere.rikkahub.ui.custom.UISwitch(
-                                        checked = enabled,
-                                        onCheckedChange = { checked ->
-                                            scope.launch {
-                                                runCatching { host.setEnabled(plugin.id, checked) }.onFailure {
-                                                    host.recordError(plugin.id, it)
-                                                    reportError(it)
-                                                }
-                                            }
-                                        },
+                            supportingContent = {
+                                val hasStatusError = runtime?.fatalError != null || (enabled && !running)
+                                val statusText = when {
+                                    runtime?.fatalError != null -> "已终止，点按查看详情"
+                                    enabled && !running -> "启用失败，点按查看详情"
+                                    enabled -> "运行中"
+                                    else -> "未启用"
+                                }
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "v${plugin.manifest.version} · $statusText",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (hasStatusError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
+                                    Text(
+                                        text = plugin.id,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch { swapPriority(host, sorted, index, index - 1) }
+                                            },
+                                            enabled = index > 0,
+                                            shape = uiButtonShape(),
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = HugeIcons.ArrowUp01,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("上移")
+                                        }
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch { swapPriority(host, sorted, index, index + 1) }
+                                            },
+                                            enabled = index < sorted.lastIndex,
+                                            shape = uiButtonShape(),
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = HugeIcons.ArrowDown01,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("下移")
+                                        }
+                                        Spacer(modifier = Modifier.weight(1f))
+                                        me.rerere.rikkahub.ui.custom.UISwitch(
+                                            checked = enabled,
+                                            onCheckedChange = { checked ->
+                                                scope.launch {
+                                                    runCatching { host.setEnabled(plugin.id, checked) }.onFailure {
+                                                        host.recordError(plugin.id, it)
+                                                        reportError(it)
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             },
                         )

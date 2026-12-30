@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.db.fts.ConversationSearchSummary
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -174,6 +176,15 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                 }
             }
 
+            // 选中会话后显示范围条：改关键词也只在这个会话里搜，点「全部会话」回到第一层
+            vm.selectedConversation?.let { selected ->
+                ConversationScopeBar(
+                    title = selected.title,
+                    onClear = { vm.clearConversation() },
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+
             Box(modifier = Modifier.weight(1f)) {
                 if (vm.isLoading || vm.isRebuilding) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -210,36 +221,48 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                         }
                     }
 
-                    vm.results.isEmpty() && !vm.isLoading -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = stringResource(R.string.search_page_no_results),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    vm.selectedConversation == null -> {
+                        // 第一层：命中的会话
+                        if (vm.conversationResults.isEmpty() && !vm.isLoading) {
+                            NoResults()
+                        } else {
+                            LazyColumn(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                items(vm.conversationResults) { summary ->
+                                    ConversationResultItem(
+                                        summary = summary,
+                                        onClick = { vm.selectConversation(summary) },
+                                    )
+                                }
+                            }
                         }
                     }
 
                     else -> {
-                        LazyColumn(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(vm.results) { result ->
-                                SearchResultItem(
-                                    result = result,
-                                    onClick = {
-                                        navigateToChatPage(
-                                            navController,
-                                            chatId = Uuid.parse(result.conversationId),
-                                            nodeId = Uuid.parse(result.nodeId),
-                                        )
-                                    }
-                                )
+                        // 第二层：选中会话里的命中
+                        if (vm.results.isEmpty() && !vm.isLoading) {
+                            NoResults()
+                        } else {
+                            LazyColumn(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                items(vm.results) { result ->
+                                    SearchResultItem(
+                                        result = result,
+                                        onClick = {
+                                            navigateToChatPage(
+                                                navController,
+                                                chatId = Uuid.parse(result.conversationId),
+                                                nodeId = Uuid.parse(result.nodeId),
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -356,6 +379,85 @@ private fun SearchResultItem(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun NoResults() {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = stringResource(R.string.search_page_no_results),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+/** 第一层的一行：一个会话 + 命中条数。点进去看这个会话里的命中。 */
+@Composable
+private fun ConversationResultItem(
+    summary: ConversationSearchSummary,
+    onClick: () -> Unit,
+) {
+    val untitled = stringResource(R.string.search_page_untitled)
+    val formattedTime = remember(summary.updateAt) {
+        summary.updateAt.toLocalDateTime()
+    }
+
+    Surface(
+        onClick = onClick,
+        color = CustomColors.listItemColors.containerColor,
+        shape = MaterialTheme.shapes.large,
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(16.dp)
+                .fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = summary.title.ifBlank { untitled },
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = stringResource(R.string.search_page_hits_count, summary.hitCount),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = formattedTime,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** 选中会话后的范围条：当前只在哪个会话里搜，以及回到全部会话的出口。 */
+@Composable
+private fun ConversationScopeBar(
+    title: String,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val untitled = stringResource(R.string.search_page_untitled)
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.search_page_scope_conversation, title.ifBlank { untitled }),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onClear) {
+            Text(stringResource(R.string.search_page_scope_clear))
         }
     }
 }

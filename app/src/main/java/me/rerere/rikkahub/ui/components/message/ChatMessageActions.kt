@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -453,6 +454,8 @@ private class MessageSheetAction(
     val icon: ImageVector,
     val label: String,
     val destructive: Boolean = false,
+    // 不可用时仍显示（位置不跳），点下去不关面板，由 onClick 自己提示原因
+    val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -468,6 +471,9 @@ fun ChatMessageActionsSheet(
     isFavorite: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
     onWebViewPreview: () -> Unit,
+    // 最小 fork：只留「最后一份摘要 .. 这条消息」的当前分支；[hasCheckpointBefore] 为 false 时入口灰掉
+    onForkMinimal: () -> Unit = {},
+    hasCheckpointBefore: () -> Boolean = { false },
     onDismissRequest: () -> Unit
 ) {
     me.rerere.rikkahub.ui.custom.UIModalBottomSheet(
@@ -489,6 +495,25 @@ fun ChatMessageActionsSheet(
             add(MessageSheetAction(HugeIcons.Edit01, stringResource(R.string.edit), onClick = onEdit))
             add(MessageSheetAction(HugeIcons.Share04, stringResource(R.string.share), onClick = onShare))
             add(MessageSheetAction(HugeIcons.GitFork, stringResource(R.string.create_fork), onClick = onFork))
+            val checkpointAvailable = hasCheckpointBefore()
+            val noCheckpointToast = stringResource(R.string.create_fork_from_summary_no_checkpoint)
+            add(
+                MessageSheetAction(
+                    icon = HugeIcons.GitFork,
+                    label = stringResource(
+                        if (checkpointAvailable) R.string.create_fork_from_summary
+                        else R.string.create_fork_from_summary_unavailable
+                    ),
+                    enabled = checkpointAvailable,
+                    onClick = {
+                        if (checkpointAvailable) {
+                            onForkMinimal()
+                        } else {
+                            toaster.show(noCheckpointToast)
+                        }
+                    },
+                )
+            )
             if (onToggleFavorite != null) {
                 add(
                     MessageSheetAction(
@@ -560,10 +585,12 @@ fun ChatMessageActionsSheet(
                 actions.fastForEachIndexed { index, action ->
                     SegmentedListItem(
                         onClick = {
-                            onDismissRequest()
+                            if (action.enabled) onDismissRequest()
                             action.onClick()
                         },
-                        modifier = Modifier.uiSegmentedItemBorder(index, actions.size),
+                        modifier = Modifier
+                            .uiSegmentedItemBorder(index, actions.size)
+                            .then(if (action.enabled) Modifier else Modifier.alpha(0.38f)),
                         shapes = me.rerere.rikkahub.ui.custom.uiSegmentedListItemShapes(index = index, count = actions.size),
                         colors = me.rerere.rikkahub.ui.custom.uiSegmentedListItemColors(destructive = action.destructive),
                         leadingContent = {

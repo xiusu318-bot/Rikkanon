@@ -153,6 +153,7 @@ class SettingsStore internal constructor(
         val COMPRESS_DOC_MIN_TOKENS = intPreferencesKey("compress_doc_min_tokens")
         val COMPRESS_DOC_MAX_TOKENS = intPreferencesKey("compress_doc_max_tokens")
         val COMPRESS_MAX_TOOL_CALLS = intPreferencesKey("compress_max_tool_calls")
+        val COMPRESS_ALLOW_EDIT_SUMMARY = booleanPreferencesKey("compress_allow_edit_summary")
         val COMPRESS_SEGMENT_MESSAGES = intPreferencesKey("compress_segment_messages")
         val TASK_PROMPT_SETS = stringPreferencesKey("task_prompt_sets")
 

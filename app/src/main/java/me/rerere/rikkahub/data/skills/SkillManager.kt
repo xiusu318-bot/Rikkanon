@@ -75,8 +75,16 @@ class SkillManager(
     private fun listPluginSkills(): List<SkillMetadata> {
         val host = get<PluginHost>()
         val regs = host.chain(PluginHookKind.SKILL)
-        if (regs.isEmpty()) return emptyList()
         val root = context.filesDir.resolve("plugin_skills")
+        // 注册被注销 / 单独关掉 / 插件停用或卸载之后，之前写进 plugin_skills 的目录不该一直留在磁盘上
+        prunePluginSkillDirs(
+            root,
+            regs.mapNotNull { (rt, reg) ->
+                val name = reg.meta.jsonObject["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                rt.id to name
+            }.toSet(),
+        )
+        if (regs.isEmpty()) return emptyList()
         return regs.mapNotNull { (rt, reg) ->
             val meta = reg.meta.jsonObject
             val name = meta.getValue("name").jsonPrimitive.content
@@ -117,6 +125,25 @@ class SkillManager(
                     builtin = true,
                 )
             }.onFailure { host.recordError(rt.id, it) }.getOrNull()
+        }
+    }
+
+    /** 删掉已经不在活跃名单里的插件 skill 目录（整插件都没有 skill 了就删掉它的目录）。 */
+    private fun prunePluginSkillDirs(root: File, active: Set<Pair<String, String>>) {
+        if (!root.isDirectory) return
+        root.listFiles()?.forEach { pluginDir ->
+            if (!pluginDir.isDirectory) return@forEach
+            val pluginId = pluginDir.name
+            val names = active.filter { it.first == pluginId }.map { it.second }.toSet()
+            pluginDir.listFiles()?.forEach { skillDir ->
+                if (skillDir.name !in names) {
+                    runCatching { skillDir.deleteRecursively() }
+                    syncedPluginSkills.remove("$pluginId/${skillDir.name}")
+                }
+            }
+            if (names.isEmpty() || pluginDir.listFiles().isNullOrEmpty()) {
+                runCatching { pluginDir.deleteRecursively() }
+            }
         }
     }
 

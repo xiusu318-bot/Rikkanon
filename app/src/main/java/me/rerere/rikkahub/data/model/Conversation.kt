@@ -300,21 +300,23 @@ val Conversation.allChildConversationIds: Set<Uuid>
         val idMap = config?.subAgentIdMap.orEmpty()
         config?.childConversationIds?.let(::addAll)
         addAll(idMap.values)
-        messageNodes.forEach { node ->
-            node.messages.forEach { message ->
-                message.getTools().forEach { tool ->
-                    if (tool.toolName in SUB_CONVERSATION_TOOL_NAMES) {
-                        tool.output.filterIsInstance<UIMessagePart.Text>().forEach { textPart ->
-                            if (!textPart.text.contains("\"error\"")) {
-                                CONVERSATION_ID_JSON_REGEX.findAll(textPart.text).forEach { match ->
-                                    val rawToken = match.groupValues[1].trim()
-                                    val mapped = idMap[rawToken]
-                                    if (mapped != null) {
-                                        add(mapped)
-                                    } else if (rawToken !in idMap.keys) {
-                                        runCatching { Uuid.parse(rawToken) }.getOrNull()?.let(::add)
-                                    }
-                                }
+        // 直接遍历 parts：原来每条消息都 getTools() / filterIsInstance() 各 new 一个 List，长会话里是几百次无用分配
+        for (node in messageNodes) {
+            for (message in node.messages) {
+                for (part in message.parts) {
+                    if (part !is UIMessagePart.Tool || part.toolName !in SUB_CONVERSATION_TOOL_NAMES) continue
+                    for (outputPart in part.output) {
+                        if (outputPart !is UIMessagePart.Text) continue
+                        val text = outputPart.text
+                        // 先做廉价的子串预检再跑正则：正则要求出现 conversation_id，没有就不可能命中
+                        if (text.contains("\"error\"") || !text.contains("conversation_id")) continue
+                        CONVERSATION_ID_JSON_REGEX.findAll(text).forEach { match ->
+                            val rawToken = match.groupValues[1].trim()
+                            val mapped = idMap[rawToken]
+                            if (mapped != null) {
+                                add(mapped)
+                            } else if (rawToken !in idMap.keys) {
+                                runCatching { Uuid.parse(rawToken) }.getOrNull()?.let(::add)
                             }
                         }
                     }
@@ -325,3 +327,18 @@ val Conversation.allChildConversationIds: Set<Uuid>
         config?.deletedChildConversationIds?.let(::removeAll)
     }
 
+
+/**
+ * 逐个按引用比较两个节点列表，返回开头「完全是同一个对象」的长度。
+ *
+ * [MessageNode] 是不可变 data class：保存 / 检查点只会 `copy` 出新对象，所以引用相同就等于
+ * 内容与库里那份一致，可以跳过不写。用于增量落库时算出「从哪个下标开始需要重写」。
+ * [previous] 为 null（不知道库里是什么）时返回 0，即整段都要写。
+ */
+internal fun commonUnchangedNodePrefix(previous: List<MessageNode>?, next: List<MessageNode>): Int {
+    if (previous == null) return 0
+    val limit = minOf(previous.size, next.size)
+    var i = 0
+    while (i < limit && previous[i] === next[i]) i++
+    return i
+}

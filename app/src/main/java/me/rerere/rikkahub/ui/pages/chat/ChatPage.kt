@@ -112,6 +112,7 @@ import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalTab
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalTabInfo
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SubAgentState
+import me.rerere.rikkahub.service.canContinueGenerationFromToolTail
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.FilesPickerSheet
@@ -227,7 +228,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     chatListState.scrollToItem(index)
                 }
             } else {
-                chatListState.scrollToItem(conversation.currentMessages.size + 5)
+                chatListState.scrollToItem(conversation.messageNodes.size + 5)
             }
             vm.chatListInitialized = true
         }
@@ -366,6 +367,11 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val pluginBridge: me.rerere.rikkahub.data.plugin.PluginBridge = koinInject()
+    // 插件在主路上出错被跳过时给一条提示（错误详情在插件详情页）
+    LaunchedEffect(pluginBridge) {
+        pluginBridge.notices.collect { toaster.show(it, type = ToastType.Warning) }
+    }
     val latestConversation by androidx.compose.runtime.rememberUpdatedState(conversation)
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
@@ -446,6 +452,14 @@ private fun ChatPageContent(
             onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
             onResumeMessageQueue = vm::resumeMessageQueue,
             loading = loadingJob != null,
+            canContinueGeneration = canContinueGenerationFromToolTail(conversation),
+            onContinueClick = {
+                vm.continueGeneration()
+                scope.launch {
+                    delay(100.milliseconds)
+                    chatListState.scrollToItem(latestConversation.messageNodes.size + 5)
+                }
+            },
             settings = setting,
             assistant = assistant,
             chatModel = currentChatModel,
@@ -474,7 +488,7 @@ private fun ChatPageContent(
                         vm.handleMessageSend(inputState.getContents())
                         scope.launch {
                             delay(100.milliseconds)
-                            chatListState.scrollToItem(latestConversation.currentMessages.size + 5)
+                            chatListState.scrollToItem(latestConversation.messageNodes.size + 5)
                         }
                     }
                     inputState.clearInput()
@@ -489,7 +503,7 @@ private fun ChatPageContent(
                 } else {
                     vm.handleMessageSend(content = inputState.getContents(), answer = false)
                     scope.launch {
-                        chatListState.scrollToItem(latestConversation.currentMessages.size + 5)
+                        chatListState.scrollToItem(latestConversation.messageNodes.size + 5)
                     }
                 }
                 inputState.clearInput()
@@ -528,6 +542,12 @@ private fun ChatPageContent(
             onForkMessage = {
                 scope.launch {
                     val fork = vm.forkMessage(message = it)
+                    navigateToChatPage(navController, chatId = fork.id)
+                }
+            },
+            onForkMinimalMessage = {
+                scope.launch {
+                    val fork = vm.forkMinimalMessage(message = it)
                     navigateToChatPage(navController, chatId = fork.id)
                 }
             },
@@ -690,7 +710,7 @@ private fun ChatPageContent(
                             "more" to { showFilesSheet = true },
                             "stop" to { vm.stopGeneration() },
                             "scroll_bottom" to {
-                                scope.launch { chatListState.scrollToItem(conversation.currentMessages.size + 5) }
+                                scope.launch { chatListState.scrollToItem(conversation.messageNodes.size + 5) }
                             },
                             "scroll_top" to {
                                 scope.launch { chatListState.scrollToItem(0) }

@@ -39,6 +39,15 @@ class ConversationSession(
     val isInitialized: Boolean get() = initialized
     val messageQueue = MessageQueue()
 
+    /**
+     * 上一次成功落库（或刚从数据库读出）的节点列表，只保存引用。
+     *
+     * [MessageNode] 不可变，引用相同即内容与库中一致；保存时用它算出「从哪个下标开始需要重写」，
+     * 长会话每轮收尾就不用把整段节点重新序列化再全删全插。null = 不知道库里是什么，保存时整段重写。
+     */
+    @Volatile
+    internal var persistedNodes: List<me.rerere.rikkahub.data.model.MessageNode>? = null
+
     // 页面切换和 SSE 重连只加载一次；活跃 session 的内存状态始终优先。
     suspend fun initialize(load: suspend () -> Conversation) {
         initializationMutex.withLock {

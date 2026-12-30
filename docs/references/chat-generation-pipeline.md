@@ -6,7 +6,7 @@
 
 | 类 | 职责 |
 |---|---|
-| `ChatService` | 编排入口，管理活跃会话、中途插话（Steer）、审批恢复、子代理唤醒与增量落库 |
+| `ChatService` | 编排入口，管理活跃会话、中途插话（Steer）、审批恢复、工具尾部原上下文直接续跑、子代理唤醒与增量落库 |
 | `ConversationSession` | 单个会话的运行时状态容器（引用计数、生成 `Job`、待注入插话队列、中断收尾） |
 | `GenerationLoop` | 核心多步生成引擎（`Flow<GenerationChunk>`），驱动请求组装、流式解码与并发工具执行 |
 | `PromptInjectionTransformer` / `LorebookScanEngine` | 高级提示词预设轨道编排、JSON 块直通、`@D` 深度注入与世界书增量扫描 |
@@ -108,7 +108,46 @@ onCompletion（正常完成 / 手动停止 / 异常中断）
 
 ### 双轨审批与增量持久化
 - 主对话工具支持免审批或人类用户 UI 审批；子代理工具支持逐工具配置 **`[用户]`** 与 **`[主代理]`** 双轨审批（主代理可通过 `conversation_approve` 审批子代理挂起工具）。
-- **增量落库（`ConversationRepository.checkpointConversation`）**：每次工具启动、**每个工具调用完成**与整批完成时都在单事务内仅 `REPLACE` 尾部脏 `MessageNode` 并更新会话 `update_at`（逐个落库：一个卡住不再拖死同批其它已跑完的调用）；配合 `MessageNodeDAO` 针对超 2MB 节点的 256K `substr` 分片流式读取，确保超长多步工具链既不触发 `SQLiteBlobTooBigException`，也不会因进程被杀丢失已跑完的步骤。
+- **增量落库（`ConversationRepository.checkpointConversation`）**：每次工具启动、**每个工具调用完成**与整批完成时都在单事务内仅 `REPLACE` 尾部脏 `MessageNode` 并更新会话 `update_at`（逐个落库：一个卡住不再拖死同批其它已跑完的调用）；配合 `MessageNodeDAO` 针对超 2MB 节点的 256K `substr` 分片流式读取，确保超长多步工具链既不触发 `SQLiteBlobTooBigException`，也不会因进程被杀丢失已跑完的步骤。收尾的整段保存（`upsertConversation`）现在同样是增量写：调用方按节点引用给出脏区起点（`ConversationSession.persistedNodes` + `commonUnchangedNodePrefix`），事务内按主键 / 位置 / 分支下标校验准备跳过的前缀，对不上就退回整段重写；节点分批序列化写入，FTS 只重算脏节点。
+
+### 工具尾部空输入「继续」模式（直接续跑当前上下文）
+
+当生成链在工具执行完成后、下一次模型请求完成前中断（或手动停在该位置），可见历史末尾仍是带有真实工具输出的助手消息。此时如果通过普通输入框发送「继续」，会走 `sendQueuedMessage()` 并额外追加一条 `USER` 消息，改变原回合结构；继续模式提供不改动已有上下文的直接入口。
+
+- **点亮条件（发送键 UI 与尾部判据）**：
+  - 当前未生成：`loading == false`（因此 `loading && 空输入` 永远优先显示中断按钮）；
+  - 输入为空：`ChatInputState.isEmpty()`（`text.isBlank() && messageContent.isEmpty()`，即只有空格也算空）；
+  - 非编辑模式：`!state.isEditing()`；
+  - 会话尾部满足 `canContinueGenerationFromToolTail(conversation)`（`service/ContinueGeneration.kt`）：最后一个 `MessageNode` 当前选中项为 `ASSISTANT`，其 `parts.lastOrNull()` 是 `UIMessagePart.Tool` 且 `isExecuted == true`（`output.isNotEmpty()`），且该消息内没有任何 `Tool.isPending`。
+- **为什么必须看 `parts.lastOrNull()`**：连续模型与工具步骤会合并到同一条助手 `UIMessage.parts`。模型在工具后输出最终答复时只是追加一个 `Text` part，旧 `Tool` 仍然存在；因此检查 `getTools().isNotEmpty()` 会在最终答复后误亮，检查最后一个 part 才能区分「停在工具尾」与「已接出后续正文/思考」。
+
+```text
+发送键（满足上述空输入工具尾条件，播放图标替代原禁用态箭头）
+    │  onPrimaryButtonClick() → onContinueClick()（仅实体按钮走此分支）
+    ▼
+ChatVM.continueGeneration()
+    └── ChatService.continueGeneration(conversationId)
+            ├── 会话锁内检查 session.getJob()?.isActive != true，防止双击并发启动两轮循环
+            ├── launchGenerationJob（后台 Job，接入前台保活与 session.setJob）
+            ├── 等 stopCleanupJobs[conversationId] 完成，确保旧停止收尾不会覆写新输出
+            ├── ensureInitialized(session) 后按最新 state 再调 canContinueGenerationFromToolTail 复核
+            └── handleMessageComplete(conversationId)   ← 直接以现有 currentMessages 进入原生成循环
+                    ├── checkInvalidMessages：沿用现有清理/恢复规则（不改 sanitizeConversationInvalidMessages）
+                    ├── beforeRequest：现有压缩请求闸门与自动压缩检查照常执行
+                    ├── GenerationLoop.generateText(messages = 当前消息列表)
+                    │       ├── 末尾为 ASSISTANT；若同条消息还留有 canResumeExecution（如 Approved）工具，先走原 pendingTools 分支执行
+                    │       ├── 待执行本地工具清空后进入 generateInternal()，直接向 Provider 发起下一次模型请求
+                    │       ├── Provider 序列化把 parts 中已执行 Tool 正常展开为 tool_use/tool_result（或 functionCall/functionResponse）
+                    │       └── StreamChunkHandler 把新 Reasoning / Text / Tool 接回同一条末尾助手消息的 parts
+                    └── 若返回新 Tool：照旧走工具审批、并发执行、逐个 onToolCheckpoint 落库与下一 Step
+```
+
+- **明确不做的步骤**：不经过 `sendQueuedMessage()`，不调用 `preprocessUserInputParts()` 处理假输入，不追加 `UIMessage(USER)`，不调用 `finishInterruptedPendingTools()`，不修改或截断已有 `parts`，不新建 `MessageNode` 分支。`finishGeneration()` / `finalizeInterruptedParts()` 的异常收尾规则完全不变。
+- **其他发送键状态与长按**：
+  - 输入非空（文字或附件，包括手动输入「继续」二字）始终调用原 `onSendClick`，由 `ChatPage` 原有逻辑决定普通发送、生成中插话/排队或保存编辑；
+  - 其他不满足条件的空输入场景保持灰色不可点（`enabled = showStop || !empty || activeContinue` 为 false）；
+  - 继续态下长按被 `onPrimaryButtonLongClick()` 忽略，避免触发原来的「无回答发送」处理空输入；
+  - 启动继续后会像正常发送一样将列表滚动到底部附近，生成中发送键立即切回中断态。
 
 ### 子代理结果回传
 
@@ -132,7 +171,8 @@ onCompletion（正常完成 / 手动停止 / 异常中断）
 ```text
 app/src/main/java/me/rerere/rikkahub/
 ├── service/
-│   ├── ChatService.kt                    # 会话编排、Steer 插话、子代理联动与保存入口
+│   ├── ChatService.kt                    # 会话编排、Steer 插话、原上下文直接续跑、子代理联动与保存入口
+│   ├── ContinueGeneration.kt             # 空输入工具尾继续模式的纯尾部判据（canContinueGenerationFromToolTail）
 │   └── ConversationSession.kt            # 会话状态容器与中断收尾
 ├── data/
 │   ├── ai/

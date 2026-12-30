@@ -302,6 +302,9 @@
   <string name="copy">复制</string>
   <string name="copy_all">复制全部</string>
   <string name="create_fork">创建分支</string>
+  <string name="create_fork_from_summary">从摘要创建分支</string>
+  <string name="create_fork_from_summary_unavailable">从摘要创建分支（无摘要）</string>
+  <string name="create_fork_from_summary_no_checkpoint">这条消息之前还没有压缩摘要</string>
   <string name="db_migrating">正在迁移数据库…</string>
   <string name="deep_thinking">深度思考</string>
   <string name="deep_thinking_seconds">思考了 %1$.1f 秒</string>
@@ -588,6 +591,7 @@
   <string name="search_picker_turn_off">关闭搜索</string>
   <string name="select_and_copy">选择复制</string>
   <string name="send">发送</string>
+  <string name="continue_generation">继续</string>
   <string name="setting_asr_configure_api_key">API密钥</string>
   <string name="setting_asr_configure_dashscope_api_key_desc">DashScope API密钥</string>
   <string name="setting_asr_configure_dashscope_vad_desc">服务器VAD检测阈值。推荐值：0.0；范围：-1到1。</string>
@@ -1308,6 +1312,9 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_tts_page_default_playback_speed_description">本地应用于每个TTS提供商，不会更改其合成设置。</string>
   <string name="search_page_scope_current_assistant">当前助手</string>
   <string name="search_page_scope_all_assistants">所有助手</string>
+  <string name="search_page_hits_count">%1$d 条命中</string>
+  <string name="search_page_scope_conversation">正在「%1$s」内搜索</string>
+  <string name="search_page_scope_clear">全部会话</string>
   <string name="chat_page_voice_title">语音模式</string>
   <string name="chat_page_queue_resume">继续发送</string>
   <string name="chat_page_queue_image">[图片]</string>
@@ -1537,6 +1544,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_compress_checkpoint_title">以上内容已压缩为摘要</string>
   <string name="chat_page_compress_checkpoint_hint">分隔线以上的消息不再发送给模型，由这份摘要代替。删除摘要即可恢复发送完整历史。</string>
   <string name="chat_page_compress_blocked_generating">请先停止生成再压缩上下文</string>
+  <string name="chat_page_compress_cancelled">生成已停止，压缩已取消</string>
   <string name="chat_page_compress_conversation_changed">对话在压缩期间发生变化，请重试</string>
   <string name="sketch">草图</string>
   <string name="sketch_draw_on_image">在图片上绘制</string>
@@ -1817,12 +1825,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_compress_doc_tokens_desc">留空 = 模型自己决定。超出范围会报错、不写入，让模型重写这一份。</string>
   <string name="setting_compress_max_tool_calls">最大压缩工具调用次数</string>
   <string name="setting_compress_max_tool_calls_desc">超过就用已经保存的文档，并报错告知。</string>
+  <string name="setting_compress_allow_edit_summary">允许用编辑工具改写摘要</string>
+  <string name="setting_compress_allow_edit_summary_desc">开启且已有上一份摘要时：把摘要按 Markdown 标题拆成文档（识别未成功则将整段摘要视为一份文档）交给模型用编辑工具进行编辑，且此时仍可以写入新文档。此模式下文档数量与单份 token 上下限不再注入、不再校验，只有工具调用次数上限生效。</string>
   <string name="setting_compress_segment_messages">每段消息条数</string>
   <string name="setting_compress_segment_messages_desc">段落式：每多少条消息切一段，各自摘要一次。</string>
   <string name="setting_compress_hint_token_cost">文档式压缩会多花一轮对话模型的 token，可能比旧压缩更耗。</string>
   <string name="setting_compress_empty_hint">留空 = 不限制</string>
   <string name="assistant_page_auto_compress">自动压缩</string>
-  <string name="assistant_page_auto_compress_desc">开启后每轮开始前检查：上下文消息条数或 token 任一达到上限就自动压缩。</string>
+  <string name="assistant_page_auto_compress_desc">开启后每次发请求前检查：上下文消息条数或 token 任一达到上限就自动压缩。</string>
   <string name="assistant_page_auto_compress_message_limit">上下文消息条数上限</string>
   <string name="assistant_page_auto_compress_token_limit">上下文 token 上限</string>
   <string name="assistant_page_auto_compress_token_limit_desc">优先用最近一轮的实际用量，拿不到再估算。</string>

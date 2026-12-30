@@ -31,8 +31,8 @@ android {
         applicationId = "me.rerere.rikkahub.rikkanon"
         minSdk = 26
         targetSdk = 37
-        versionCode = 196
-        versionName = "1.3.3"
+        versionCode = 197
+        versionName = "1.3.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -423,6 +423,9 @@ dependencies {
 
     // java-diff-utils (unified diff)
     implementation(libs.diffutils)
+
+    // jsoup (workspace HTML preview asset inlining; already packaged via :ui)
+    implementation(libs.jsoup)
 
     // coil
     implementation(libs.coil.compose)
