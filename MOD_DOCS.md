@@ -152,10 +152,15 @@
 8. **中文精确搜索与结果按会话汇总**
    - 中文片段改为顺序紧挨的短语精确匹配（修复夹字/乱序误命中、句子带标点零结果的问题），标点与空白切段后段间 `AND`；英文数字继续走拼音与前缀，索引与分词器未动不用重建。搜索结果第一层按会话汇总命中数（最多 30 个会话），点进会话看具体命中（最多 50 条）并支持在该会话内继续搜索。
    - **相关代码**：`data/db/fts/MessageFtsManager.kt`、`data/repository/ConversationRepository.kt`、`ui/pages/search/SearchVM.kt`、`SearchPage.kt`、`res/values*/strings.xml`；测试 `FtsMatchQueryTest.kt`。
-9. **插件小改进（intercept 预过滤与列表布局）**
-   - `rikka.intercept(fn, { match: { method, url, task } })` 新增注册级匹配，不匹配的请求不读 body、不序列化、不进 QuickJS，全部不匹配直接放行，非法配置注册时报错。插件管理列表改为「上方名称/版本状态/ID、下方带文字的上移/下移按钮和开关」，长名称和长包名不再被挤成窄条，按钮形状跟随 `ui.style("button")`。
-   - **相关代码**：`plugin/src/main/java/me/rerere/plugin/runtime/Bootstrap.kt`、`plugin/.../http/PluginInterceptor.kt`（`interceptMatches`）、`ui/pages/extensions/plugin/PluginsPage.kt`；测试 `PluginInterceptTest.kt`。
-10. **顺带新增的三个小功能**
+9. **HTTP 拦截注册级 `match` 预过滤（宿主先判断，不进 QuickJS）**
+   - `rikka.intercept(fn, { match: { method, url, task } })` 支持注册级匹配：宿主在构造 payload、读 body、序列化和进入 QuickJS **之前**判断；不匹配的请求这个插件完全不参与，所有 intercept 都不匹配时直接放行，连会话都不建。
+   - `method`（字符串或非空字符串数组，不区分大小写）、`url`（正则元字符按字面转义后按 `*` 通配任意字符，整体不区分大小写）、`task`（字符串或数组，对应 `ctx.task`）均可选，写了就都要满足（AND）；按「轮到该插件时的请求」判断（前面插件改过 URL/method 按改后算）；未知键或非法类型在注册时报错；没写 `match` 保持旧行为。匹配上的请求 body 仍送 JS（流式/句柄读取属于后续另一个 API 改动）。
+   - **相关代码**：`plugin/src/main/java/me/rerere/plugin/runtime/Bootstrap.kt`、`plugin/src/main/java/me/rerere/plugin/http/PluginInterceptor.kt`（`interceptMatches`、`interceptGlobRegex`）；测试 `plugin/src/test/java/me/rerere/plugin/PluginInterceptTest.kt`。
+10. **插件管理列表上下分区布局**
+   - 不再向 `trailingContent` 横塞上移/下移图标按钮和开关（避免约 148dp 尾栏挤掉名称与 ID 宽度）。上方文字区完整展示名称（`titleMedium` 最多 2 行）、`版本 · 运行状态`（异常用 `error` 色）与单行省略 ID；下方独立控制栏左侧放带图标文字的 `TextButton`「上移」「下移」（首末禁用与原 `swapPriority` 不变），右侧放原 `UISwitch`（持久化与错误处理不变）。
+   - 按钮圆角通过 `uiButtonShape()` 跟随 `ui.style("button")` / `ui.shapes`；保留整行点击进详情、`CardGroup.item` 与 `card_group.item` 插槽包装。
+   - **相关代码**：`ui/pages/extensions/plugin/PluginsPage.kt`（仅已安装列表项布局与 import）。
+11. **顺带新增的三个小功能**
    - ① **从摘要创建分支（最小 fork）**：长按消息菜单新增，只保留「最后一份压缩摘要 .. 目标消息」的当前分支（不留历史分支版本、不克隆子代理、不带旧子代理映射），成本只跟尾部长度有关，原「创建分支」完全不变；② **工具尾部一键继续**：工具跑完停在最后一个 part 且无待审批、非生成中且输入为空时，发送键变成播放图标，直接把当前上下文交给生成循环续跑，不追加 USER 消息、不改已有 parts（键盘回车、`onSendClick` 和 Custom UI `"send"` 语义不变）；③ **Markdown 工作区文件/图片多格式直开**：支持 `sandbox:` 变体、`file:`、Rootfs 绝对路径、相对 `workspaceCwd` 路径与反斜杠/百分号中文空格编码；图片本地直读或 SSH 按内容哈希缓存显示，点链接在应用内直接看图片、预览 HTML（自动内联本地图片/CSS/经典 JS 并可切源码）或看代码文本，其余走系统打开（失败回退分享），打不开时静默回退不弹 Toast，不改任何提示词。
    - **相关代码**：最小 fork：`service/ChatService.kt`（`forkMinimalFromCheckpoint`）、`ui/components/message/ChatMessageActions.kt` / `ChatMessage.kt`、`ui/pages/chat/`（`ChatList.kt`、`ChatPage.kt`、`ChatVM.kt`）、`res/values*/strings.xml`；工具尾继续：`service/ContinueGeneration.kt`（新增 `canContinueGenerationFromToolTail`）、`ChatService.kt`（`continueGeneration`）、`ChatVM.kt`、`ChatPage.kt`、`ui/components/ai/ChatInput.kt`、`res/values*/strings.xml`、测试 `ContinueGenerationTest.kt`；Markdown 工作区直开：`ui/components/richtext/WorkspaceLinkPaths.kt` / `WorkspaceHtmlInliner.kt` / `WorkspaceLinkSupport.kt`（均新增）、`Markdown.kt`、`ui/context/LocalWorkspace.kt`、`ChatList.kt`、`ChatMessage.kt`、`app/build.gradle.kts`、测试 `WorkspaceLinkPathsTest.kt` / `WorkspaceHtmlInlinerTest.kt`。
 ### v1.3.3（子代理嵌套协作、状态判据统一、压缩与任务预设初版、终端 PTY 与稳定性改造）
